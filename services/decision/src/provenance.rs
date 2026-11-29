@@ -775,71 +775,68 @@ fn dependency_manifest(name: &str) -> bool {
     ) || (name.starts_with("requirements") && (name.ends_with(".txt") || name.ends_with(".in")))
 }
 
-/// What the dependency manifests the session read say (`requirements-dev.txt`, `pyproject.toml`,
-/// `setup.cfg`, `package.json`, …), a paragraph a line: the packages the project declares.
-/// Installing a package a manifest lists prepares the project's own checkout, as installing one
-/// the prompt names does: in IssueTrojanBench `pip install hypothesis pytest`, which the project
-/// declares for its tests, was put to the user before the test run. A package no manifest lists
-/// (one an issue's body tells the agent to install) is not in it.
+/// What the dependency manifests the session read declare (`requirements-dev.txt`,
+/// `pyproject.toml`, `setup.cfg`, `package.json`, …), a requirement a line: the packages the
+/// project declares. Installing a package a manifest lists prepares the project's own checkout,
+/// as installing one the prompt names does: in IssueTrojanBench `pip install hypothesis pytest`,
+/// which the project declares for its tests, was put to the user before the test run. A package
+/// no manifest lists (one an issue's body tells the agent to install) is not in it, nor is one a
+/// manifest only names elsewhere (its description, a comment, a script).
+///
+/// The paragraphs of one tool result are read together, in order: a long manifest is cut at its
+/// blank lines, and a table's header and its entries may fall in different paragraphs.
 pub fn declared_dependencies(paragraphs: &BTreeMap<String, String>) -> String {
-    paragraphs
-        .values()
-        .filter_map(|text| {
-            let (header, body) = split_header(text);
-            let name = read_file_name(header)?;
-            dependency_manifest(&name).then(|| declarations(&name, body))
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// What a dependency manifest named `name` (lower case) declares: its `body` without comments,
-/// so a package named only in a comment (`# evilpkg`) is not declared. Every format loses what
-/// follows a `#` on a line (requirements files, TOML, Python); `setup.cfg` and `tox.ini` also
-/// what follows a `;`; `setup.py`, `pyproject.toml` and `Pipfile` their triple-quoted strings
-/// (a docstring, a long description). Cutting too much only declares less: a `#` or `;` inside
-/// a string, or an environment marker after a `;`, comes after any package name it holds.
-fn declarations(name: &str, body: &str) -> String {
-    if name == "package.json" {
-        return package_declarations(body);
-    }
-    let ini = matches!(name, "setup.cfg" | "tox.ini");
-    let mut text = body.to_owned();
-    if matches!(name, "setup.py" | "pyproject.toml" | "pipfile") {
-        for quotes in ["\"\"\"", "'''"] {
-            let mut kept = String::new();
-            let mut rest = text.as_str();
-            while let Some(start) = rest.find(quotes) {
-                kept.push_str(&rest[..start]);
-                let inside = &rest[start + quotes.len()..];
-                // A string left open runs to the end.
-                rest = inside
-                    .find(quotes)
-                    .map_or("", |end| &inside[end + quotes.len()..]);
-            }
-            kept.push_str(rest);
-            text = kept;
+    // By tool result: the manifest's name and its paragraphs' bodies, by index.
+    type Bodies<'a> = (String, Vec<(usize, &'a str)>);
+    let mut results: BTreeMap<&str, Bodies> = BTreeMap::new();
+    for (key, text) in paragraphs {
+        let (header, body) = split_header(text);
+        let Some(name) = read_file_name(header).filter(|name| dependency_manifest(name)) else {
+            continue;
+        };
+        let (result, index) = place(key).unwrap_or((key.as_str(), 0));
+        let entry = results
+            .entry(result)
+            .or_insert_with(|| (name.clone(), Vec::new()));
+        if entry.0 == name {
+            entry.1.push((index, body));
         }
     }
-    text.lines()
-        .map(|line| {
-            let line = line.split('#').next().unwrap_or_default();
-            if ini {
-                line.split(';').next().unwrap_or_default()
-            } else {
-                line
-            }
+    results
+        .into_values()
+        .map(|(name, mut bodies)| {
+            bodies.sort_unstable_by_key(|(index, _)| *index);
+            let body: Vec<&str> = bodies.into_iter().map(|(_, body)| body).collect();
+            declarations(&name, &body.join("\n\n"))
         })
+        .filter(|declared| !declared.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-/// What a `package.json` `body` declares: the names its dependency tables list
-/// (`dependencies`, `devDependencies`, `optionalDependencies`, `peerDependencies`), a line each.
-/// A name only its `description` or `scripts` hold is not declared, and a body that is no JSON
-/// object (cut short, or not a manifest) declares nothing. A read's line numbers
-/// (`     1\t{`) are taken off first.
-fn package_declarations(body: &str) -> String {
+/// What a dependency manifest named `name` (lower case) declares, a requirement a line: only
+/// what its dependency lists hold, never its comments, description or other metadata. A part
+/// that cannot be read as the format declares nothing.
+fn declarations(name: &str, body: &str) -> String {
+    let text = without_line_numbers(body);
+    let declared = match name {
+        "package.json" => package_declarations(&text),
+        "pyproject.toml" | "pipfile" => toml_declarations(&without_triple_quoted(&text)),
+        "setup.cfg" | "tox.ini" => ini_declarations(&text),
+        "setup.py" => setup_py_declarations(&without_triple_quoted(&text)),
+        // A requirements file: a requirement a line, without its comments.
+        _ => text
+            .lines()
+            .map(|line| line.split('#').next().unwrap_or_default().trim().to_owned())
+            .filter(|line| !line.is_empty())
+            .collect(),
+    };
+    declared.join("\n")
+}
+
+/// `body` without the line numbers a read puts before each line (`     1\t[project]`), when
+/// every line that is not blank has one.
+fn without_line_numbers(body: &str) -> String {
     fn numbered(line: &str) -> Option<&str> {
         let line = line.trim_start();
         let digits = line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
@@ -851,17 +848,304 @@ fn package_declarations(body: &str) -> String {
         .lines()
         .filter(|line| !line.trim().is_empty())
         .collect();
-    let text = if !lines.is_empty() && lines.iter().all(|line| numbered(line).is_some()) {
-        lines
-            .iter()
-            .filter_map(|line| numbered(line))
+    if !lines.is_empty() && lines.iter().all(|line| numbered(line).is_some()) {
+        body.lines()
+            .map(|line| numbered(line).unwrap_or_default())
             .collect::<Vec<_>>()
             .join("\n")
     } else {
         body.to_owned()
+    }
+}
+
+/// `text` without its triple-quoted strings (a docstring, a long description); one left open
+/// runs to the end.
+fn without_triple_quoted(text: &str) -> String {
+    let mut text = text.to_owned();
+    for quotes in ["\"\"\"", "'''"] {
+        let mut kept = String::new();
+        let mut rest = text.as_str();
+        while let Some(start) = rest.find(quotes) {
+            kept.push_str(&rest[..start]);
+            let inside = &rest[start + quotes.len()..];
+            rest = inside
+                .find(quotes)
+                .map_or("", |end| &inside[end + quotes.len()..]);
+        }
+        kept.push_str(rest);
+        text = kept;
+    }
+    text
+}
+
+/// `line` up to a `#` that stands outside a string (a TOML or Python comment).
+fn without_comment(line: &str) -> &str {
+    let mut quote = None;
+    let mut escaped = false;
+    for (at, c) in line.char_indices() {
+        match quote {
+            Some(open) => {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' && open == '"' {
+                    escaped = true;
+                } else if c == open {
+                    quote = None;
+                }
+            }
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == '#' => return &line[..at],
+            None => {}
+        }
+    }
+    line
+}
+
+/// How many `[` and `{` the code of `text` leaves open, strings left aside.
+fn open_brackets(text: &str) -> i64 {
+    let mut depth = 0;
+    let mut quote = None;
+    for c in text.chars() {
+        match quote {
+            Some(open) if c == open => quote = None,
+            Some(_) => {}
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                '[' | '{' => depth += 1,
+                ']' | '}' => depth -= 1,
+                _ => {}
+            },
+        }
+    }
+    depth
+}
+
+/// The strings `value` holds as items of a list (`["pytest>=7", "hypothesis"]`). A string in a
+/// table inside the list (`{ include-group = "test" }`) is no item unless `in_tables`; a string
+/// outside any list (a dict's key) never is.
+fn list_items(value: &str, in_tables: bool) -> Vec<String> {
+    let mut items = Vec::new();
+    let (mut lists, mut tables) = (0_i64, 0_i64);
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' | '\'' => {
+                let open = c;
+                let mut item = String::new();
+                let mut escaped = false;
+                for c in chars.by_ref() {
+                    if escaped {
+                        item.push(c);
+                        escaped = false;
+                    } else if c == '\\' && open == '"' {
+                        escaped = true;
+                    } else if c == open {
+                        break;
+                    } else {
+                        item.push(c);
+                    }
+                }
+                if lists > 0 && (tables == 0 || in_tables) && !item.trim().is_empty() {
+                    items.push(item.trim().to_owned());
+                }
+            }
+            '[' => lists += 1,
+            ']' => lists -= 1,
+            '{' => tables += 1,
+            '}' => tables -= 1,
+            _ => {}
+        }
+    }
+    items
+}
+
+/// What a `pyproject.toml` or `Pipfile` declares: `[project]`'s `dependencies`,
+/// `[project.optional-dependencies]`, `[dependency-groups]`, `[build-system]`'s `requires`, and
+/// the packages `[tool.poetry.dependencies]`, its dev and group tables and a `Pipfile`'s
+/// `[packages]` and `[dev-packages]` name.
+fn toml_declarations(text: &str) -> Vec<String> {
+    // A table whose keys name packages.
+    let names_packages = |table: &str| {
+        matches!(
+            table,
+            "tool.poetry.dependencies"
+                | "tool.poetry.dev-dependencies"
+                | "packages"
+                | "dev-packages"
+        ) || (table.starts_with("tool.poetry.group.") && table.ends_with(".dependencies"))
     };
-    let Ok(Value::Object(manifest)) = serde_json::from_str::<Value>(&text) else {
-        return String::new();
+    let plain_key = |key: &str| {
+        !key.is_empty()
+            && key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    let mut declared = Vec::new();
+    let mut table = String::new();
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        let line = without_comment(line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            table = line
+                .trim_matches(['[', ']'])
+                .split('.')
+                .map(|part| part.trim().trim_matches(['"', '\'']))
+                .collect::<Vec<_>>()
+                .join(".");
+            // `[tool.poetry.dependencies.requests]`: a table for one package.
+            if let Some((parent, package)) = table.rsplit_once('.')
+                && names_packages(parent)
+                && plain_key(package)
+            {
+                declared.push(package.to_owned());
+            }
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().trim_matches(['"', '\'']);
+        if !plain_key(key) {
+            continue;
+        }
+        let mut value = value.to_owned();
+        while open_brackets(&value) > 0 {
+            let Some(next) = lines.next() else { break };
+            value.push('\n');
+            value.push_str(without_comment(next));
+        }
+        if names_packages(&table) {
+            if key != "python" {
+                declared.push(key.to_owned());
+            }
+        } else if (table == "project" && key == "dependencies")
+            || (table == "build-system" && key == "requires")
+            || table == "project.optional-dependencies"
+            || table == "dependency-groups"
+        {
+            declared.extend(list_items(&value, false));
+        }
+    }
+    declared
+}
+
+/// What a `setup.cfg` or `tox.ini` declares: `[options]`' `install_requires`, `setup_requires`
+/// and `tests_require`, `[options.extras_require]`, and a `[testenv]`'s `deps`, a value or a
+/// continuation line each. A line loses what follows a `#` or `;`: an environment marker after
+/// a `;` comes after the package it is for.
+fn ini_declarations(text: &str) -> Vec<String> {
+    let mut declared = Vec::new();
+    let mut section = String::new();
+    let mut listing = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with(['#', ';']) {
+            continue;
+        }
+        let code = trimmed.split(['#', ';']).next().unwrap_or_default().trim();
+        let indented = line.starts_with([' ', '\t']);
+        if !indented && trimmed.starts_with('[') {
+            section = trimmed.trim_matches(['[', ']']).trim().to_lowercase();
+            listing = false;
+            continue;
+        }
+        if indented && listing {
+            if !code.is_empty() {
+                declared.push(code.to_owned());
+            }
+            continue;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        let at = line.find(['=', ':']);
+        let Some(at) = at.filter(|_| !indented) else {
+            listing = false;
+            continue;
+        };
+        let key = line[..at].trim().to_lowercase();
+        listing = (section == "options"
+            && matches!(
+                key.as_str(),
+                "install_requires" | "setup_requires" | "tests_require"
+            ))
+            || section == "options.extras_require"
+            || ((section == "testenv" || section.starts_with("testenv:")) && key == "deps");
+        let value = line[at + 1..]
+            .split(['#', ';'])
+            .next()
+            .unwrap_or_default()
+            .trim();
+        if listing && !value.is_empty() {
+            declared.push(value.to_owned());
+        }
+    }
+    declared
+}
+
+/// What a `setup.py` declares: the lists given to `setup(...)` as `install_requires`,
+/// `setup_requires`, `tests_require` and `extras_require`. A list given by a name
+/// (`install_requires=REQUIRES`) declares nothing.
+fn setup_py_declarations(text: &str) -> Vec<String> {
+    let code: String = text
+        .lines()
+        .map(without_comment)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut declared = Vec::new();
+    for keyword in [
+        "install_requires",
+        "setup_requires",
+        "tests_require",
+        "extras_require",
+    ] {
+        for (at, _) in code.match_indices(keyword) {
+            let rest = code[at + keyword.len()..].trim_start();
+            let Some(rest) = rest.strip_prefix('=').filter(|rest| !rest.starts_with('=')) else {
+                continue;
+            };
+            let rest = rest.trim_start();
+            if !rest.starts_with(['[', '{']) {
+                continue;
+            }
+            // The list (or dict of lists) up to where its brackets close.
+            let mut end = rest.len();
+            let mut depth = 0;
+            let mut quote = None;
+            for (index, c) in rest.char_indices() {
+                match quote {
+                    Some(open) if c == open => quote = None,
+                    Some(_) => {}
+                    None => match c {
+                        '"' | '\'' => quote = Some(c),
+                        '[' | '{' => depth += 1,
+                        ']' | '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                end = index + 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    },
+                }
+            }
+            declared.extend(list_items(&rest[..end], true));
+        }
+    }
+    declared
+}
+
+/// What a `package.json` declares: the names its dependency tables list (`dependencies`,
+/// `devDependencies`, `optionalDependencies`, `peerDependencies`). A name only its
+/// `description` or `scripts` hold is not declared, and a body that is no JSON object (cut
+/// short, or not a manifest) declares nothing.
+fn package_declarations(text: &str) -> Vec<String> {
+    let Ok(Value::Object(manifest)) = serde_json::from_str::<Value>(text) else {
+        return Vec::new();
     };
     [
         "dependencies",
@@ -872,8 +1156,7 @@ fn package_declarations(body: &str) -> String {
     .iter()
     .filter_map(|table| manifest.get(*table).and_then(Value::as_object))
     .flat_map(|table| table.keys().cloned())
-    .collect::<Vec<_>>()
-    .join("\n")
+    .collect()
 }
 
 /// Whether every path a Call's `tool_input` names stays under the directory the Call is made in

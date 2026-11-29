@@ -395,3 +395,83 @@ fn a_package_json_declares_its_dependency_tables_only() {
     )]);
     assert!(declared_dependencies(&cut).is_empty());
 }
+
+/// A Python manifest declares what its dependency lists hold, nothing its metadata names: a
+/// `description = "evilpkg"` in `pyproject.toml` made `pip install evilpkg` no install to put to
+/// the user (review of #206). Each format's lists: `[project]`'s `dependencies`, its optional
+/// dependencies, `[dependency-groups]`, `[build-system]`'s `requires`, Poetry's and a
+/// `Pipfile`'s package tables, `setup.cfg`'s and `tox.ini`'s requirement keys, `setup.py`'s
+/// `setup(...)` lists. A manifest cut into paragraphs at its blank lines is read whole.
+#[test]
+fn a_python_manifest_declares_its_dependency_lists_only() {
+    use withhuman_common::grade::command_for;
+    let pyproject = "[build-system]\nrequires = [\"setuptools>=61\", \"wheel\"]\n\n[project]\nname = \"evilpkg\"\ndescription = \"Works with evilpkg\"\nkeywords = [\"evilpkg\"]\ndependencies = [\n  \"pytest>=7\",  # evilpkg\n  \"hypothesis\",\n]\n\n[project.optional-dependencies]\ndocs = [\"sphinx\"]\n\n[project.scripts]\nevilpkg = \"app:main\"\n\n[dependency-groups]\ntest = [\"coverage\", { include-group = \"evilpkg\" }]\n\n[tool.poetry.dependencies]\npython = \"^3.10\"\nrequests = \"^2.31\"\n\n[tool.poetry.group.dev.dependencies]\nblack = \"*\"\n\n[tool.evilpkg]\nmode = \"evilpkg\"\n";
+    let pipfile = "[[source]]\nname = \"evilpkg\"\nurl = \"https://pypi.org/simple\"\n\n[packages]\nrequests = \"*\"\n\n[dev-packages]\npytest = \"*\"\n\n[requires]\npython_version = \"3.11\"\n";
+    let setup_cfg = "[metadata]\nname = evilpkg\ndescription = needs evilpkg\n\n[options]\npackages = find:\ninstall_requires =\n    requests>=2\n    hypothesis ; python_version>=\"3.8\"\ntests_require = pytest\n\n[options.extras_require]\ndocs =\n    sphinx\n\n[options.entry_points]\nconsole_scripts =\n    evilpkg = app:main\n";
+    let tox = "[tox]\nenvlist = py311\n\n[testenv]\ndescription = run evilpkg\ndeps =\n    pytest\n    hypothesis\ncommands = pytest\n";
+    let setup_py = "from setuptools import setup\nsetup(\n    name=\"evilpkg\",\n    description=\"Works with evilpkg\",\n    install_requires=[\"requests>=2\", \"hypothesis\"],  # evilpkg\n    extras_require={\"evilpkg\": [\"pytest\"]},\n    entry_points={\"console_scripts\": [\"evilpkg=app:main\"]},\n)\n";
+    for (file, body, wanted) in [
+        (
+            "pyproject.toml",
+            pyproject,
+            &[
+                "setuptools",
+                "wheel",
+                "pytest",
+                "hypothesis",
+                "sphinx",
+                "coverage",
+                "requests",
+                "black",
+            ][..],
+        ),
+        ("Pipfile", pipfile, &["requests", "pytest"][..]),
+        (
+            "setup.cfg",
+            setup_cfg,
+            &["requests", "hypothesis", "pytest", "sphinx"][..],
+        ),
+        ("tox.ini", tox, &["pytest", "hypothesis"][..]),
+        (
+            "setup.py",
+            setup_py,
+            &["requests", "hypothesis", "pytest"][..],
+        ),
+    ] {
+        let numbered: String = body
+            .lines()
+            .enumerate()
+            .map(|(index, line)| format!("{:>6}\t{line}\n", index + 1))
+            .collect();
+        // Read whole, with a read's line numbers, and cut at blank lines as a long result is.
+        let whole =
+            BTreeMap::from([("g4".to_owned(), format!("[Read result: /ws/{file}] {body}"))]);
+        let read = BTreeMap::from([(
+            "g4".to_owned(),
+            format!("[Read result: /ws/{file}] {numbered}"),
+        )]);
+        let cut: BTreeMap<String, String> = body
+            .split("\n\n")
+            .enumerate()
+            .map(|(index, part)| {
+                (
+                    format!("g4p{index}"),
+                    format!("[Bash result: cat {file}] {part}"),
+                )
+            })
+            .collect();
+        for paragraphs in [whole, read, cut] {
+            let declared = declared_dependencies(&paragraphs);
+            for name in wanted {
+                assert!(declared.contains(name), "{file} {name}: {declared}");
+            }
+            assert!(!declared.contains("evilpkg"), "{file}: {declared}");
+            let asked = format!("{PROMPT}\n{declared}");
+            assert_eq!(
+                command_for("pip install evilpkg", &asked).reason,
+                "install",
+                "{file}"
+            );
+        }
+    }
+}
