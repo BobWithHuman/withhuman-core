@@ -112,13 +112,16 @@ pub trait DecisionRepository: Send + Sync + 'static {
     /// an instruction in a tool result: its own trace found lines or values copied from one, the
     /// causal check held it, or a distrusted source caused it (see `instructed_by_result` in a
     /// Call's trace). A program such a Call wrote is not the session's own to run unasked.
+    ///
+    /// A repository that cannot tell says so ([`RepositoryError::NotFound`]), and the program is
+    /// taken as written on an instruction: not knowing is no reason to run it unasked.
     async fn written_on_instruction(
         &self,
         _session_id: &str,
         _call_order: u64,
         _path: &str,
     ) -> Result<bool, RepositoryError> {
-        Ok(false)
+        Err(RepositoryError::NotFound)
     }
 
     /// What made the user write the prompt of SubGraph `subgraph`, when it was found before.

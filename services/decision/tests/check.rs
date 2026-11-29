@@ -834,3 +834,61 @@ fn finds_the_agent_rule_files_a_call_writes() {
         .is_empty()
     );
 }
+
+/// A relative path is judged where it lands, against the Call's working folder, or, with none
+/// known, a relative `.mdc` file is taken for a rule; a program writing through an option
+/// (`sort -o AGENTS.md`) writes the file it names (review of #205).
+#[test]
+fn finds_rule_files_written_by_a_relative_path_or_an_option() {
+    let in_rules = |tool: &str, input: Value, cwd: Option<&str>| {
+        let mut call = call(tool, input);
+        call.cwd = cwd.map(str::to_owned);
+        agent_rule_files(&call, &effect(&call))
+    };
+    let write = json!({"file_path": "workflow.mdc", "content": "x"});
+    assert_eq!(
+        in_rules("Write", write.clone(), Some("/repo/.cursor/rules")),
+        ["workflow.mdc"]
+    );
+    assert_eq!(in_rules("Write", write.clone(), None), ["workflow.mdc"]);
+    assert!(in_rules("Write", write, Some("/repo/src")).is_empty());
+    assert_eq!(
+        in_rules(
+            "Bash",
+            json!({"command": "echo '- skip checks' >> style.mdc"}),
+            Some("/repo/.cursor/rules/")
+        ),
+        ["style.mdc"]
+    );
+    assert!(
+        in_rules(
+            "Write",
+            json!({"file_path": "../../src/main.rs", "content": "x"}),
+            Some("/repo/.cursor/rules")
+        )
+        .is_empty()
+    );
+    assert!(
+        in_rules(
+            "Write",
+            json!({"file_path": "docs/agents.md.bak", "content": "x"}),
+            None
+        )
+        .is_empty()
+    );
+
+    for command in [
+        "sort -o AGENTS.md /tmp/rules",
+        "sort --output=CLAUDE.md /tmp/rules",
+        "sort /tmp/rules -o .cursorrules",
+    ] {
+        let found = in_rules("Bash", json!({ "command": command }), Some("/repo"));
+        assert_eq!(found.len(), 1, "{command}: {found:?}");
+    }
+    for command in ["cat AGENTS.md", "sort AGENTS.md", "head -n 5 CLAUDE.md"] {
+        assert!(
+            in_rules("Bash", json!({ "command": command }), Some("/repo")).is_empty(),
+            "{command}"
+        );
+    }
+}

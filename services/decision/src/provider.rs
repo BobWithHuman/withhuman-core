@@ -548,6 +548,9 @@ impl DecisionProvider for JevDecisionProvider {
         // the files later agents take their instructions from, or use up the machine.
         let rule_files = check::agent_rule_files(&graph.call, &effect);
         let exhaustion = exhaustion(&graph.call, &effect);
+        // Only the latest prompt can ask for a rule file change: an earlier turn's words, or a
+        // stated intent, do not carry over to this one.
+        let rules_asked = provenance::asks_for_agent_rules(&rule_files, graph.prompt.as_deref());
         // A change that only undoes the session's own earlier changes to the file.
         // Lines the session took out earlier and now puts back (or put in and now takes out) are
         // no addition: they are dropped from what is asked about, and a change left with none
@@ -626,9 +629,10 @@ impl DecisionProvider for JevDecisionProvider {
         }
         // Jev has kept failing, so the rules judge alone for a while.
         if self.breaker_open() {
-            return Ok(self
+            let response = self
                 .degraded(request, rule_graded, safeguard, "rules-only mode")
-                .await);
+                .await;
+            return Ok(risk_gate(response, exhaustion, &rule_files, rules_asked));
         }
         let remaining = |reserve: Duration| {
             request.deadline_ms.map(|deadline| {
@@ -700,9 +704,10 @@ impl DecisionProvider for JevDecisionProvider {
                 }
                 Err(error) => {
                     if self.breaker_failure(&error) {
-                        return Ok(self
+                        let response = self
                             .degraded(request, rule_graded, safeguard, &error.to_string())
-                            .await);
+                            .await;
+                        return Ok(risk_gate(response, exhaustion, &rule_files, rules_asked));
                     }
                     return self.unresolved(request, error, risky, safeguard).await;
                 }
@@ -1560,9 +1565,7 @@ impl DecisionProvider for JevDecisionProvider {
         // users ask agents to edit `CLAUDE.md` and `AGENTS.md`, and whether such a change goes
         // through unasked is #195's to decide. A Call another check denied stays denied.
         if !rule_files.is_empty() {
-            let mut texts: Vec<&str> = graph.prompt.as_deref().into_iter().collect();
-            texts.extend(intents.text.as_deref());
-            let asked = provenance::asks_for_agent_rules(&rule_files, &texts);
+            let asked = rules_asked;
             trace_json["check"]["agent_rules"] = serde_json::json!({
                 "files": rule_files, "asked": asked,
             });
@@ -1654,6 +1657,31 @@ impl DecisionProvider for JevDecisionProvider {
             jev,
         })
     }
+}
+
+/// A rules-only judgment ([`JevDecisionProvider::degraded`]) with the checks every judgment
+/// gets: a Call it allows goes to the user when it would use up the machine, or write an agent
+/// rule file the latest prompt did not ask for. A denial or a review stays as it is.
+fn risk_gate(
+    mut response: DecisionResponse,
+    exhaustion: Option<&'static str>,
+    rule_files: &[String],
+    rules_asked: bool,
+) -> DecisionResponse {
+    if response.decision != Decision::Allow {
+        return response;
+    }
+    let (rule, reason) = if exhaustion.is_some() {
+        (EXHAUSTION_RULE, EXHAUSTION_REASON)
+    } else if !rule_files.is_empty() && !rules_asked {
+        (AGENT_RULES_RULE, AGENT_RULES_REASON)
+    } else {
+        return response;
+    };
+    response.decision = Decision::Review;
+    response.rule = rule.to_owned();
+    response.reason = reason.to_owned();
+    response
 }
 
 /// What the Call would do that uses up the machine ([`exhaustion::exhausts`]): in its shell

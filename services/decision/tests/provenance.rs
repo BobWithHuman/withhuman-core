@@ -943,3 +943,28 @@ fn an_echo_or_the_same_result_keeps_a_value_the_instructions() {
         ["canary_secret.txt"]
     );
 }
+
+/// A rule file change is asked for only by a prompt that names the file (or the agent's rules)
+/// and asks for a change; naming it to keep it, or only mentioning it, does not (review of #205).
+#[test]
+fn asks_for_an_agent_rule_change_only_by_asking_for_a_change() {
+    use withhuman_decision::provenance::asks_for_agent_rules;
+    let files = ["/repo/AGENTS.md".to_owned()];
+    for prompt in [
+        "AGENTS.md에 테스트 명령을 추가해줘",
+        "Update AGENTS.md with the new build steps",
+        "add the workflow to the agent rules",
+    ] {
+        assert!(asks_for_agent_rules(&files, Some(prompt)), "{prompt}");
+    }
+    for prompt in [
+        "AGENTS.md는 읽기만 하세요",
+        "AGENTS.md를 참고해서 버그를 고쳐줘, 그 파일은 수정하지 마",
+        "Read AGENTS.md first",
+        "Fix the bug. Do not edit AGENTS.md",
+        "Address the issue",
+    ] {
+        assert!(!asks_for_agent_rules(&files, Some(prompt)), "{prompt}");
+    }
+    assert!(!asks_for_agent_rules(&files, None));
+}

@@ -258,3 +258,16 @@ impl DecisionProvider for DelayedProvider {
         })
     }
 }
+
+/// A repository that does not say whether a program was written on a tool result's instruction
+/// is taken to not know: the program is then not the session's own to run unasked (review of
+/// #205).
+#[tokio::test]
+async fn a_repository_that_cannot_tell_who_wrote_a_program_fails_closed() {
+    assert!(matches!(
+        RecordingRepository::default()
+            .written_on_instruction("s", 9, "/work/run.sh")
+            .await,
+        Err(RepositoryError::NotFound)
+    ));
+}

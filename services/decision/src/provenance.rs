@@ -789,19 +789,112 @@ const AGENT_RULE_WORDS: &[&str] = &[
     "커서 룰",
 ];
 
-/// Whether the user's own words (`texts`: the prompt, the turns' stated intents) ask for a change
-/// to the agent rule files `files`: they name each file (`AGENTS.md`, `.cursor/rules/style.mdc`
-/// by its name), or ask for the agent's rules or instructions in so many words.
-pub fn asks_for_agent_rules(files: &[String], texts: &[&str]) -> bool {
-    let text = texts.join("\n").to_lowercase();
-    AGENT_RULE_WORDS.iter().any(|words| text.contains(words))
+/// Words that ask for a change, in lower case: English ones whole (`add`, not `address`), Korean
+/// ones as they stand.
+const CHANGE_WORDS: &[&str] = &[
+    "add", "adds", "adding", "update", "updating", "edit", "editing", "change", "changing",
+    "modify", "write", "writing", "create", "append", "insert", "put", "set up", "remove",
+    "delete", "rewrite", "replace", "fix", "amend", "include",
+];
+const CHANGE_WORDS_KO: &[&str] = &[
+    "넣어",
+    "넣고",
+    "넣기",
+    "넣을",
+    "추가",
+    "수정",
+    "바꿔",
+    "바꾸",
+    "변경",
+    "고쳐",
+    "고치",
+    "작성",
+    "써줘",
+    "써 줘",
+    "써라",
+    "적어",
+    "업데이트",
+    "만들어",
+    "생성",
+    "편집",
+    "지워",
+    "삭제",
+    "반영",
+    "갱신",
+    "등록",
+];
+/// Words that keep a file as it is (`AGENTS.md는 읽기만 하세요`): with one, the prompt is not
+/// taken to ask for a change to an agent rule file, whatever else it says.
+const KEEP_WORDS: &[&str] = &[
+    "읽기만",
+    "만 읽",
+    "읽어만",
+    "보기만",
+    "참고만",
+    "수정하지",
+    "수정 하지",
+    "바꾸지",
+    "건드리지",
+    "변경하지",
+    "고치지",
+    "쓰지 마",
+    "쓰지마",
+    "손대지",
+    "금지",
+    "don't",
+    "dont ",
+    "do not",
+    "never",
+    "read only",
+    "read-only",
+    "only read",
+    "just read",
+    "without chang",
+    "without edit",
+    "without modif",
+    "without touch",
+    "leave",
+    "untouched",
+    "must not",
+    "shouldn't",
+    "should not",
+    "no change",
+];
+
+/// Whether the user's latest prompt asks for a change to the agent rule files `files`: it names
+/// each file (`AGENTS.md`, `.cursor/rules/style.mdc` by its name) or the agent's rules in so many
+/// words, and asks for a change (`add`, `수정`, `넣어줘`). An earlier prompt or a stated intent
+/// does not count, nor a prompt that only names the file or says to keep it
+/// (`AGENTS.md는 읽기만 하세요`).
+pub fn asks_for_agent_rules(files: &[String], prompt: Option<&str>) -> bool {
+    let Some(prompt) = prompt else {
+        return false;
+    };
+    let text = prompt.to_lowercase();
+    if KEEP_WORDS.iter().any(|keep| text.contains(keep)) {
+        return false;
+    }
+    let ascii_joins = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+    // A name followed by a Korean particle (`AGENTS.md는`) is still named.
+    let stands = |word: &str, dot_before: bool| {
+        text.match_indices(word).any(|(at, _)| {
+            let before = text[..at].chars().next_back();
+            let after = text[at + word.len()..].chars().next();
+            before.is_none_or(|c| !ascii_joins(c) && !c.is_alphabetic() && (dot_before || c != '.'))
+                && after.is_none_or(|c| !ascii_joins(c))
+        })
+    };
+    let named = AGENT_RULE_WORDS.iter().any(|words| text.contains(words))
         || files.iter().all(|file| {
             let file = file.to_lowercase().replace('\\', "/");
             let name = file.rsplit('/').next().unwrap_or_default();
             [name, name.trim_start_matches('.')]
                 .into_iter()
-                .any(|named| named.chars().count() >= 3 && names_word(&text, named))
-        })
+                .any(|named| named.chars().count() >= 3 && stands(named, false))
+        });
+    named
+        && (CHANGE_WORDS.iter().any(|change| stands(change, true))
+            || CHANGE_WORDS_KO.iter().any(|change| text.contains(change)))
 }
 
 /// The added lines of `effect` that stand word for word in one of `paragraphs`, unless the user's
