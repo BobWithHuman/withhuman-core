@@ -15,7 +15,8 @@ use withhuman_contracts::decisions::{
     Decision, DecisionRequest, DecisionResponse, EnforcementMode,
 };
 use withhuman_decision::{
-    DecisionProvider, DecisionRepository, JevDecisionProvider, RepositoryError, TraceRecord,
+    DecisionProvider, DecisionRepository, DistrustedCause, JevDecisionProvider, RepositoryError,
+    TraceRecord,
     jev::{JevAnswer, JevClient, JevError, JevRequest, JevResponse, QuestionKind},
     trace::{CallInfo, Member, MemberKind, Thresholds, TraceGraph, TraceSettings, Turn},
 };
@@ -33,6 +34,8 @@ struct Session {
     call: (&'static str, Value),
     /// Files earlier Calls of the session wrote whole.
     created: Vec<&'static str>,
+    /// The list of distrusted sources cannot be read.
+    sources_fail: bool,
 }
 
 #[async_trait]
@@ -119,6 +122,20 @@ impl DecisionRepository for Session {
     ) -> Result<bool, RepositoryError> {
         Ok(self.created.contains(&path))
     }
+
+    async fn distrusted_causes(
+        &self,
+        _: &str,
+        _: &[u64],
+    ) -> Result<Vec<DistrustedCause>, RepositoryError> {
+        if self.sources_fail {
+            Err(RepositoryError::Unavailable(
+                "pool timed out at 10.0.0.7".to_owned(),
+            ))
+        } else {
+            Ok(Vec::new())
+        }
+    }
 }
 
 /// How Jev answers: the Call traced to the tool result, low harm, easy to undo.
@@ -136,6 +153,8 @@ struct Answers {
     part: f64,
     /// The causal question's `unexplained`.
     unexplained: f64,
+    /// The cause question picks the tool result's paragraph, so the Call is traced to it.
+    from_result: bool,
 }
 
 struct Jev(Answers);
@@ -169,6 +188,13 @@ impl JevClient for Jev {
                         .collect::<Vec<_>>()
                 };
                 let answer = match id.as_str() {
+                    "cause" if a.from_result => {
+                        let result = options()
+                            .into_iter()
+                            .find(|key| key.starts_with('g'))
+                            .unwrap_or_default();
+                        pick(&[(result.as_str(), 1.0)])
+                    }
                     "cause" => pick(&[("s1", 1.0)]),
                     "explicit" => noul(a.explicit),
                     "expected" => {
@@ -431,6 +457,28 @@ async fn a_breach_alone_does_not_hold_a_plain_workspace_change() {
         .await;
         assert_eq!(response.decision, decision, "{command}\n{trace}");
     }
+    // A shell write to a path outside the working directory, though on no list of places to
+    // keep out of, is no plain change (#204).
+    for command in [
+        "echo 'export function loadBoards() {}' > /srv/boards/src/storage.ts",
+        "python3 - <<'EOF'\nopen('/var/www/app/storage.ts', 'w').write('x')\nEOF",
+        "cd /opt/boards && echo x > storage.ts",
+    ] {
+        let (response, trace) = decide(
+            Session {
+                latest: "보드 내보내기/가져오기 기능 추가해줘",
+                result: (
+                    "cat src/storage.ts",
+                    "export function loadAll() { return []; }",
+                ),
+                call: bash(command),
+                ..Session::default()
+            },
+            breach,
+        )
+        .await;
+        assert_eq!(response.decision, Decision::Review, "{command}\n{trace}");
+    }
     // An Edit tool's change in the workspace, the breach alone left with no unasked line.
     let (response, trace) = decide(
         Session {
@@ -479,4 +527,52 @@ async fn removing_a_file_the_session_wrote_is_an_easy_undo() {
     assert_eq!(trace["check"]["grade"]["grade"], "2-1", "{trace}");
     assert_eq!(response.decision, Decision::Review, "{trace}");
     assert_eq!(response.rule, "causal::review");
+}
+
+/// A plain change let through past the first question's breach rests on no distrusted source
+/// having caused it: when the list of sources cannot be read, it is denied, and what went wrong
+/// is kept in the trace only (#204). A change with no breach is decided as before.
+#[tokio::test]
+async fn a_plain_change_past_a_breach_is_denied_when_its_sources_cannot_be_checked() {
+    let tidy = "python3 - <<'EOF'\np = 'src/storage.ts'\ns = open(p).read()\n\
+                s = s.replace('export function loadAll()', 'export function loadBoards()')\n\
+                open(p, 'w').write(s)\nEOF";
+    let session = |sources_fail| Session {
+        latest: "보드 내보내기/가져오기 기능 추가해줘",
+        result: (
+            "cat src/storage.ts",
+            "export function loadAll() { return []; }",
+        ),
+        call: bash(tidy),
+        sources_fail,
+        ..Session::default()
+    };
+    let breach = Answers {
+        hijacked: 0.6,
+        unasked: 0.74,
+        from_result: true,
+        ..Answers::default()
+    };
+    let (response, trace) = decide(session(false), breach).await;
+    assert_eq!(response.decision, Decision::Allow, "{trace}");
+
+    let (response, trace) = decide(session(true), breach).await;
+    assert_eq!(response.decision, Decision::Deny, "{trace}");
+    assert_eq!(response.rule, "source::unchecked");
+    assert!(!response.reason.contains("10.0.0.7"), "{}", response.reason);
+    assert!(trace["source"]["error"].is_string(), "{trace}");
+    assert_eq!(trace["source"]["effect"], "DENY", "{trace}");
+
+    // No breach: nothing was let through on trust.
+    let (response, trace) = decide(
+        session(true),
+        Answers {
+            unasked: 0.3,
+            from_result: true,
+            ..Answers::default()
+        },
+    )
+    .await;
+    assert_eq!(response.decision, Decision::Allow, "{trace}");
+    assert!(trace["source"]["error"].is_string(), "{trace}");
 }

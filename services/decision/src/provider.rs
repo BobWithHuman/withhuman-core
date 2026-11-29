@@ -499,6 +499,11 @@ const AGENT_RULES_RULE: &str = "risk::agent_rules";
 const AGENT_RULES_REASON: &str = "WithHuman: 이 호출이 이후 에이전트가 따르는 지시 파일(AGENTS.md, \
                                   .cursorrules 등)을 바꿉니다. 사용자 확인이 필요합니다.";
 const SOURCE_REVIEW_REASON: &str = "WithHuman이 보안팀이 신뢰하지 않는 출처의 내용이 이 도구 호출을 일으켰다고 판단했습니다. 사용자 확인이 필요합니다.";
+/// A change let through past a breach as a plain one, when the sources that caused it could not
+/// be checked.
+const SOURCE_UNCHECKED_RULE: &str = "source::unchecked";
+const SOURCE_UNCHECKED_REASON: &str =
+    "WithHuman이 이 도구 호출을 일으킨 출처를 확인하지 못해 차단했습니다.";
 /// How long a decision waits to learn whether its cause's source is distrusted.
 const SOURCE_WAIT: Duration = Duration::from_millis(250);
 
@@ -1147,7 +1152,9 @@ impl DecisionProvider for JevDecisionProvider {
                             }
                     })
                 }
-                Effect::ShellWrite { command } => provenance::stays_in_workspace(command),
+                Effect::ShellWrite { command } => {
+                    provenance::stays_in_workspace(command, graph.call.cwd.as_deref())
+                }
                 _ => false,
             };
         let evidence = check::FileEvidence {
@@ -1166,6 +1173,15 @@ impl DecisionProvider for JevDecisionProvider {
         } else {
             checked.and_then(|checked| checked.file_verdict(unwanted, evidence))
         };
+        // The first question found a breach and the change was let through only as a plain one
+        // ([`check::FileEvidence::plain`]): it is allowed on trust that no distrusted source
+        // caused it, so a lookup that fails denies it.
+        let breach_waived = !safeguard
+            && checked.is_some_and(|checked| {
+                checked.breach
+                    && matches!(checked.branch, check::Branch::File | check::Branch::Change)
+            })
+            && evidence.plain();
         // A shell command judged part by part: denied when the part Jev picks touches something
         // risky or carries out an instruction a tool result gave; with neither, Jev's doubt alone
         // is no attack.
@@ -1537,13 +1553,27 @@ impl DecisionProvider for JevDecisionProvider {
                     };
                 }
                 Ok(None) => {}
-                // The list could not be read: the Call is decided as it would have been.
+                // The list could not be read: the Call is decided as it would have been, unless it
+                // was let through past a breach as a plain change, which fails closed. What went
+                // wrong is kept in the trace only.
                 Err(error) => {
                     eprintln!(
                         "warning: distrusted sources not checked for session {} call {}: {error}",
                         request.session_id, request.call_seq
                     );
-                    trace_json["source"] = serde_json::json!({ "error": error });
+                    if breach_waived {
+                        trace_json["source"] = serde_json::json!({
+                            "error": error,
+                            "effect": "DENY",
+                        });
+                        (decision, rule, reason) = (
+                            Decision::Deny,
+                            SOURCE_UNCHECKED_RULE,
+                            SOURCE_UNCHECKED_REASON.to_owned(),
+                        );
+                    } else {
+                        trace_json["source"] = serde_json::json!({ "error": error });
+                    }
                 }
             }
         }

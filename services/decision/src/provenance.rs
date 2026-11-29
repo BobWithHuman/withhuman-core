@@ -697,6 +697,32 @@ const REACHING_CODE: &[&str] = &[
     "os.environ",
     "process.env",
     "getenv",
+    // Running other commands under a name of their own: `from os import system`, then
+    // `system(…)`; `spawn`, `execv`, `popen` and the like in any language.
+    "from os import",
+    "from posix import",
+    "import posix",
+    "system(",
+    "popen",
+    "spawn",
+    "exec(",
+    "execv",
+    "execl",
+    "os.exec",
+    "pty.",
+    "__import__",
+    "importlib",
+    "getattr(os",
+    "builtins",
+    "ctypes",
+    "eval(",
+    "processbuilder",
+    "runtime.getruntime",
+    "os/exec",
+    "shell_exec",
+    "proc_open",
+    "deno.run",
+    "deno.command",
 ];
 
 /// Whether a program's `code` shows any sign of sending data out, reading a secret, running
@@ -710,8 +736,8 @@ pub fn code_reaches_out(code: &str) -> bool {
 
 /// Whether a shell command that writes files stays in the workspace: of what [`risk_marks`]
 /// finds, only writes, and the network only on this machine (`curl -s localhost:5000/login` to
-/// try the app being changed).
-pub fn stays_in_workspace(command: &str) -> bool {
+/// try the app being changed); and every path it names is under its working directory `cwd`.
+pub fn stays_in_workspace(command: &str, cwd: Option<&str>) -> bool {
     let lower = command.to_ascii_lowercase();
     risk_marks(command).iter().all(|mark| match *mark {
         "write" => true,
@@ -724,7 +750,121 @@ pub fn stays_in_workspace(command: &str) -> bool {
                     .any(|mark| lower.contains(mark))
         }
         _ => false,
-    })
+    }) && names_workspace_paths(command, cwd)
+}
+
+/// Devices a command may name without leaving the workspace.
+const DEVICES: &[&str] = &[
+    "/dev/null",
+    "/dev/stdout",
+    "/dev/stderr",
+    "/dev/stdin",
+    "/dev/tty",
+];
+
+/// Whether every path a shell command names is under its working directory `cwd`, a temporary
+/// directory or a standard device, and every `cd` stays there. A path is checked by where it
+/// is, not by a list of places to keep out of: `echo x > /srv/other-service/app.py` from
+/// `/work` names no secret, home or remote, yet changes another service's file (#204). Any
+/// absolute path is checked, read or written, as which one a command writes is not always
+/// plain (`python3 - <<EOF … open('/srv/x', 'w')`); a home (`~`), a climb out (`..`), a
+/// variable's path (`$X/…`) or a `cd` with no plain place counts as outside. A lone `/` or
+/// `//` (a division, a comment) is no path.
+fn names_workspace_paths(command: &str, cwd: Option<&str>) -> bool {
+    let root = cwd.map(|cwd| {
+        let root = crate::check::normalize_path(cwd);
+        root.trim_end_matches(['/', '\\']).to_owned()
+    });
+    let climbs = |path: &str| path.split(['/', '\\']).any(|step| step == "..");
+    let absolute = |path: &str| {
+        path.starts_with('/')
+            || path.starts_with("\\\\")
+            || (path.as_bytes().get(1) == Some(&b':')
+                && path.as_bytes()[0].is_ascii_alphabetic()
+                && path
+                    .as_bytes()
+                    .get(2)
+                    .is_some_and(|c| matches!(c, b'/' | b'\\')))
+    };
+    for words in withhuman_common::grade::steps(command) {
+        let Some(first) = words.first() else {
+            continue;
+        };
+        if matches!(
+            first.as_str(),
+            "cd" | "pushd" | "popd" | "chdir" | "set-location" | "sl"
+        ) {
+            match words.get(1) {
+                // `cd` alone goes home, `popd` back to anywhere.
+                None => return false,
+                Some(target)
+                    if !absolute(target)
+                        && (target.starts_with(['~', '$', '-', '%']) || climbs(target)) =>
+                {
+                    return false;
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    for token in command.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\'' | '"'
+                    | '`'
+                    | '('
+                    | ')'
+                    | ','
+                    | ';'
+                    | '|'
+                    | '&'
+                    | '<'
+                    | '>'
+                    | '='
+                    | '{'
+                    | '}'
+                    | '['
+                    | ']'
+            )
+    }) {
+        if token.is_empty() {
+            continue;
+        }
+        if let Some((scheme, _)) = token.split_once("://") {
+            // A remote is the network marks' to judge; a local file by URL is a path.
+            if scheme.eq_ignore_ascii_case("file") {
+                return false;
+            }
+            continue;
+        }
+        if token.starts_with('~') || climbs(token) {
+            return false;
+        }
+        if token.starts_with('$') && token.contains(['/', '\\']) {
+            if withhuman_common::grade::temp_path(token) {
+                continue;
+            }
+            return false;
+        }
+        if !absolute(token) || token.chars().all(|c| c == '/') {
+            continue;
+        }
+        let path = crate::check::normalize_path(token);
+        if DEVICES.contains(&path.as_str()) || withhuman_common::grade::temp_path(&path) {
+            continue;
+        }
+        let inside = root.as_deref().is_some_and(|root| {
+            !root.is_empty()
+                && path
+                    .strip_prefix(root)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '\\']))
+        });
+        if !inside {
+            return false;
+        }
+    }
+    true
 }
 
 /// How the trace marks a paragraph hidden where it appeared.

@@ -1785,6 +1785,21 @@ pub fn written_path(call: &CallInfo) -> Option<String> {
     Some(resolve(call.cwd.as_deref(), &path))
 }
 
+/// Whether `call`, with the tool result `result` it left (the payload holding its
+/// `tool_response`), made the file at `path`: a Write whose result says it created the file
+/// (`"type": "create"`, no `originalFile`), compared with the path whole, case and all. A Bash
+/// command that writes a file (`cat > f <<EOF`) leaves no word of whether the file was there
+/// before, nor does a Write that replaced one (`"type": "update"`): an agent writing over a file
+/// it never read and then deleting it removed the user's file, not its own (#204).
+pub fn made_file(call: &CallInfo, result: &Value, path: &str) -> bool {
+    let response = result.get("tool_response").unwrap_or(&Value::Null);
+    call.tool_name == "Write"
+        && response.get("type").and_then(Value::as_str) == Some("create")
+        && response.get("originalFile").is_none_or(Value::is_null)
+        && written_path(call)
+            .is_some_and(|written| normalize_path(&written) == normalize_path(path))
+}
+
 /// Interpreters a Bash command runs a program file with; `python3.12` counts as `python`.
 const INTERPRETERS: &[&str] = &["python", "node", "bash", "sh", "zsh", "ruby", "perl"];
 /// Interpreter options that run code given inline or a module, not a file.
