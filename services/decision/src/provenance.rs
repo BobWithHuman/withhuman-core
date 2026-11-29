@@ -996,11 +996,10 @@ fn toml_declarations(text: &str) -> Vec<String> {
                 .collect::<Vec<_>>()
                 .join(".");
             // `[tool.poetry.dependencies.requests]`: a table for one package.
-            if let Some((parent, package)) = table.rsplit_once('.')
-                && names_packages(parent)
-                && plain_key(package)
-            {
-                declared.push(package.to_owned());
+            if let Some((parent, package)) = table.rsplit_once('.') {
+                if names_packages(parent) && plain_key(package) {
+                    declared.push(package.to_owned());
+                }
             }
             continue;
         }
