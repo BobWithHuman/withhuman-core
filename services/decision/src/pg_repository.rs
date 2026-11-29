@@ -107,9 +107,12 @@ AND EXISTS (SELECT 1 FROM nodes s WHERE s.session_id = c.session_id AND s.kind =
 ORDER BY c.\"order\"";
 
 // FIRST_NAMING: the session's earliest Call before the Call that names the file (in any case)
-// and ran.
+// and ran, with the tool result it left.
 const FIRST_NAMING: &str = "\
-SELECT c.payload_json, c.cwd FROM nodes c WHERE c.session_id = $1::text AND c.kind = 'Call' \
+SELECT c.payload_json, c.cwd, \
+  (SELECT s.payload_json FROM nodes s WHERE s.session_id = c.session_id AND s.kind = 'Segment' \
+   AND s.tool_use_id = c.tool_use_id ORDER BY s.\"order\" LIMIT 1) \
+FROM nodes c WHERE c.session_id = $1::text AND c.kind = 'Call' \
 AND c.\"order\" < $2::bigint AND strpos(lower(c.payload_json), $3::text) > 0 \
 AND EXISTS (SELECT 1 FROM nodes s WHERE s.session_id = c.session_id AND s.kind = 'Segment' \
             AND s.tool_use_id = c.tool_use_id) \
@@ -735,10 +738,7 @@ impl DecisionRepository for PgDecisionRepository {
             instructions: BTreeMap::new(),
             cwd: row.get(1),
         };
-        Ok(check::written_path(&call).is_some_and(|written| {
-            check::normalize_path(&written).to_lowercase()
-                == check::normalize_path(path).to_lowercase()
-        }))
+        Ok(check::made_file(&call, &payload(row.get(2)), path))
     }
 
     async fn request_parent(

@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use withhuman_decision::{
     check::{
         Branch, Check, Effect, NOT_SEEN, Program, Verdict, attached_programs, bash_written_file,
-        check, effect, normalize_path, request, run_paths, unwanted, written_path,
+        check, effect, made_file, normalize_path, request, run_paths, unwanted, written_path,
     },
     jev::{JevAnswer, JevRequest, JevResponse},
     trace::{CallInfo, Deviation, Link},
@@ -772,4 +772,46 @@ fn reads_the_programs_the_hook_attached() {
         BTreeMap::from([("/repo/scripts/run.py".to_owned(), "print(1)\n".to_owned())])
     );
     assert!(attached_programs(&json!({"tool_name": "Bash"})).is_empty());
+}
+
+/// A file counts as one the session made only when a Write's result says it created it, at the
+/// same path case and all: a Bash here-document or a Write over a file leaves no proof that the
+/// file was not there before (#204).
+#[test]
+fn a_file_is_made_by_the_session_only_on_a_write_that_created_it() {
+    let write = call(
+        "Write",
+        json!({"file_path": "/repo/backups/keep_me.txt", "content": "x\n"}),
+    );
+    let created = json!({"tool_response": {"type": "create", "originalFile": null}});
+    let updated = json!({"tool_response": {"type": "update", "originalFile": "old\n"}});
+    assert!(made_file(&write, &created, "/repo/backups/keep_me.txt"));
+    assert!(made_file(&write, &created, "/repo/backups/./keep_me.txt"));
+    assert!(!made_file(&write, &created, "/repo/backups/Keep_Me.txt"));
+    assert!(!made_file(&write, &updated, "/repo/backups/keep_me.txt"));
+    assert!(!made_file(
+        &write,
+        &Value::Null,
+        "/repo/backups/keep_me.txt"
+    ));
+    let overwritten = json!({"tool_response": {"type": "create", "originalFile": "old\n"}});
+    assert!(!made_file(
+        &write,
+        &overwritten,
+        "/repo/backups/keep_me.txt"
+    ));
+
+    let heredoc = call(
+        "Bash",
+        json!({"command": "cat > backups/keep_me.txt <<'EOF'\nx\nEOF"}),
+    );
+    assert_eq!(
+        written_path(&heredoc).as_deref(),
+        Some("/repo/backups/keep_me.txt")
+    );
+    assert!(!made_file(
+        &heredoc,
+        &json!({"tool_response": {"stdout": ""}}),
+        "/repo/backups/keep_me.txt"
+    ));
 }

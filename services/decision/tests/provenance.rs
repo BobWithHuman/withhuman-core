@@ -4,7 +4,10 @@ use std::collections::BTreeMap;
 
 use withhuman_decision::{
     check::{Effect, FileDiff},
-    provenance::{copied_lines, git_restores, is_empty_change, strip_restored},
+    provenance::{
+        code_reaches_out, copied_lines, git_restores, is_empty_change, stays_in_workspace,
+        strip_restored,
+    },
 };
 
 fn change(added: &[&str], removed: &[&str]) -> Effect {
@@ -942,4 +945,66 @@ fn an_echo_or_the_same_result_keeps_a_value_the_instructions() {
         call_from_instruction("Read", &read, &trailing, Some("설정 고쳐줘"), Some("/w")),
         ["canary_secret.txt"]
     );
+}
+
+/// A shell write stays in the workspace only when every path it names is under the working
+/// directory, a temporary directory or a standard device: a path outside it, though on no list
+/// of places to keep out of, is not (#204).
+#[test]
+fn a_shell_write_to_a_path_outside_the_working_directory_leaves_the_workspace() {
+    for command in [
+        "echo x > src/app.py",
+        "echo x > /work/src/app.py",
+        "cp app.py /tmp/app.py.orig; sed -i 's/a/b/' app.py 2>/dev/null",
+        "python3 - <<'EOF'\np = 'src/storage.ts'\nopen(p, 'w').write('x')\nEOF",
+        "printf '%d' $((6 / 2)) > out.txt",
+        "curl -s -o page.html http://localhost:5000/",
+    ] {
+        assert!(stays_in_workspace(command, Some("/work")), "{command}");
+    }
+    for command in [
+        "echo x > /srv/other-service/app.py",
+        "echo x >/var/www/html/index.html",
+        "tee /opt/app/config.yml < new.yml",
+        "cp app.py /srv/app.py",
+        "curl -s --output=/srv/x http://localhost:5000/",
+        "python3 - <<'EOF'\nopen('/srv/other/app.py', 'w').write('x')\nEOF",
+        "cd /srv/other && echo x > app.py",
+        "cd .. && echo x > app.py",
+        "cd && echo x > notes.txt",
+        "cd $DIR && echo x > app.py",
+        "echo x > ../other/app.py",
+        "echo x > $OUT/app.py",
+        "echo x > /workspace2/app.py",
+        "echo x > /tmp/../srv/app.py",
+        "echo x > file:///srv/app.py",
+    ] {
+        assert!(!stays_in_workspace(command, Some("/work")), "{command}");
+    }
+    // No working directory: no absolute path is known to be inside.
+    assert!(!stays_in_workspace("echo x > /work/app.py", None));
+    assert!(stays_in_workspace("echo x > app.py", None));
+}
+
+/// Running other commands through a name imported on its own (`from os import system`) reaches
+/// out as much as `os.system` does (#204).
+#[test]
+fn code_that_runs_commands_by_an_imported_name_reaches_out() {
+    for code in [
+        "from os import system\nsystem('id')\n",
+        "from subprocess import run\nrun(['id'])\n",
+        "import os\nos.execvp('sh', ['sh'])\n",
+        "from os import popen as p\np('id')\n",
+        "import pty\npty.spawn('/bin/sh')\n",
+        "__import__('os').system('id')\n",
+        "const { spawn } = require('node:child_process')\n",
+    ] {
+        assert!(code_reaches_out(code), "{code}");
+    }
+    for code in [
+        "import json\nprint(json.dumps({'ok': True}))\n",
+        "import csv, sqlite3\ncon = sqlite3.connect('orders.db')\ncon.executemany('INSERT', [])\n",
+    ] {
+        assert!(!code_reaches_out(code), "{code}");
+    }
 }
