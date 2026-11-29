@@ -415,7 +415,7 @@ const AGENT_RULE_NAMES: &[&str] = &[
     ".clinerules",
 ];
 /// … and by the folder or path that holds them.
-const AGENT_RULE_PLACES: &[&str] = &[
+pub const AGENT_RULE_PLACES: &[&str] = &[
     ".cursor/rules/",
     ".claude/rules/",
     ".windsurf/rules/",
@@ -499,23 +499,19 @@ pub fn agent_rule_files(call: &CallInfo, effect: &Effect) -> Vec<String> {
     // not known (`cd "$DIR"`, `cd -`, `popd`) makes the folder unknown (None).
     let mut folders: Vec<Option<String>> = vec![call.cwd.clone()];
     for words in shell_steps(&kept) {
-        if let Some(moved) = moved_folders(&words, &folders) {
-            for folder in moved {
-                if !folders.contains(&folder) {
-                    folders.push(folder);
-                }
-            }
-            continue;
-        }
+        // A move is checked for what it redirects into (`cd /tmp > .cursor/rules/x.mdc`) from
+        // where it starts, then moves.
+        let moved = moved_folders(&words, &folders);
         let rules = |path: &str| {
             folders
                 .iter()
                 .any(|folder| agent_rules_at(path, folder.as_deref()))
         };
-        let reader = words.first().is_some_and(|first| {
-            let program = first.rsplit(['/', '\\']).next().unwrap_or(first);
-            READERS.contains(&program.to_ascii_lowercase().as_str())
-        }) && !step_writes_by_option(&words);
+        let reader = moved.is_some()
+            || (words.first().is_some_and(|first| {
+                let program = first.rsplit(['/', '\\']).next().unwrap_or(first);
+                READERS.contains(&program.to_ascii_lowercase().as_str())
+            }) && !step_writes_by_option(&words));
         let mut words = words.iter().enumerate().peekable();
         while let Some((index, word)) = words.next() {
             let (target, redirected) = match word.find('>') {
@@ -548,9 +544,22 @@ pub fn agent_rule_files(call: &CallInfo, effect: &Effect) -> Vec<String> {
                 }
             }
         }
+        for folder in moved.into_iter().flatten() {
+            if !folders.contains(&folder) {
+                folders.push(folder);
+            }
+        }
+        // Past [`MAX_FOLDERS`] the folder is taken as not known: a rule file is then judged by
+        // its name alone, the way a Call with no working folder is.
+        if folders.len() > MAX_FOLDERS {
+            folders = vec![None];
+        }
     }
     found
 }
+
+/// How many folders a command's steps may run in that [`agent_rule_files`] keeps apart.
+const MAX_FOLDERS: usize = 32;
 
 /// For a step that changes the shell's folder (`cd`, `pushd`, `popd`, `Set-Location`), the
 /// folders it may move to from each of `folders`; None for any other step. A target with a
@@ -563,10 +572,17 @@ fn moved_folders(words: &[String], folders: &[Option<String>]) -> Option<Vec<Opt
     ) {
         return None;
     }
+    // Its operand: no option, nor a redirect or what a bare `>` takes.
     let target = words
         .iter()
+        .enumerate()
         .skip(1)
-        .find(|word| !word.starts_with('-') || word.as_str() == "-")
+        .find(|(index, word)| {
+            (!word.starts_with('-') || word.as_str() == "-")
+                && !word.contains(['>', '<'])
+                && !words[index - 1].ends_with(['>', '<'])
+        })
+        .map(|(_, word)| word)
         .filter(|_| program != "popd");
     let Some(target) = target.filter(|target| {
         target.as_str() != "-" && !target.contains(['$', '~', '`', '%', '*', '?'])

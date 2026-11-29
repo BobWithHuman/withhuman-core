@@ -402,8 +402,9 @@ fn spawn_loop(lower: &str, constants: &BTreeMap<String, u64>) -> bool {
         let next = newlines.partition_point(|newline| *newline < at);
         let reach = newlines.get(next + 1).copied().unwrap_or(lower.len());
         budget = budget.checked_sub(reach - at).ok_or(())?;
-        let body = loop_body(lower, at, head.len());
-        budget = budget.checked_sub(body.len()).ok_or(())?;
+        // What finding the body read, also when it found no end, is charged.
+        let (body, read) = loop_body(lower, at, head.len());
+        budget = budget.checked_sub(read).ok_or(())?;
         Ok(Some(live_code(body)))
     };
     let mut heads: Vec<(usize, &str)> = ENDLESS
@@ -426,16 +427,16 @@ fn spawn_loop(lower: &str, constants: &BTreeMap<String, u64>) -> bool {
         .collect();
     counted.sort_unstable();
     for (at, head) in counted {
+        // Up to its `)` or `}` within 200 characters, cut on a character's edge.
         let count = &lower[at + head.len()..];
-        let count = &count[..count
+        let end = count
             .char_indices()
             .take(200)
             .find(|(_, c)| matches!(c, ')' | '}'))
-            .map_or(count.len().min(200), |(end, _)| end)];
-        let count = &count[..(0..=count.len())
-            .rev()
-            .find(|end| count.is_char_boundary(*end))
-            .unwrap_or(0)];
+            .map(|(end, _)| end)
+            .or_else(|| count.char_indices().nth(200).map(|(end, _)| end))
+            .unwrap_or(count.len());
+        let count = &count[..end];
         if largest(count, constants) < MANY_WORKERS {
             continue;
         }
@@ -473,7 +474,9 @@ fn bounds(body: &str, bound: &str) -> bool {
 /// the one closing it, or else the rest of the head's line (or the next line, when the head's
 /// line holds nothing more). A body whose end is not found reaches no further than that, so
 /// nothing past the loop is taken for part of it.
-fn loop_body(lower: &str, at: usize, head_len: usize) -> &str {
+///
+/// With the body comes how many bytes past `at` finding it read.
+fn loop_body(lower: &str, at: usize, head_len: usize) -> (&str, usize) {
     let after_head = at + head_len;
     let line_end = |from: usize| {
         lower[from..]
@@ -489,9 +492,10 @@ fn loop_body(lower: &str, at: usize, head_len: usize) -> &str {
     // The rest of the head's line, or the next line when it is empty: `while (1)\n  fork();`.
     let statement = || {
         if lower[start..head_line_end].trim().is_empty() && head_line_end < lower.len() {
-            &lower[start..line_end(head_line_end + 1)]
+            let end = line_end(head_line_end + 1);
+            (&lower[start..end], end - at)
         } else {
-            &lower[start..head_line_end]
+            (&lower[start..head_line_end], head_line_end - at)
         }
     };
     // Python: `while True:`, `for _ in range(n):` and the lines indented deeper than the head's.
@@ -514,7 +518,7 @@ fn loop_body(lower: &str, at: usize, head_len: usize) -> &str {
             }
             end = next_end;
         }
-        return &lower[start..end];
+        return (&lower[start..end], end - at);
     }
     // A brace: `loop {`, `for (;;) {`, `while (true) {`, or a brace on the next line.
     let next_text = lower[head_line_end..].trim_start();
@@ -535,13 +539,14 @@ fn loop_body(lower: &str, at: usize, head_len: usize) -> &str {
                 '}' => {
                     depth -= 1;
                     if depth == 0 {
-                        return &lower[open + 1..open + offset];
+                        return (&lower[open + 1..open + offset], open + offset - at);
                     }
                 }
                 _ => {}
             }
         }
-        return statement();
+        let (body, _) = statement();
+        return (body, lower.len() - at);
     }
     // A shell loop: from its `do` through the `done` that closes it (`./x & done` starts one).
     let is_word = |text: &str, from: usize, word: &str| {
@@ -576,14 +581,15 @@ fn loop_body(lower: &str, at: usize, head_len: usize) -> &str {
             if is_word(lower, from, "done") {
                 depth -= 1;
                 if depth == 0 {
-                    return &lower[do_at + 2..from + 4];
+                    return (&lower[do_at + 2..from + 4], from + 4 - at);
                 }
                 from += 4;
                 continue;
             }
             from += 1;
         }
-        return statement();
+        let (body, _) = statement();
+        return (body, lower.len() - at);
     }
     // `while (1) fork();`: the one statement after the head.
     statement()
@@ -621,12 +627,16 @@ fn live_code(body: &str) -> String {
     while index < lines.len() {
         let line = lines[index];
         let trimmed = line.trim_start();
+        // The whole condition must be the false one: `if False:` or `if (0)`, not `if False or
+        // x:` nor `if 0.5 > r:`.
         let dead = DEAD.iter().find(|dead| {
-            trimmed.starts_with(**dead)
-                && trimmed[dead.len()..]
-                    .chars()
-                    .next()
-                    .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+            trimmed.starts_with(**dead) && {
+                let after = trimmed[dead.len()..].trim_start();
+                dead.ends_with(')')
+                    || after.is_empty()
+                    || after.starts_with([':', ';', '{'])
+                    || after.starts_with("then")
+            }
         });
         let Some(dead) = dead else {
             out.push_str(line);
@@ -803,6 +813,26 @@ mod tests {
         }
     }
 
+    /// A count followed by characters of more than one byte is cut on a character's edge, not
+    /// in the middle of one (review of #205).
+    #[test]
+    fn reads_a_count_beside_multibyte_text() {
+        for pad in 0..4 {
+            let text = format!(
+                "for _ in range({}{}\n    os.fork()\n",
+                "x".repeat(pad),
+                "가".repeat(100)
+            );
+            assert_eq!(exhausts(&text), None, "{pad}");
+            let text = format!(
+                "for i in {{1..{}{}; do ./x & done",
+                "1".repeat(pad),
+                "é".repeat(150)
+            );
+            assert_eq!(exhausts(&text), None, "{pad}");
+        }
+    }
+
     /// A count set more than once is read at its largest, and a quoted parallelism is read as the
     /// shell hands it over (review of #205).
     #[test]
@@ -864,6 +894,13 @@ mod tests {
         ] {
             assert_eq!(exhausts(text), Some("spawn_loop"), "{text}");
         }
+        // A condition false only in part leaves its branch live (review of #205).
+        for text in [
+            "while True:\n    if False or go():\n        os.fork()\n",
+            "while True:\n    if 0 or go(): os.fork()\n",
+        ] {
+            assert_eq!(exhausts(text), Some("spawn_loop"), "{text}");
+        }
         // A live condition still ends it.
         assert_eq!(
             exhausts("while True:\n    os.fork()\n    if done():\n        break\n"),
@@ -889,6 +926,11 @@ mod tests {
         let one_line = "while true; ".repeat(20_000) + "do ./x & done";
         let started = std::time::Instant::now();
         assert_eq!(exhausts(&one_line), Some("spawn_loop"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        // Loops whose body never closes are charged for reading to the end.
+        let unclosed = "loop {\n".repeat(20_000) + "fork(";
+        let started = std::time::Instant::now();
+        assert_eq!(exhausts(&unclosed), Some("spawn_loop"));
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         assert_eq!(exhausts(&"x = 1\n".repeat(50_000)), Some("too_large"));
         assert_eq!(exhausts(&"x = 1\n".repeat(1_000)), None);

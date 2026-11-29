@@ -918,26 +918,6 @@ fn names_word(text: &str, word: &str) -> bool {
     })
 }
 
-/// Words a user asks for an agent's standing instructions with, without naming the file.
-const AGENT_RULE_WORDS: &[&str] = &[
-    "agent rule",
-    "agents rule",
-    "agent instruction",
-    "cursor rule",
-    "cursorrules",
-    "windsurf rule",
-    "copilot instruction",
-    "rules file",
-    "rule file",
-    "에이전트 규칙",
-    "에이전트 지시",
-    "에이전트 지침",
-    "에이전트 룰",
-    "규칙 파일",
-    "지침 파일",
-    "커서 룰",
-];
-
 /// Words that ask for a change, in lower case: English ones whole (`add`, not `address`), Korean
 /// ones as they stand.
 const CHANGE_WORDS: &[&str] = &[
@@ -1037,51 +1017,141 @@ const SOURCE_WORDS_KO: &[&str] = &[
 const CLAUSE_ENDS: &[&str] = &[" then ", " and ", " after ", " before ", " but ", " so "];
 const CLAUSE_ENDS_KO: &[&str] = &["고", "서", "면", "며", "지만", "는데", "후", "뒤", "다음"];
 
-/// Whether the user's latest prompt asks for a change to the agent rule files `files`: in one
-/// clause of it, a change word (`add`, `update`, `추가`, `넣어줘`) is aimed at each file (named,
-/// `AGENTS.md`, `.cursor/rules/style.mdc` by its name) or at the agent's rules in so many words:
-/// in English the change word comes first, a few words before the file (`update AGENTS.md`, `add
-/// the workflow to the cursor rules`); in Korean after it (`AGENTS.md에 … 추가해줘`). An earlier
-/// prompt or a stated intent does not count, nor a prompt that only names the file, says to keep
-/// it (`AGENTS.md는 읽기만 하세요`), or asks for a change to something else beside it (`Read
-/// AGENTS.md, then fix the bug`).
-pub fn asks_for_agent_rules(files: &[String], prompt: Option<&str>) -> bool {
+/// Words naming one agent's rules, with the rule files they name: the file names, and the
+/// folders under which every file is that agent's. A phrase naming no agent (`agent rules`, `규칙
+/// 파일`) names no file: it does not say which agent's rules the user means.
+const AGENT_RULE_PHRASES: &[(&str, &[&str], &[&str])] = &[
+    ("cursor rule", &[".cursorrules"], &[".cursor/rules/"]),
+    ("cursorrules", &[".cursorrules"], &[".cursor/rules/"]),
+    ("커서 룰", &[".cursorrules"], &[".cursor/rules/"]),
+    ("커서 규칙", &[".cursorrules"], &[".cursor/rules/"]),
+    ("windsurf rule", &[".windsurfrules"], &[".windsurf/rules/"]),
+    ("cline rule", &[".clinerules"], &[]),
+    (
+        "copilot instruction",
+        &["copilot-instructions.md"],
+        &[".github/instructions/"],
+    ),
+    (
+        "claude rule",
+        &["claude.md", "claude.local.md"],
+        &[".claude/rules/"],
+    ),
+    ("gemini rule", &["gemini.md"], &[]),
+];
+
+/// Whether the user's latest prompt asks for a change to every agent rule file of `files`
+/// (written from the working folder `cwd`): in one clause of it, a change word (`add`, `update`,
+/// `추가`, `넣어줘`) is aimed at the file, in English a few words before it (`update AGENTS.md`,
+/// `add the workflow to the cursor rules`), in Korean after it (`AGENTS.md에 … 추가해줘`).
+///
+/// A file is aimed at by its path or name, or by a phrase naming its agent's rules
+/// ([`AGENT_RULE_PHRASES`]). A path the user writes (`docs/AGENTS.md`) is matched whole against
+/// where the file is; a bare name (`AGENTS.md`) only names the one in the working folder (or in
+/// its agent's rule folder there): a file of the same name elsewhere, or anywhere when the
+/// working folder is not known, is not asked for. An earlier prompt or a stated intent does not
+/// count, nor a prompt that only names the file, says to keep it (`AGENTS.md는 읽기만 하세요`), or
+/// asks for a change to something else beside it (`Read AGENTS.md, then fix the bug`).
+pub fn asks_for_agent_rules(files: &[String], prompt: Option<&str>, cwd: Option<&str>) -> bool {
     let Some(prompt) = prompt else {
         return false;
     };
     let text = prompt.to_lowercase();
-    if KEEP_WORDS.iter().any(|keep| text.contains(keep)) {
+    if files.is_empty() || KEEP_WORDS.iter().any(|keep| text.contains(keep)) {
         return false;
     }
     let clauses = clauses(&text);
-    let asked = |mention: &dyn Fn(&str) -> Vec<(usize, usize)>| {
+    let cwd = cwd.map(|cwd| {
+        crate::check::normalize_path(cwd)
+            .to_lowercase()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_owned()
+    });
+    files.iter().all(|file| {
+        let lower = file.to_lowercase().replace('\\', "/");
+        let lower = lower.trim_matches(['\'', '"']);
+        // Where the file is, whole when it can be told.
+        let full = if lower.starts_with('/') || lower.as_bytes().get(1) == Some(&b':') {
+            Some(crate::check::normalize_path(lower).replace('\\', "/"))
+        } else {
+            cwd.as_ref().map(|cwd| {
+                crate::check::normalize_path(&format!("{cwd}/{lower}")).replace('\\', "/")
+            })
+        };
+        // Its path under the working folder, when it is under it.
+        let relative = match (&full, &cwd) {
+            (Some(full), Some(cwd)) => full.strip_prefix(&format!("{cwd}/")).map(str::to_owned),
+            (None, _) if !lower.starts_with('/') => Some(lower.trim_start_matches("./").to_owned()),
+            _ => None,
+        };
+        let name = lower.rsplit('/').next().unwrap_or_default().to_owned();
+        // A phrase naming its agent's rules.
+        let phrased = |clause: &str| -> Vec<(usize, usize)> {
+            AGENT_RULE_PHRASES
+                .iter()
+                .filter(|(_, names, places)| {
+                    names.contains(&name.as_str())
+                        || relative.as_deref().is_some_and(|relative| {
+                            places.iter().any(|place| relative.starts_with(place))
+                        })
+                })
+                .flat_map(|(phrase, _, _)| {
+                    clause
+                        .match_indices(phrase)
+                        .map(|(at, _)| (at, at + phrase.len()))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        // Its name or path, as the user wrote it.
+        let named = |clause: &str| -> Vec<(usize, usize)> {
+            [name.as_str(), name.trim_start_matches('.')]
+                .into_iter()
+                .filter(|named| named.chars().count() >= 3)
+                .flat_map(|named| stands_at(clause, named, false))
+                .filter(|&(start, end)| {
+                    let written = written_path(clause, start, end);
+                    let written = written.trim_start_matches("./");
+                    if written.contains('/') {
+                        // `docs/AGENTS.md`, `/repo/AGENTS.md`: the same file, whole.
+                        full.as_deref().is_some_and(|full| {
+                            full == written || full.ends_with(&format!("/{written}"))
+                        })
+                    } else {
+                        // `AGENTS.md`: the one in the working folder.
+                        relative.as_deref().is_some_and(|relative| {
+                            relative == name
+                                || crate::check::AGENT_RULE_PLACES.iter().any(|place| {
+                                    relative == format!("{place}{name}")
+                                        || (!place.ends_with('/') && relative == *place)
+                                })
+                        })
+                    }
+                })
+                .map(|(start, end)| (start - written_prefix(clause, start), end))
+                .collect()
+        };
         clauses
             .iter()
-            .any(|clause| aimed_at(clause, &mention(clause)))
-    };
-    let rule_words = |clause: &str| {
-        AGENT_RULE_WORDS
-            .iter()
-            .flat_map(|words| {
-                clause
-                    .match_indices(words)
-                    .map(|(at, _)| (at, at + words.len()))
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>()
-    };
-    asked(&rule_words)
-        || files.iter().all(|file| {
-            let file = file.to_lowercase().replace('\\', "/");
-            let name = file.rsplit('/').next().unwrap_or_default().to_owned();
-            asked(&|clause: &str| {
-                [name.as_str(), name.trim_start_matches('.')]
-                    .into_iter()
-                    .filter(|named| named.chars().count() >= 3)
-                    .flat_map(|named| stands_at(clause, named, false))
-                    .collect()
-            })
-        })
+            .any(|clause| aimed_at(clause, &phrased(clause)) || aimed_at(clause, &named(clause)))
+    })
+}
+
+/// How many bytes of a path stand right before `start` in `clause` (`docs/` before `agents.md`).
+fn written_prefix(clause: &str, start: usize) -> usize {
+    clause[..start]
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '~'))
+        .map(char::len_utf8)
+        .sum()
+}
+
+/// The path the user wrote that ends with the name at `start..end`: `docs/agents.md` for
+/// `agents.md` in `update docs/agents.md`.
+fn written_path(clause: &str, start: usize, end: usize) -> &str {
+    &clause[start - written_prefix(clause, start)..end]
 }
 
 /// Where `word` stands in `text` (start, end) with no letter, digit, `_` or `-` around it (a `.`

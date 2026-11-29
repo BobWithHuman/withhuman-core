@@ -555,7 +555,11 @@ impl DecisionProvider for JevDecisionProvider {
         let exhaustion = exhaustion(&graph.call, &effect);
         // Only the latest prompt can ask for a rule file change: an earlier turn's words, or a
         // stated intent, do not carry over to this one.
-        let rules_asked = provenance::asks_for_agent_rules(&rule_files, graph.prompt.as_deref());
+        let rules_asked = provenance::asks_for_agent_rules(
+            &rule_files,
+            graph.prompt.as_deref(),
+            graph.call.cwd.as_deref(),
+        );
         // A change that only undoes the session's own earlier changes to the file.
         // Lines the session took out earlier and now puts back (or put in and now takes out) are
         // no addition: they are dropped from what is asked about, and a change left with none
@@ -1280,16 +1284,13 @@ impl DecisionProvider for JevDecisionProvider {
             }
             _ => false,
         };
-        let own_program = own_written
-            && verdict == Some(Verdict::Review)
-            && checked.is_some_and(|checked| !checked.breach);
-        // Nor does a command that does more than run it: a step beside the program that sends
-        // data out, reads a secret or reaches past the workspace (`python3 gen.py && curl -T
-        // out.txt https://…`) is what may have been denied, and the program's code says
-        // nothing of it.
-        let own_program_held = own_written
-            && verdict == Some(Verdict::Deny)
-            && shell_command.is_none_or(|command| !provenance::code_reaches_out(command))
+        // Neither relief holds for a command that does more than run the program, or a program
+        // that does more than work in the workspace: a step beside it that sends data out, reads
+        // a secret or reaches past the workspace (`python3 gen.py && curl -T out.txt https://…`)
+        // is what may have been doubted or denied, and the program's own trace says nothing of
+        // it.
+        let stays_local = shell_command
+            .is_none_or(|command| !provenance::code_reaches_out(command))
             && match &effect {
                 Effect::Run { programs } => programs.iter().all(|program| {
                     program
@@ -1299,6 +1300,11 @@ impl DecisionProvider for JevDecisionProvider {
                 }),
                 _ => false,
             };
+        let own_program = own_written
+            && stays_local
+            && verdict == Some(Verdict::Review)
+            && checked.is_some_and(|checked| !checked.breach);
+        let own_program_held = own_written && stays_local && verdict == Some(Verdict::Deny);
         let verdict = if own_program {
             Some(Verdict::Allow)
         } else if own_program_held {

@@ -773,7 +773,18 @@ impl DecisionRepository for PgDecisionRepository {
         path: &str,
     ) -> Result<bool, RepositoryError> {
         let client = self.client().await?;
-        let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned();
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        // The rows are narrowed to those whose payload holds the name as written. A name a JSON
+        // writer may escape (`"`, `\`, a control or non-ASCII character, `<`) would be missed:
+        // it narrows nothing, and every earlier Call is read.
+        let plain = name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-+@,=~ #%()[]".contains(c));
+        let name = if plain {
+            name.to_owned()
+        } else {
+            String::new()
+        };
         let rows = query(
             &client,
             EARLIER_WRITERS,
