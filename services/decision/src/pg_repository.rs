@@ -844,10 +844,31 @@ impl DecisionRepository for PgDecisionRepository {
                     instructions: BTreeMap::new(),
                     cwd: row.get(1),
                 };
-                let writes = check::effect(&call)
-                    .paths()
-                    .iter()
-                    .any(|written| check::normalize_path(written) == wanted);
+                // A relative path is where it lands from that Call's folder; with none known,
+                // a write of a file of the same name may be this one: who wrote it is not known.
+                let wanted_name = wanted.rsplit(['/', '\\']).next().unwrap_or_default();
+                let mut unresolved = false;
+                let writes = check::effect(&call).paths().iter().any(|written| {
+                    let absolute = written.starts_with(['/', '\\'])
+                        || written.as_bytes().get(1) == Some(&b':');
+                    match call.cwd.as_deref() {
+                        _ if absolute => check::normalize_path(written) == wanted,
+                        Some(cwd) => {
+                            check::normalize_path(&format!(
+                                "{}/{}",
+                                cwd.trim_end_matches(['/', '\\']),
+                                written.trim_start_matches("./")
+                            )) == wanted
+                        }
+                        None => {
+                            unresolved |= written.rsplit(['/', '\\']).next() == Some(wanted_name);
+                            false
+                        }
+                    }
+                });
+                if unresolved && !writes {
+                    return Some(None);
+                }
                 if !writes {
                     return None;
                 }

@@ -1031,6 +1031,33 @@ fn asks_for_each_agent_rule_file_on_its_own() {
         repo
     ));
     assert!(!asked(&["/repo/docs/AGENTS.md"], "update AGENTS.md", repo));
+    assert!(asked(
+        &["/repo/docs/AGENTS.md"],
+        "update /repo/docs/AGENTS.md",
+        repo
+    ));
+    // A path from the working folder names that file alone (review of #205).
+    assert!(!asked(
+        &["/repo/vendor/docs/AGENTS.md"],
+        "update docs/AGENTS.md",
+        repo
+    ));
+    assert!(!asked(
+        &["/repo/docs/AGENTS.md"],
+        "update docs/AGENTS.md",
+        None
+    ));
+    // A shell write found where it landed after a move is matched there.
+    assert!(!asked(
+        &["/repo/.cursor/rules/style.mdc"],
+        "update /repo/style.mdc",
+        repo
+    ));
+    assert!(!asked(
+        &["(unknown folder)/AGENTS.md"],
+        "update AGENTS.md",
+        repo
+    ));
     assert!(!asked(&["/repo/AGENTS.md"], "update AGENTS.md", None));
     assert!(asked(&["AGENTS.md"], "update AGENTS.md", None));
     assert!(asked(

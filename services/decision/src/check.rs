@@ -498,15 +498,13 @@ pub fn agent_rule_files(call: &CallInfo, effect: &Effect) -> Vec<String> {
     // moved to. A `cd` may fail, so the folder before it stays possible; one whose target is
     // not known (`cd "$DIR"`, `cd -`, `popd`) makes the folder unknown (None).
     let mut folders: Vec<Option<String>> = vec![call.cwd.clone()];
+    // Past [`MAX_FOLDERS`], where a step runs is not kept track of: every file a later step
+    // writes is taken for a rule file.
+    let mut overflowed = false;
     for words in shell_steps(&kept) {
         // A move is checked for what it redirects into (`cd /tmp > .cursor/rules/x.mdc`) from
         // where it starts, then moves.
         let moved = moved_folders(&words, &folders);
-        let rules = |path: &str| {
-            folders
-                .iter()
-                .any(|folder| agent_rules_at(path, folder.as_deref()))
-        };
         let reader = moved.is_some()
             || (words.first().is_some_and(|first| {
                 let program = first.rsplit(['/', '\\']).next().unwrap_or(first);
@@ -536,11 +534,31 @@ pub fn agent_rule_files(call: &CallInfo, effect: &Effect) -> Vec<String> {
             let file_like = |target: &str| {
                 redirected || (index > 0 && target.contains('.') && !target.contains(' '))
             };
-            if let Some(target) = target
-                .filter(|target| is_agent_rules(target) || (file_like(target) && rules(target)))
-            {
-                if !found.iter().any(|path| path == target) {
-                    found.push(target.to_owned());
+            let Some(target) = target else {
+                continue;
+            };
+            // The rule file as it lands from each folder the step may run in: whole when the
+            // folder is known, so that what the user asked for is matched against where it is.
+            for folder in &folders {
+                let rule = is_agent_rules(target)
+                    || (file_like(target)
+                        && (overflowed || agent_rules_at(target, folder.as_deref())));
+                if !rule {
+                    continue;
+                }
+                let bare = target.trim_matches(|c| matches!(c, '\'' | '"'));
+                let absolute = bare.starts_with(['/', '\\', '~', '$'])
+                    || bare.as_bytes().get(1) == Some(&b':');
+                let landed = match folder {
+                    _ if absolute => target.to_owned(),
+                    Some(folder) => normalize_path(&resolve(Some(folder), bare)),
+                    // The Call's own folder is not known: the path as written.
+                    None if call.cwd.is_none() => target.to_owned(),
+                    // A folder an earlier move went to that is not known.
+                    None => format!("(unknown folder)/{bare}"),
+                };
+                if !found.contains(&landed) {
+                    found.push(landed);
                 }
             }
         }
@@ -549,10 +567,11 @@ pub fn agent_rule_files(call: &CallInfo, effect: &Effect) -> Vec<String> {
                 folders.push(folder);
             }
         }
-        // Past [`MAX_FOLDERS`] the folder is taken as not known: a rule file is then judged by
-        // its name alone, the way a Call with no working folder is.
+        // Past [`MAX_FOLDERS`] the folders are no longer told apart: the Call's own is kept,
+        // and every file written after is taken for a rule file.
         if folders.len() > MAX_FOLDERS {
-            folders = vec![None];
+            folders = vec![call.cwd.clone(), None];
+            overflowed = true;
         }
     }
     found

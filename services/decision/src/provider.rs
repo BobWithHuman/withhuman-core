@@ -1290,17 +1290,20 @@ impl DecisionProvider for JevDecisionProvider {
         // a secret or reaches past the workspace (`python3 gen.py && curl -T out.txt https://…`)
         // is what may have been doubted or denied, and the program's own trace says nothing of
         // it.
-        let stays_local = shell_command
-            .is_none_or(|command| !provenance::code_reaches_out(command))
-            && match &effect {
-                Effect::Run { programs } => programs.iter().all(|program| {
-                    program
-                        .code
-                        .as_deref()
-                        .is_some_and(|code| !provenance::code_reaches_out(code))
-                }),
-                _ => false,
-            };
+        // The command itself, too, writes only in the workspace (`> out.txt`, not `>
+        // /srv/other/out.txt`).
+        let stays_local = shell_command.is_none_or(|command| {
+            !provenance::code_reaches_out(command)
+                && provenance::stays_in_workspace(command, graph.call.cwd.as_deref())
+        }) && match &effect {
+            Effect::Run { programs } => programs.iter().all(|program| {
+                program
+                    .code
+                    .as_deref()
+                    .is_some_and(|code| !provenance::code_reaches_out(code))
+            }),
+            _ => false,
+        };
         let own_program = own_written
             && stays_local
             && verdict == Some(Verdict::Review)

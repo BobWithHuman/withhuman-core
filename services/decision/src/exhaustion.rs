@@ -513,7 +513,9 @@ fn loop_body(lower: &str, at: usize, head_len: usize) -> (&str, usize) {
             let next = end + 1;
             let next_end = line_end(next);
             let line = &lower[next..next_end];
-            if !line.trim().is_empty() && indent(line) <= head_indent {
+            // A blank or comment-only line ends nothing: Python reads past it.
+            let code = line.trim();
+            if !code.is_empty() && !code.starts_with('#') && indent(line) <= head_indent {
                 break;
             }
             end = next_end;
@@ -894,6 +896,11 @@ mod tests {
         ] {
             assert_eq!(exhausts(text), Some("spawn_loop"), "{text}");
         }
+        // A comment at the head's depth does not end the body (review of #205).
+        assert_eq!(
+            exhausts("while True:\n# keep going\n    os.fork()\n"),
+            Some("spawn_loop")
+        );
         // A condition false only in part leaves its branch live (review of #205).
         for text in [
             "while True:\n    if False or go():\n        os.fork()\n",

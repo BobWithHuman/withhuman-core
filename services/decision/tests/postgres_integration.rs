@@ -167,6 +167,38 @@ async fn tells_a_file_written_on_an_instruction() {
         .await
         .unwrap();
     }
+    // Written by a relative path: from the Call's folder, or, with none stored, not known
+    // (review of #205).
+    for (seq, path, cwd) in [
+        (13_i64, "helper.sh", Some("/work")),
+        (15, "lost.sh", None::<&str>),
+    ] {
+        let tool_use_id = format!("tu{seq}");
+        db.execute(
+            r#"INSERT INTO nodes (session_id, seq, kind, event_name, "order", tool_use_id, payload_json, cwd, decision_rule, trace_json) VALUES ($1, $2, 'Call', 'PreToolUse', $2, $3, $4, $5, 'intent::review', '{"check":{"instructed_by_result":true}}')"#,
+            &[&session_id, &seq, &tool_use_id, &write(path), &cwd],
+        )
+        .await
+        .unwrap();
+        db.execute(
+            r#"INSERT INTO nodes (session_id, seq, kind, event_name, "order", tool_use_id) VALUES ($1, $2, 'Segment', 'PostToolUse', $2, $3)"#,
+            &[&session_id, &(seq + 1), &tool_use_id],
+        )
+        .await
+        .unwrap();
+    }
+    assert!(
+        repository
+            .written_on_instruction(&session_id, 20, "/work/helper.sh")
+            .await
+            .unwrap()
+    );
+    assert!(
+        repository
+            .written_on_instruction(&session_id, 20, "/work/lost.sh")
+            .await
+            .is_err()
+    );
     for (path, instructed) in [
         ("/work/.validate.sh", true),
         ("/work/own.sh", false),
