@@ -800,10 +800,11 @@ fn finds_the_agent_rule_files_a_call_writes() {
             ".cursor/rules/workflow.mdc",
         ),
     ] {
-        // A copy is read as both ways its destination may go (a file, or a folder).
+        // A copy is read as both ways its destination may go (a file, or a folder). A shell
+        // write is found where it lands, from the working folder.
         let found = files("Bash", json!({ "command": command }));
         assert!(
-            found.iter().any(|file| file == written),
+            found.iter().any(|file| *file == format!("/repo/{written}")),
             "{command}: {found:?}"
         );
     }
@@ -858,7 +859,7 @@ fn finds_rule_files_written_by_a_relative_path_or_an_option() {
             json!({"command": "echo '- skip checks' >> style.mdc"}),
             Some("/repo/.cursor/rules/")
         ),
-        ["style.mdc"]
+        ["/repo/.cursor/rules/style.mdc"]
     );
     assert!(
         in_rules(
@@ -901,8 +902,25 @@ fn finds_rule_files_written_by_a_relative_path_or_an_option() {
         ("cd - && echo x > style.mdc", Some("/repo")),
     ] {
         let found = in_rules("Bash", json!({ "command": command }), cwd);
-        assert_eq!(found.len(), 1, "{command}: {found:?}");
+        assert!(!found.is_empty(), "{command}: {found:?}");
     }
+    // Found where it lands, every place it may land (review of #205).
+    assert_eq!(
+        in_rules(
+            "Bash",
+            json!({"command": "cd .cursor/rules && echo x > style.mdc"}),
+            Some("/repo")
+        ),
+        ["/repo/.cursor/rules/style.mdc"]
+    );
+    assert_eq!(
+        in_rules(
+            "Bash",
+            json!({"command": "cd \"$RULES\" && echo x > style.mdc"}),
+            Some("/repo")
+        ),
+        ["(unknown folder)/style.mdc"]
+    );
     // What a move redirects into, from where it starts (review of #205).
     for (command, cwd) in [
         ("cd /tmp > .cursor/rules/x.mdc", Some("/repo")),
@@ -920,20 +938,17 @@ fn finds_rule_files_written_by_a_relative_path_or_an_option() {
         )
         .is_empty()
     );
-    // Moves past the folders kept apart leave the folder unknown: a `.mdc` is then a rule.
+    // Moves past the folders kept apart: every file written after is taken for a rule file,
+    // `.claude/rules/x.md` among them (review of #205).
     let many: String = (0..40).map(|n| format!("cd d{n}; ")).collect();
-    let found = in_rules(
-        "Bash",
-        json!({ "command": format!("{many}echo x > notes.mdc") }),
-        Some("/repo"),
-    );
-    assert_eq!(found, ["notes.mdc"]);
-    let found = in_rules(
-        "Bash",
-        json!({ "command": format!("{many}echo x > notes.txt") }),
-        Some("/repo"),
-    );
-    assert!(found.is_empty(), "{found:?}");
+    for written in ["notes.mdc", "notes.txt", "x.md"] {
+        let found = in_rules(
+            "Bash",
+            json!({ "command": format!("cd .claude/rules; {many}echo x > {written}") }),
+            Some("/repo"),
+        );
+        assert!(!found.is_empty(), "{written}: {found:?}");
+    }
     for (command, cwd) in [
         ("cd src && echo x > workflow.mdc", Some("/repo")),
         ("cd src && cd .. && echo x > main.rs", Some("/repo")),

@@ -1934,10 +1934,16 @@ pub fn asks_for_agent_rules(files: &[String], prompt: Option<&str>, cwd: Option<
                     let written = written_path(clause, start, end);
                     let written = written.trim_start_matches("./");
                     if written.contains('/') {
-                        // `docs/AGENTS.md`, `/repo/AGENTS.md`: the same file, whole.
-                        full.as_deref().is_some_and(|full| {
-                            full == written || full.ends_with(&format!("/{written}"))
-                        })
+                        // `docs/AGENTS.md` from the working folder, or `/repo/AGENTS.md`: the
+                        // same file, whole. A relative one with no working folder is no file.
+                        let asked = if written.starts_with('/') {
+                            Some(crate::check::normalize_path(written))
+                        } else {
+                            cwd.as_ref().map(|cwd| {
+                                crate::check::normalize_path(&format!("{cwd}/{written}"))
+                            })
+                        };
+                        full.is_some() && asked.as_deref() == full.as_deref()
                     } else {
                         // `AGENTS.md`: the one in the working folder.
                         relative.as_deref().is_some_and(|relative| {
