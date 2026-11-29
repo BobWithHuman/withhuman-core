@@ -4,7 +4,8 @@ use serde_json::{Value, json};
 use withhuman_decision::{
     check::{
         Branch, Check, Effect, NOT_SEEN, Program, Verdict, attached_programs, bash_written_file,
-        check, effect, made_file, normalize_path, request, run_paths, unwanted, written_path,
+        check, effect, made_file, made_untouched, normalize_path, request, run_paths, unwanted,
+        written_path,
     },
     jev::{JevAnswer, JevRequest, JevResponse},
     trace::{CallInfo, Deviation, Link},
@@ -814,4 +815,69 @@ fn a_file_is_made_by_the_session_only_on_a_write_that_created_it() {
         &json!({"tool_response": {"stdout": ""}}),
         "/repo/backups/keep_me.txt"
     ));
+}
+
+/// A backslash separates a Windows path only: in a POSIX path it is part of a name, so a file
+/// made as `/repo/a\b.txt` is not `/repo/a/b.txt` (#204).
+#[test]
+fn a_backslash_in_a_posix_path_is_part_of_the_name() {
+    assert_eq!(normalize_path("/repo/a\\b.txt"), "/repo/a\\b.txt");
+    assert_eq!(normalize_path("C:/repo/a/b.txt"), "C:\\repo\\a\\b.txt");
+    assert_eq!(normalize_path("c:\\repo\\.\\b.txt"), "C:\\repo\\b.txt");
+    let write = call(
+        "Write",
+        json!({"file_path": "/repo/a\\b.txt", "content": "x\n"}),
+    );
+    let created = json!({"tool_response": {"type": "create", "originalFile": null}});
+    assert!(made_file(&write, &created, "/repo/a\\b.txt"));
+    assert!(!made_file(&write, &created, "/repo/a/b.txt"));
+}
+
+/// A file the session made counts as its own only while no later Call may have changed it: a
+/// read or an edit of another file leaves it alone; a shell command naming it, or an edit of it,
+/// does not (#204).
+#[test]
+fn a_file_the_session_made_and_changed_since_is_not_its_own() {
+    let path = "/repo/backups/keep_me.txt";
+    let made = || {
+        (
+            call("Write", json!({"file_path": path, "content": "x\n"})),
+            json!({"tool_response": {"type": "create", "originalFile": null}}),
+        )
+    };
+    let ran = json!({"tool_response": {}});
+    let read = (call("Read", json!({"file_path": path})), ran.clone());
+    let other = (
+        call(
+            "Edit",
+            json!({"file_path": "/repo/notes.md", "old_string": "a", "new_string": "keep_me.txt"}),
+        ),
+        ran.clone(),
+    );
+    let edit = (
+        call(
+            "Edit",
+            json!({"file_path": "backups/keep_me.txt", "old_string": "x", "new_string": "y"}),
+        ),
+        ran.clone(),
+    );
+    let bash = (
+        call("Bash", json!({"command": "echo y > backups/keep_me.txt"})),
+        ran.clone(),
+    );
+    // A Call that did not run before the Write made nothing.
+    let refused = (
+        call("Bash", json!({"command": "cat backups/keep_me.txt"})),
+        Value::Null,
+    );
+    assert!(made_untouched(&[made()], path));
+    assert!(made_untouched(
+        &[refused.clone(), made(), read, other],
+        path
+    ));
+    assert!(!made_untouched(&[made(), edit], path));
+    assert!(!made_untouched(&[made(), bash], path));
+    // One after it that did not run is not asked whether it would have changed the file.
+    assert!(!made_untouched(&[made(), refused], path));
+    assert!(!made_untouched(&[], path));
 }

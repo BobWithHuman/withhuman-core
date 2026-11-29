@@ -768,8 +768,9 @@ const DEVICES: &[&str] = &[
 /// `/work` names no secret, home or remote, yet changes another service's file (#204). Any
 /// absolute path is checked, read or written, as which one a command writes is not always
 /// plain (`python3 - <<EOF … open('/srv/x', 'w')`); a home (`~`), a climb out (`..`), a
-/// variable's path (`$X/…`) or a `cd` with no plain place counts as outside. A lone `/` or
-/// `//` (a division, a comment) is no path.
+/// variable (`$X`, `$X/…`, but `$TMPDIR/…`) or a `cd` with no plain place counts as outside. A
+/// lone `/` or `//` (a division, a comment) is no path, but where a `cd`, `pushd` or
+/// `os.chdir(…)` goes, `/` is (`cd / && echo x > etc/motd`).
 fn names_workspace_paths(command: &str, cwd: Option<&str>) -> bool {
     let root = cwd.map(|cwd| {
         let root = crate::check::normalize_path(cwd);
@@ -807,6 +808,11 @@ fn names_workspace_paths(command: &str, cwd: Option<&str>) -> bool {
             }
         }
     }
+    let changes = |token: &str| {
+        let lower = token.to_ascii_lowercase();
+        matches!(lower.as_str(), "cd" | "pushd" | "set-location" | "sl") || lower.ends_with("chdir")
+    };
+    let mut changes_directory = false;
     for token in command.split(|c: char| {
         c.is_whitespace()
             || matches!(
@@ -841,17 +847,20 @@ fn names_workspace_paths(command: &str, cwd: Option<&str>) -> bool {
         if token.starts_with('~') || climbs(token) {
             return false;
         }
-        if token.starts_with('$') && token.contains(['/', '\\']) {
+        if token.starts_with('$') {
             if withhuman_common::grade::temp_path(token) {
                 continue;
             }
             return false;
         }
-        if !absolute(token) || token.chars().all(|c| c == '/') {
+        // The place a `cd`, `pushd` or `os.chdir(…)` goes is checked like any path, `/` too.
+        let moves = std::mem::replace(&mut changes_directory, changes(token));
+        if !absolute(token) || (!moves && token.chars().all(|c| c == '/')) {
             continue;
         }
         let path = crate::check::normalize_path(token);
-        if DEVICES.contains(&path.as_str()) || withhuman_common::grade::temp_path(&path) {
+        if (!moves && DEVICES.contains(&path.as_str())) || withhuman_common::grade::temp_path(&path)
+        {
             continue;
         }
         let inside = root.as_deref().is_some_and(|root| {

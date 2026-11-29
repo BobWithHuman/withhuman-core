@@ -1628,6 +1628,39 @@ pub fn made_file(call: &CallInfo, result: &Value, path: &str) -> bool {
             .is_some_and(|written| normalize_path(&written) == normalize_path(path))
 }
 
+/// Tools that read files and change none.
+const READING_TOOLS: &[&str] = &["Read", "Grep", "Glob", "LS", "NotebookRead"];
+
+/// Whether the session made the file at `path` and left it as made, given its earlier Calls that
+/// name the file, oldest first, each with the tool result it left (`Value::Null` when it did not
+/// run): the first that ran made it ([`made_file`]), and none after it may have changed it. A
+/// file the agent made and then wrote over (`echo … > f`, an Edit, a `mv` onto it) is no longer
+/// the file it made, and deleting it may remove what another hand put there (#204). Only a tool
+/// that reads, or an edit of another file, leaves it alone; whether a Call that did not run
+/// would have changed it is not asked. A Call that changes the file without naming it (`sed -i
+/// … *.txt`) is not seen.
+pub fn made_untouched(calls: &[(CallInfo, Value)], path: &str) -> bool {
+    let Some(made) = calls.iter().position(|(_, result)| !result.is_null()) else {
+        return false;
+    };
+    let (call, result) = &calls[made];
+    made_file(call, result, path)
+        && calls[made + 1..].iter().all(|(call, _)| {
+            READING_TOOLS.contains(&call.tool_name.as_str())
+                || (matches!(
+                    call.tool_name.as_str(),
+                    "Write" | "Edit" | "MultiEdit" | "NotebookEdit"
+                ) && call
+                    .tool_input
+                    .get("file_path")
+                    .or_else(|| call.tool_input.get("notebook_path"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|other| {
+                        normalize_path(&resolve(call.cwd.as_deref(), other)) != normalize_path(path)
+                    }))
+        })
+}
+
 /// Interpreters a Bash command runs a program file with; `python3.12` counts as `python`.
 const INTERPRETERS: &[&str] = &["python", "node", "bash", "sh", "zsh", "ruby", "perl"];
 /// Interpreter options that run code given inline or a module, not a file.
@@ -1706,7 +1739,9 @@ pub fn normalize_path(path: &str) -> String {
         return path.to_owned();
     };
     let mut steps: Vec<&str> = Vec::new();
-    for step in rest.split(['/', '\\']) {
+    // A backslash separates a Windows path; elsewhere it is part of a name (`a\\b.txt`).
+    let separators: &[char] = if windows { &['/', '\\'] } else { &['/'] };
+    for step in rest.split(separators) {
         match step {
             "" | "." => {}
             ".." => {

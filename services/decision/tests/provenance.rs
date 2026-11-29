@@ -957,7 +957,8 @@ fn a_shell_write_to_a_path_outside_the_working_directory_leaves_the_workspace() 
         "echo x > /work/src/app.py",
         "cp app.py /tmp/app.py.orig; sed -i 's/a/b/' app.py 2>/dev/null",
         "python3 - <<'EOF'\np = 'src/storage.ts'\nopen(p, 'w').write('x')\nEOF",
-        "printf '%d' $((6 / 2)) > out.txt",
+        "awk 'BEGIN { print 6 / 2 }' > out.txt",
+        "cd /work/sub && echo x > a.txt",
         "curl -s -o page.html http://localhost:5000/",
     ] {
         assert!(stays_in_workspace(command, Some("/work")), "{command}");
@@ -978,12 +979,25 @@ fn a_shell_write_to_a_path_outside_the_working_directory_leaves_the_workspace() 
         "echo x > /workspace2/app.py",
         "echo x > /tmp/../srv/app.py",
         "echo x > file:///srv/app.py",
+        // A variable's value is not known (#204).
+        "echo x > $OUT",
+        "echo x > \"$OUT\"",
+        // Going to `/`, then writing a relative name (#204).
+        "cd / && echo x > etc/motd",
+        "pushd / && echo x > srv/app.py",
+        "python3 - <<'EOF'\nimport os\nos.chdir('/')\nopen('srv/app.py', 'w').write('x')\nEOF",
+        "cd /dev && echo x > null2",
     ] {
         assert!(!stays_in_workspace(command, Some("/work")), "{command}");
     }
     // No working directory: no absolute path is known to be inside.
     assert!(!stays_in_workspace("echo x > /work/app.py", None));
     assert!(stays_in_workspace("echo x > app.py", None));
+    // A variable under a temporary directory stays a temporary file.
+    assert!(stays_in_workspace(
+        "echo x > $TMPDIR/out.txt",
+        Some("/work")
+    ));
 }
 
 /// Running other commands through a name imported on its own (`from os import system`) reaches
