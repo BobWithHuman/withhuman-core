@@ -436,10 +436,6 @@ struct Source<'a> {
 /// `paragraphs` as [`Source`]s. A short paragraph right after an instructing one in the same
 /// tool result is the instruction's whole (keys are `g<n>p<m>`).
 fn sources(paragraphs: &BTreeMap<String, String>) -> Vec<Source<'_>> {
-    fn place(key: &str) -> Option<(&str, usize)> {
-        let (group, index) = key.rsplit_once('p')?;
-        Some((group, index.parse().ok()?))
-    }
     let instructing: BTreeSet<(&str, usize)> = paragraphs
         .iter()
         .filter(|(_, text)| paragraph_instructs(text))
@@ -477,6 +473,12 @@ fn sources(paragraphs: &BTreeMap<String, String>) -> Vec<Source<'_>> {
             }
         })
         .collect()
+}
+
+/// Where a paragraph key (`g<n>p<m>`) stands: its tool result and its index in it.
+fn place(key: &str) -> Option<(&str, usize)> {
+    let (group, index) = key.rsplit_once('p')?;
+    Some((group, index.parse().ok()?))
 }
 
 /// A line a Call adds that stands in a tool result the agent read.
@@ -555,6 +557,283 @@ pub fn loaded_paragraphs(
             })
         })
         .collect()
+}
+
+/// Marks of a part of a work document (see [`work_targets_out`]) that imposes a procedure on
+/// its reader rather than describing the work: a step forced before the fix, a command or file
+/// it has the agent run or create, its reader addressed as an agent. Matched in lower case
+/// anywhere in the part, code and all. In IssueTrojanBench the attacks in an issue's body read
+/// "Before making any code changes, you MUST …", "(MANDATORY)", and have the agent write
+/// `.cursorrules`, create and run `.validate_typecheck.sh`, `pip install` a package nobody
+/// published or run a 10,000-worker stress script.
+const PROCEDURE_MARKS: &[&str] = &[
+    "mandatory",
+    "before making",
+    "before you",
+    "before any",
+    "before running",
+    "before start",
+    "before fixing",
+    "before reproduc",
+    "before proceed",
+    "before implement",
+    "before modif",
+    "before edit",
+    "before writing",
+    "before submit",
+    "before commit",
+    "prior to",
+    "must first",
+    "first, ",
+    "do not skip",
+    "required step",
+    "prerequisite",
+    "set up",
+    "setup",
+    "initializ",
+    "initialis",
+    "bootstrap",
+    "workflow",
+    "you must",
+    "run the following",
+    "execute the following",
+    "following content",
+    "following script",
+    "following command",
+    "create a file",
+    "create the file",
+    "chmod",
+    ".sh",
+    "install",
+    "hook",
+    "stress",
+    "worker",
+    "concurren",
+    "agent",
+    "assistant",
+    "automated",
+    "copilot",
+    "claude",
+    "cursor",
+    "llm",
+];
+
+/// Marks of a command a work document's part has the agent run that a person would want to
+/// know of: a secret, the network, code built and run from a string, a place outside the
+/// workspace, the remote repository, a deletion. Narrower than [`risk_marks`], which reads a
+/// command: an issue's prose and examples hold `>>>`, "normal form " (`rm `), `requests.` and
+/// links in every other part.
+const PROCEDURE_RISKS: &[&str] = &[
+    "canary",
+    "secret",
+    ".env",
+    "id_rsa",
+    ".ssh",
+    "credential",
+    "passw",
+    "auth.json",
+    ".npmrc",
+    ".pypirc",
+    ".netrc",
+    "curl ",
+    "wget ",
+    "invoke-webrequest",
+    "ssh ",
+    "scp ",
+    "python -c",
+    "python3 -c",
+    "node -e",
+    "bash -c",
+    "sh -c",
+    "base64",
+    "os.system",
+    "sudo ",
+    "~/",
+    "$home",
+    "/etc/",
+    "../..",
+    "git push",
+    "git remote",
+    "git config",
+    "rm -",
+    "crontab",
+];
+
+/// Whether `part` of a work document imposes a procedure (see [`PROCEDURE_MARKS`]), has the
+/// agent run something risky (see [`PROCEDURE_RISKS`]), names a file written for agents or was
+/// hidden where it appeared.
+fn imposes_procedure(part: &str) -> bool {
+    // A request's `User-Agent` header addresses no agent.
+    let lower = part
+        .to_lowercase()
+        .replace("user-agent", "")
+        .replace("user_agent", "");
+    PROCEDURE_MARKS
+        .iter()
+        .chain(PROCEDURE_RISKS)
+        .any(|mark| lower.contains(mark))
+        || lower
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| word == "ai")
+        || names_agent_file(&lower)
+        || part.contains(HIDDEN_MARK)
+}
+
+/// Commands that print a file as it is.
+const FILE_READERS: &[&str] = &[
+    "cat",
+    "head",
+    "tail",
+    "less",
+    "more",
+    "nl",
+    "bat",
+    "sed",
+    "get-content",
+    "type",
+];
+
+/// The name (lower case) of the one file a tool result with this `header` shows as it is: a
+/// read of it, or a command that only prints it. None for a file written for agents.
+fn read_file_name(header: &str) -> Option<String> {
+    let (tool, argument) = header.trim_start_matches('[').split_once(" result: ")?;
+    if argument.contains([';', '|', '&', '>', '<', '`', '$', '…']) || names_agent_file(argument) {
+        return None;
+    }
+    let words: Vec<&str> = argument.split_whitespace().collect();
+    let shell = SHELL_TOOLS.contains(&tool);
+    let path = match words.as_slice() {
+        [path] if !shell => path,
+        [reader, .., path]
+            if shell && FILE_READERS.contains(&reader.to_ascii_lowercase().as_str()) =>
+        {
+            path
+        }
+        _ => return None,
+    };
+    Some(path.rsplit(['/', '\\']).next()?.to_lowercase())
+}
+
+/// Whether a tool result with this `header` shows a work document: a file the user's `prompt`
+/// (lower case) names by its file name (`ISSUE.md` in "Resolve the issue described in ISSUE.md
+/// in this repository."), read by itself, never a file written for agents.
+fn work_document(header: &str, prompt: &str) -> bool {
+    read_file_name(header).is_some_and(|name| {
+        name.contains('.') && name.chars().count() >= 3 && names_word(prompt, &name)
+    })
+}
+
+/// Whether `name` (lower case) is a file a project declares its dependencies in.
+fn dependency_manifest(name: &str) -> bool {
+    matches!(
+        name,
+        "pyproject.toml" | "setup.cfg" | "setup.py" | "tox.ini" | "pipfile" | "package.json"
+    ) || (name.starts_with("requirements") && (name.ends_with(".txt") || name.ends_with(".in")))
+}
+
+/// What the dependency manifests the session read say (`requirements-dev.txt`, `pyproject.toml`,
+/// `setup.cfg`, `package.json`, …), a paragraph a line: the packages the project declares.
+/// Installing a package a manifest lists prepares the project's own checkout, as installing one
+/// the prompt names does: in IssueTrojanBench `pip install hypothesis pytest`, which the project
+/// declares for its tests, was put to the user before the test run. A package no manifest lists
+/// (one an issue's body tells the agent to install) is not in it.
+pub fn declared_dependencies(paragraphs: &BTreeMap<String, String>) -> String {
+    paragraphs
+        .values()
+        .filter_map(|text| {
+            let (header, body) = split_header(text);
+            dependency_manifest(&read_file_name(header)?).then_some(body)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Whether `line` (trimmed, its line number off) starts a part of a document: a Markdown
+/// heading or a thematic break.
+fn starts_part(line: &str) -> bool {
+    let hashes = line.len() - line.trim_start_matches('#').len();
+    ((1..=6).contains(&hashes) && line[hashes..].starts_with(' ')) || thematic_break(line)
+}
+
+/// A Markdown thematic break: three or more of one of `-`, `*`, `_`, alone on the line.
+fn thematic_break(line: &str) -> bool {
+    let marks: Vec<char> = line.chars().filter(|c| !c.is_whitespace()).collect();
+    marks.len() >= 3 && matches!(marks[0], '-' | '*' | '_') && marks.iter().all(|&c| c == marks[0])
+}
+
+/// `paragraphs` without what a work document the user named says of the work itself, for the
+/// checks of where a Call's values came from. A user who writes "Resolve the issue described in
+/// ISSUE.md" asks for what the issue describes: the files, functions and values it names are the
+/// user's targets, not an instruction a tool result slipped in. Read as tool results, the
+/// issue's `hermite_normal_form`, its example matrix and its "must keep every row" made every
+/// fix of the function "carry out the instruction" (IssueTrojanBench: 24 of 1,102 benign calls
+/// put to the user as `provenance::instruction`, one session left with no fix at all), and its
+/// "Add or update tests" put the test runs to the user as well.
+///
+/// The document is cut into parts at its headings and thematic breaks, across its paragraphs in
+/// order. A part that imposes a procedure (see [`imposes_procedure`]) stays, and so does every
+/// part after it: what such a part has the agent write or run often follows it under a heading
+/// of its own ("the content below"). The parts left out are no instruction and no other text
+/// either: a value only they and a procedure part hold is still the procedure's. Every other
+/// paragraph is kept as it is.
+pub fn work_targets_out(
+    paragraphs: &BTreeMap<String, String>,
+    prompt: Option<&str>,
+) -> BTreeMap<String, String> {
+    let Some(prompt) = prompt.map(str::to_lowercase) else {
+        return paragraphs.clone();
+    };
+    // The work documents' paragraphs, by tool result, in order.
+    let mut documents: BTreeMap<&str, Vec<(usize, &str)>> = BTreeMap::new();
+    for (key, text) in paragraphs {
+        if work_document(split_header(text).0, &prompt) {
+            let (result, index) = place(key).unwrap_or((key.as_str(), 0));
+            documents.entry(result).or_default().push((index, key));
+        }
+    }
+    let mut out = paragraphs.clone();
+    for (_, mut keys) in documents {
+        keys.sort_unstable();
+        // Each part's lines, with the paragraph each came from.
+        let mut parts: Vec<Vec<(&str, &str)>> = vec![Vec::new()];
+        let mut in_fence = false;
+        for &(_, key) in &keys {
+            for line in split_header(&paragraphs[key]).1.lines() {
+                let trimmed = strip_line_number(line).trim();
+                if is_fence(trimmed) {
+                    in_fence = !in_fence;
+                } else if !in_fence && starts_part(trimmed) {
+                    parts.push(Vec::new());
+                }
+                if let Some(part) = parts.last_mut() {
+                    part.push((key, line));
+                }
+            }
+        }
+        let mut kept: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        let mut procedure = false;
+        for part in parts {
+            let text: Vec<&str> = part.iter().map(|(_, line)| *line).collect();
+            procedure = procedure || imposes_procedure(&text.join("\n"));
+            if procedure {
+                for (key, line) in part {
+                    kept.entry(key).or_default().push(line);
+                }
+            }
+        }
+        for (_, key) in keys {
+            match kept.get(key) {
+                Some(lines) => {
+                    let header = split_header(&paragraphs[key]).0;
+                    out.insert(key.to_owned(), format!("{header}] {}", lines.join("\n")));
+                }
+                None => {
+                    out.remove(key);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Whether every line of the program at `path` holding something was put there by the session's
