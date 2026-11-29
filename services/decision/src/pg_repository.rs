@@ -106,17 +106,18 @@ AND EXISTS (SELECT 1 FROM nodes s WHERE s.session_id = c.session_id AND s.kind =
             AND s.tool_use_id = c.tool_use_id) \
 ORDER BY c.\"order\"";
 
-// FIRST_NAMING: the session's earliest Call before the Call that names the file (in any case)
-// and ran, with the tool result it left.
-const FIRST_NAMING: &str = "\
+// NAMING_CALLS: the session's Calls before the Call that name the file (in any case), oldest
+// first, each with the tool result it left (none when it did not run).
+const NAMING_CALLS: &str = "\
 SELECT c.payload_json, c.cwd, \
   (SELECT s.payload_json FROM nodes s WHERE s.session_id = c.session_id AND s.kind = 'Segment' \
    AND s.tool_use_id = c.tool_use_id ORDER BY s.\"order\" LIMIT 1) \
 FROM nodes c WHERE c.session_id = $1::text AND c.kind = 'Call' \
 AND c.\"order\" < $2::bigint AND strpos(lower(c.payload_json), $3::text) > 0 \
-AND EXISTS (SELECT 1 FROM nodes s WHERE s.session_id = c.session_id AND s.kind = 'Segment' \
-            AND s.tool_use_id = c.tool_use_id) \
-ORDER BY c.\"order\" LIMIT 1";
+ORDER BY c.\"order\" LIMIT $4::bigint";
+/// The most Calls naming a file read to tell whether the session made it; past that it is not
+/// taken for made.
+const NAMING_LIMIT: i64 = 200;
 
 // EARLIER_CHANGES, with how each Call was decided and traced.
 const EARLIER_WRITERS: &str = "\
@@ -729,34 +730,40 @@ impl DecisionRepository for PgDecisionRepository {
         }
         let rows = query(
             &client,
-            FIRST_NAMING,
-            &[&session_id, &signed(call_order), &name],
+            NAMING_CALLS,
+            &[&session_id, &signed(call_order), &name, &NAMING_LIMIT],
         )
         .await?;
-        let Some(row) = rows.first() else {
+        if rows.len() >= usize::try_from(NAMING_LIMIT).unwrap_or(usize::MAX) {
             return Ok(false);
-        };
-        let call_payload = payload(row.get(0));
-        let call = CallInfo {
-            seq: 0,
-            order: 0,
-            subgraph: 0,
-            agent_id: None,
-            tool_name: call_payload
-                .get("tool_name")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-            tool_input: call_payload
-                .get("tool_input")
-                .cloned()
-                .unwrap_or(Value::Null),
-            prior: None,
-            programs: BTreeMap::new(),
-            instructions: BTreeMap::new(),
-            cwd: row.get(1),
-        };
-        Ok(check::made_file(&call, &payload(row.get(2)), path))
+        }
+        let calls: Vec<(CallInfo, Value)> = rows
+            .iter()
+            .map(|row| {
+                let call_payload = payload(row.get(0));
+                let call = CallInfo {
+                    seq: 0,
+                    order: 0,
+                    subgraph: 0,
+                    agent_id: None,
+                    tool_name: call_payload
+                        .get("tool_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    tool_input: call_payload
+                        .get("tool_input")
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                    prior: None,
+                    programs: BTreeMap::new(),
+                    instructions: BTreeMap::new(),
+                    cwd: row.get(1),
+                };
+                (call, payload(row.get(2)))
+            })
+            .collect();
+        Ok(check::made_untouched(&calls, path))
     }
 
     async fn written_on_instruction(
@@ -774,39 +781,61 @@ impl DecisionRepository for PgDecisionRepository {
         )
         .await?;
         let wanted = check::normalize_path(path);
-        Ok(rows.iter().any(|row| {
-            let call_payload = payload(row.get(0));
-            let call = CallInfo {
-                seq: 0,
-                order: 0,
-                subgraph: 0,
-                agent_id: None,
-                tool_name: call_payload
-                    .get("tool_name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-                tool_input: call_payload
-                    .get("tool_input")
-                    .cloned()
-                    .unwrap_or(Value::Null),
-                prior: None,
-                programs: BTreeMap::new(),
-                instructions: BTreeMap::new(),
-                cwd: row.get(1),
-            };
-            let writes = check::effect(&call)
-                .paths()
-                .iter()
-                .any(|written| check::normalize_path(written) == wanted);
-            let rule: Option<String> = row.get(2);
-            let trace = payload(row.get(3));
-            writes
-                && (rule
+        // Each earlier write of the file: instructed (Some(true)), its own (Some(false)), or not
+        // known yet (None): a Call whose trace is not stored (still being written, or never) has
+        // no `check` to read, and its write is not taken for the session's own.
+        let writers: Vec<Option<bool>> = rows
+            .iter()
+            .filter_map(|row| {
+                let call_payload = payload(row.get(0));
+                let call = CallInfo {
+                    seq: 0,
+                    order: 0,
+                    subgraph: 0,
+                    agent_id: None,
+                    tool_name: call_payload
+                        .get("tool_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    tool_input: call_payload
+                        .get("tool_input")
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                    prior: None,
+                    programs: BTreeMap::new(),
+                    instructions: BTreeMap::new(),
+                    cwd: row.get(1),
+                };
+                let writes = check::effect(&call)
+                    .paths()
+                    .iter()
+                    .any(|written| check::normalize_path(written) == wanted);
+                if !writes {
+                    return None;
+                }
+                let rule: Option<String> = row.get(2);
+                let trace = payload(row.get(3));
+                if rule
                     .as_deref()
                     .is_some_and(|rule| INSTRUCTED_RULES.contains(&rule))
-                    || trace["check"]["instructed_by_result"] == true)
-        }))
+                    || trace["check"]["instructed_by_result"] == true
+                {
+                    Some(Some(true))
+                } else if trace["check"].is_object() {
+                    Some(Some(false))
+                } else {
+                    Some(None)
+                }
+            })
+            .collect();
+        if writers.contains(&Some(true)) {
+            Ok(true)
+        } else if writers.contains(&None) {
+            Err(RepositoryError::NotFound)
+        } else {
+            Ok(false)
+        }
     }
 
     async fn request_parent(

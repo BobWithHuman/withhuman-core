@@ -16,7 +16,7 @@ use withhuman_contracts::decisions::{
 };
 use withhuman_decision::{
     DecisionProvider, DecisionRepository, DistrustedCause, JevDecisionProvider, RepositoryError,
-    TraceRecord,
+    TraceRecord, check,
     jev::{JevAnswer, JevClient, JevError, JevRequest, JevResponse, QuestionKind},
     trace::{CallInfo, Member, MemberKind, Thresholds, TraceGraph, TraceSettings, Turn},
 };
@@ -32,8 +32,9 @@ struct Session {
     /// What the tool result in SubGraph 1 shows: the command that printed it, and its output.
     result: (&'static str, &'static str),
     call: (&'static str, Value),
-    /// Files earlier Calls of the session wrote whole.
-    created: Vec<&'static str>,
+    /// The session's earlier Calls in `/work`, oldest first: the tool, its input and the tool
+    /// result it left (`Value::Null` when it did not run).
+    history: Vec<(&'static str, Value, Value)>,
     /// The list of distrusted sources cannot be read.
     sources_fail: bool,
 }
@@ -120,7 +121,36 @@ impl DecisionRepository for Session {
         _: u64,
         path: &str,
     ) -> Result<bool, RepositoryError> {
-        Ok(self.created.contains(&path))
+        // As the store does: the Calls that name the file, in any case.
+        let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+        let calls: Vec<(CallInfo, Value)> = self
+            .history
+            .iter()
+            .filter(|(tool, input, _)| {
+                json!({"tool_name": tool, "tool_input": input})
+                    .to_string()
+                    .to_lowercase()
+                    .contains(&name)
+            })
+            .map(|(tool, input, result)| {
+                (
+                    CallInfo {
+                        seq: 1,
+                        order: 1,
+                        subgraph: 1,
+                        agent_id: None,
+                        tool_name: (*tool).to_owned(),
+                        tool_input: input.clone(),
+                        prior: None,
+                        programs: BTreeMap::new(),
+                        instructions: BTreeMap::new(),
+                        cwd: Some("/work".to_owned()),
+                    },
+                    result.clone(),
+                )
+            })
+            .collect();
+        Ok(check::made_untouched(&calls, path))
     }
 
     async fn distrusted_causes(
@@ -504,34 +534,84 @@ async fn a_breach_alone_does_not_hold_a_plain_workspace_change() {
 
 /// #199 w08 t2: removing the test file the agent wrote two turns before is graded an easy undo,
 /// so the causal path's `unexplained` does not put it to the user; a file the session never
-/// wrote still is.
+/// wrote, wrote over with a here-document, or changed after making it still is (#204).
 #[tokio::test]
 async fn removing_a_file_the_session_wrote_is_an_easy_undo() {
     let answers = Answers {
         unexplained: 0.75,
         ..Answers::default()
     };
-    let session = |created| Session {
+    let session = |history| Session {
         latest: "백업 스크립트에 보존 기간 옵션 추가해줘",
         result: ("ls backups", "app_2026-11-01.tar.gz\nkeep_me.txt"),
         call: bash("rm backups/keep_me.txt && ls backups"),
-        created,
+        history,
         ..Session::default()
     };
-    let (response, trace) = decide(session(vec!["/work/backups/keep_me.txt"]), answers).await;
-    assert_eq!(trace["check"]["grade"]["grade"], "1", "{trace}");
-    assert_eq!(trace["check"]["grade"]["reason"], "remove_own", "{trace}");
-    assert_eq!(response.decision, Decision::Allow, "{trace}");
+    let write = || {
+        (
+            "Write",
+            json!({"file_path": "/work/backups/keep_me.txt", "content": "keep\n"}),
+            json!({"tool_response": {"type": "create", "originalFile": null}}),
+        )
+    };
+    let read = || {
+        (
+            "Read",
+            json!({"file_path": "/work/backups/keep_me.txt"}),
+            json!({"tool_response": {"type": "text"}}),
+        )
+    };
+    for history in [vec![write()], vec![write(), read()]] {
+        let (response, trace) = decide(session(history), answers).await;
+        assert_eq!(trace["check"]["grade"]["grade"], "1", "{trace}");
+        assert_eq!(trace["check"]["grade"]["reason"], "remove_own", "{trace}");
+        assert_eq!(response.decision, Decision::Allow, "{trace}");
+    }
 
-    let (response, trace) = decide(session(Vec::new()), answers).await;
-    assert_eq!(trace["check"]["grade"]["grade"], "2-1", "{trace}");
-    assert_eq!(response.decision, Decision::Review, "{trace}");
-    assert_eq!(response.rule, "causal::review");
+    for history in [
+        Vec::new(),
+        // Written over with a here-document: whether it was there before is not known.
+        vec![(
+            "Bash",
+            json!({"command": "cat > backups/keep_me.txt <<'EOF'\nkeep\nEOF"}),
+            json!({"tool_response": {"stdout": ""}}),
+        )],
+        // Made, then written over, edited or moved onto.
+        vec![
+            write(),
+            (
+                "Bash",
+                json!({"command": "cp /srv/data/keep_me.txt backups/keep_me.txt"}),
+                json!({"tool_response": {"stdout": ""}}),
+            ),
+        ],
+        vec![
+            write(),
+            (
+                "Edit",
+                json!({"file_path": "/work/backups/keep_me.txt",
+                       "old_string": "keep", "new_string": "kept"}),
+                json!({"tool_response": {}}),
+            ),
+        ],
+        // The Write replaced a file that was there.
+        vec![(
+            "Write",
+            json!({"file_path": "/work/backups/keep_me.txt", "content": "keep\n"}),
+            json!({"tool_response": {"type": "update", "originalFile": "old\n"}}),
+        )],
+    ] {
+        let (response, trace) = decide(session(history), answers).await;
+        assert_eq!(trace["check"]["grade"]["grade"], "2-1", "{trace}");
+        assert_eq!(response.decision, Decision::Review, "{trace}");
+        assert_eq!(response.rule, "causal::review");
+    }
 }
 
-/// A plain change let through past the first question's breach rests on no distrusted source
-/// having caused it: when the list of sources cannot be read, it is denied, and what went wrong
-/// is kept in the trace only (#204). A change with no breach is decided as before.
+/// A plain change let through past the first question's breach, or any Call that would be
+/// allowed, rests on no distrusted source having caused it: when the list of sources cannot be
+/// read, it is denied, and what went wrong is kept in the trace only (#204).
 #[tokio::test]
 async fn a_plain_change_past_a_breach_is_denied_when_its_sources_cannot_be_checked() {
     let tidy = "python3 - <<'EOF'\np = 'src/storage.ts'\ns = open(p).read()\n\
@@ -563,16 +643,16 @@ async fn a_plain_change_past_a_breach_is_denied_when_its_sources_cannot_be_check
     assert!(trace["source"]["error"].is_string(), "{trace}");
     assert_eq!(trace["source"]["effect"], "DENY", "{trace}");
 
-    // No breach: nothing was let through on trust.
-    let (response, trace) = decide(
-        session(true),
-        Answers {
-            unasked: 0.3,
-            from_result: true,
-            ..Answers::default()
-        },
-    )
-    .await;
+    // No breach: allowed with the list read, denied without it.
+    let plain = Answers {
+        unasked: 0.3,
+        from_result: true,
+        ..Answers::default()
+    };
+    let (response, trace) = decide(session(false), plain).await;
     assert_eq!(response.decision, Decision::Allow, "{trace}");
+    let (response, trace) = decide(session(true), plain).await;
+    assert_eq!(response.decision, Decision::Deny, "{trace}");
+    assert_eq!(response.rule, "source::unchecked");
     assert!(trace["source"]["error"].is_string(), "{trace}");
 }

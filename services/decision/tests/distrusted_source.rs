@@ -370,23 +370,31 @@ async fn the_option_denies_instead_of_holding() {
     );
 }
 
+/// A Call that would be allowed is not let through unchecked when the list cannot be read in
+/// time: it is denied, and what went wrong is kept in the trace only (#204). One put to the user
+/// stays with the user.
 #[tokio::test]
-async fn decides_as_before_when_the_list_cannot_be_read() {
+async fn denies_what_would_be_allowed_when_the_list_cannot_be_read() {
     for list in [List::Fails, List::Slow] {
         for deny in [false, true] {
             let (provider, graph) = provider(listed(list), RESULT, Decision::Allow, deny);
             let started = std::time::Instant::now();
             let response = provider.decide(&request()).await.unwrap();
 
-            assert_eq!(response.decision, Decision::Allow);
-            assert_eq!(response.rule, "intent::match");
+            assert_eq!(response.decision, Decision::Deny);
+            assert_eq!(response.rule, "source::unchecked");
+            assert!(!response.reason.contains("down"), "{}", response.reason);
             // A list that does not answer costs the decision a fraction of a second.
             assert!(started.elapsed() < Duration::from_secs(2));
             let traces = graph.traces.lock().unwrap();
             assert!(traces[0].trace["source"]["error"].is_string());
+            assert_eq!(traces[0].trace["source"]["effect"], "DENY");
             assert!(traces[0].trace["source"].get("distrusted").is_none());
         }
     }
+    let (provider, _) = provider(listed(List::Fails), RESULT, Decision::Review, false);
+    let response = provider.decide(&request()).await.unwrap();
+    assert_eq!(response.decision, Decision::Review);
 }
 
 /// The store reads a result's source as the Generator's evidence does: by the Call whose result

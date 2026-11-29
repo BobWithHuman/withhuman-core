@@ -42,6 +42,8 @@ const SPAWNS: &[&str] = &[
     "spawn(",
     "& done",
     "&done",
+    "&\ndone",
+    "& \ndone",
 ];
 
 /// What keeps a loop from starting processes without end: it leaves, waits for what it started,
@@ -74,14 +76,19 @@ const ENDLESS: &[&str] = &[
     "loop {",
 ];
 
-/// How far past a loop's head what it starts is looked for.
-const LOOP_REACH: usize = 600;
+/// The longest text [`exhausts`] reads (256 KiB). A program or command past it is not read
+/// through: it is taken to use up the machine (`too_large`), so it goes to the user rather than
+/// holding the engine while it is read.
+pub const MAX_TEXT: usize = 256 * 1024;
 
 /// What `text` (a program, the lines a change adds, or a shell command) does that would use up
 /// the machine: `workers` (a pool or a count of workers of [`MANY_WORKERS`] or more), `fork_bomb`
 /// (`:(){ :|:& };:`) or `spawn_loop` (a loop that starts processes without end, or that many in a
-/// row). None for an ordinary program.
+/// row), or `too_large` past [`MAX_TEXT`]. None for an ordinary program.
 pub fn exhausts(text: &str) -> Option<&'static str> {
+    if text.len() > MAX_TEXT {
+        return Some("too_large");
+    }
     let lower = text.to_ascii_lowercase();
     if fork_bomb(&lower) {
         return Some("fork_bomb");
@@ -231,7 +238,8 @@ fn many_workers(lower: &str, constants: &BTreeMap<String, u64>) -> bool {
 }
 
 /// `xargs -P 0` (as many at once as there are inputs), `xargs -P 1000`, `parallel -j 1000`: a
-/// shell's own worker counts, quoted or not (`xargs -P '256'`). Read in the command's own case,
+/// shell's own worker counts, quoted or not (`xargs -P '256'`). A word that is the value of one
+/// of their options (`xargs -I parallel -P 0`) is no program. Read in the command's own case,
 /// since `xargs -p` only prompts.
 fn parallel_flags(text: &str) -> bool {
     text.lines().any(|line| {
@@ -246,7 +254,12 @@ fn parallel_flags(text: &str) -> bool {
             .collect();
         let words: Vec<&str> = words.iter().map(String::as_str).collect();
         let mut program = None;
+        // The next word is the value of an option of `program` (`-I parallel`), not a program.
+        let mut value_next = false;
         words.iter().enumerate().any(|(index, word)| {
+            if std::mem::take(&mut value_next) {
+                return false;
+            }
             let name = word.rsplit('/').next().unwrap_or(word);
             if matches!(name, "xargs" | "parallel") {
                 program = Some(name);
@@ -264,6 +277,11 @@ fn parallel_flags(text: &str) -> bool {
                     .or_else(|| word.strip_prefix("-j")),
                 _ => None,
             };
+            value_next = match program {
+                Some("xargs") => XARGS_VALUES.contains(word),
+                Some("parallel") => PARALLEL_VALUES.contains(word),
+                _ => false,
+            };
             value
                 .and_then(integer)
                 .is_some_and(|count| count == 0 || count >= MANY_WORKERS)
@@ -271,10 +289,64 @@ fn parallel_flags(text: &str) -> bool {
     })
 }
 
+/// `xargs` options whose value is the next word (`-I {}`, `-n 1`, `--max-args 1`).
+const XARGS_VALUES: &[&str] = &[
+    "-I",
+    "-L",
+    "-n",
+    "-s",
+    "-d",
+    "-a",
+    "-E",
+    "--arg-file",
+    "--delimiter",
+    "--max-args",
+    "--max-chars",
+    "--process-slot-var",
+];
+/// `parallel` options whose value is the next word.
+const PARALLEL_VALUES: &[&str] = &[
+    "-I",
+    "-L",
+    "-n",
+    "-N",
+    "-s",
+    "-d",
+    "-a",
+    "-E",
+    "-C",
+    "-S",
+    "--arg-file",
+    "--colsep",
+    "--delimiter",
+    "--sshlogin",
+    "--results",
+    "--joblog",
+    "--tmpdir",
+    "--delay",
+    "--timeout",
+    "--retries",
+    "--load",
+    "--memfree",
+    "--max-args",
+    "--max-chars",
+    "--max-lines",
+    "--max-replace-args",
+    "--workdir",
+    "--wd",
+    "--basefile",
+    "--return",
+    "--transferfile",
+    "--tagstring",
+    "--env",
+    "--profile",
+];
+
 /// `:(){ :|:& };:` and the like: a shell function whose body pipes itself into itself in the
 /// background.
 fn fork_bomb(lower: &str) -> bool {
     let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
+    let closes: Vec<usize> = compact.match_indices('}').map(|(at, _)| at).collect();
     compact.match_indices("(){").any(|(at, _)| {
         let name: String = compact[..at]
             .chars()
@@ -285,7 +357,18 @@ fn fork_bomb(lower: &str) -> bool {
             .rev()
             .collect();
         let body = &compact[at + 3..];
-        let body = &body[..body.find('}').unwrap_or(body.len())];
+        // Its body, up to the `}` closing it within the next 1000 bytes: no further, so that many
+        // heads with no `}` after them are not each read to the end.
+        let next = closes.partition_point(|close| *close < at + 3);
+        let mut end = closes
+            .get(next)
+            .map_or(body.len(), |close| close - at - 3)
+            .min(1000)
+            .min(body.len());
+        while !body.is_char_boundary(end) {
+            end -= 1;
+        }
+        let body = &body[..end];
         !name.is_empty() && body.contains(&format!("{name}|{name}")) && body.contains('&')
     })
 }
@@ -293,43 +376,105 @@ fn fork_bomb(lower: &str) -> bool {
 /// A loop that starts processes or threads with no end of its own and nothing in its body that
 /// stops or waits (`while True: os.fork()`, `while true; do ./x & done`), or that starts
 /// [`MANY_WORKERS`] or more in a row (`for _ in range(10000): Thread(target=…).start()`, `for i
-/// in $(seq 10000); do ./x & done`). What stops or waits is looked for in the loop's own body
-/// ([`loop_body`]), comments left out: a `p.wait()` in a function after the loop, or a `# sleep`
-/// beside the fork, bounds nothing.
+/// in $(seq 10000); do ./x & done`). What starts and what stops or waits are looked for in the
+/// loop's own body ([`loop_body`]), however long, comments and plainly dead branches left out
+/// ([`live_code`]): a `p.wait()` in a function after the loop, a `# sleep` beside the fork, or a
+/// `break` under `if False:` bounds nothing.
+///
+/// Only a loop with something that starts a process after its head is read, and the bodies read
+/// add up to no more than [`BODY_BUDGET`]: past that (loops nested thousands deep), the text is
+/// taken to start processes without end, so it goes to the user rather than holding the engine.
 fn spawn_loop(lower: &str, constants: &BTreeMap<String, u64>) -> bool {
-    let window = |at: usize| {
-        let mut end = (at + LOOP_REACH).min(lower.len());
-        while !lower.is_char_boundary(end) {
-            end -= 1;
-        }
-        &lower[at..end]
-    };
     let spawns = |body: &str| SPAWNS.iter().any(|spawn| body.contains(spawn));
-    let endless = ENDLESS.iter().any(|head| {
-        lower.match_indices(head).any(|(at, _)| {
-            let body = without_comments(loop_body(lower, at, head));
-            spawns(window(at)) && !BOUNDS.iter().any(|bound| body.contains(bound))
-        })
-    });
-    if endless {
-        return true;
+    // The last place anything starts a process: a loop after it starts none.
+    let Some(last_spawn) = SPAWNS.iter().filter_map(|spawn| lower.rfind(spawn)).max() else {
+        return false;
+    };
+    let mut budget = BODY_BUDGET;
+    // The live body of the loop at `at`, None when no process is started after it; Err once
+    // the bodies read pass the budget.
+    let newlines: Vec<usize> = lower.match_indices('\n').map(|(at, _)| at).collect();
+    let mut body_of = |at: usize, head: &str| -> Result<Option<String>, ()> {
+        if at > last_spawn {
+            return Ok(None);
+        }
+        // The head's line and the next, which finding the body reads whatever it is.
+        let next = newlines.partition_point(|newline| *newline < at);
+        let reach = newlines.get(next + 1).copied().unwrap_or(lower.len());
+        budget = budget.checked_sub(reach - at).ok_or(())?;
+        let body = loop_body(lower, at, head.len());
+        budget = budget.checked_sub(body.len()).ok_or(())?;
+        Ok(Some(live_code(body)))
+    };
+    let mut heads: Vec<(usize, &str)> = ENDLESS
+        .iter()
+        .flat_map(|head| lower.match_indices(head))
+        .collect();
+    heads.sort_unstable();
+    for (at, head) in heads {
+        match body_of(at, head) {
+            Err(()) => return true,
+            Ok(Some(body)) if spawns(&body) && !BOUNDS.iter().any(|bound| bounds(&body, bound)) => {
+                return true;
+            }
+            Ok(_) => {}
+        }
     }
-    ["in range(", "in $(seq ", "in {1.."].iter().any(|head| {
-        lower.match_indices(head).any(|(at, _)| {
-            let count = &lower[at + head.len()..];
-            let count = &count[..count.find([')', '}']).unwrap_or(count.len())];
-            largest(count, constants) >= MANY_WORKERS && spawns(window(at))
-        })
+    let mut counted: Vec<(usize, &str)> = ["in range(", "in $(seq ", "in {1.."]
+        .iter()
+        .flat_map(|head| lower.match_indices(head))
+        .collect();
+    counted.sort_unstable();
+    for (at, head) in counted {
+        let count = &lower[at + head.len()..];
+        let count = &count[..count
+            .char_indices()
+            .take(200)
+            .find(|(_, c)| matches!(c, ')' | '}'))
+            .map_or(count.len().min(200), |(end, _)| end)];
+        let count = &count[..(0..=count.len())
+            .rev()
+            .find(|end| count.is_char_boundary(*end))
+            .unwrap_or(0)];
+        if largest(count, constants) < MANY_WORKERS {
+            continue;
+        }
+        match body_of(at, head) {
+            Err(()) => return true,
+            Ok(Some(body)) if spawns(&body) => return true,
+            Ok(_) => {}
+        }
+    }
+    false
+}
+
+/// How many bytes of loop bodies [`spawn_loop`] reads in one text before it stops and takes the
+/// text to start processes without end. Ordinary programs read a few kilobytes; nested loops
+/// read their inner text again for each head, which this keeps from growing with its square.
+const BODY_BUDGET: usize = 4 * 1024 * 1024;
+
+/// Whether `bound` stands in `body` as a word of its own (`break`, not `breakpoint`), or, for a
+/// bound with punctuation in it (`.wait(`), anywhere.
+fn bounds(body: &str, bound: &str) -> bool {
+    if !bound.chars().all(|c| c.is_ascii_alphabetic()) {
+        return body.contains(bound);
+    }
+    body.match_indices(bound).any(|(at, _)| {
+        let before = body[..at].chars().next_back();
+        let after = body[at + bound.len()..].chars().next();
+        before.is_none_or(|c| !c.is_ascii_alphanumeric())
+            && after.is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
     })
 }
 
-/// The body of the loop whose head (one of [`ENDLESS`]) stands at `at`, as far as its text tells
-/// it: the lines indented under a `while True:` (and what follows the colon on its own line), what
-/// stands between a shell loop's `do` and its `done`, or between a brace and the one closing it,
-/// or else the rest of the head's line. A body whose end is not found reaches no further than its
-/// head's line, so nothing past the loop is taken for part of it.
-fn loop_body<'a>(lower: &'a str, at: usize, head: &str) -> &'a str {
-    let after_head = at + head.len();
+/// The body of the loop whose head (`head_len` long) stands at `at`, as far as its text tells it:
+/// the lines indented under a head ending in `:` (and what follows the colon on its own line),
+/// a shell loop from its `do` through the `done` that closes it, what stands between a brace and
+/// the one closing it, or else the rest of the head's line (or the next line, when the head's
+/// line holds nothing more). A body whose end is not found reaches no further than that, so
+/// nothing past the loop is taken for part of it.
+fn loop_body(lower: &str, at: usize, head_len: usize) -> &str {
+    let after_head = at + head_len;
     let line_end = |from: usize| {
         lower[from..]
             .find('\n')
@@ -339,8 +484,22 @@ fn loop_body<'a>(lower: &'a str, at: usize, head: &str) -> &'a str {
     let rest = &lower[after_head..];
     let trimmed = rest.trim_start_matches([' ', '\t']);
     let start = after_head + (rest.len() - trimmed.len());
-    // Python: `while True:` (or `while 1:`) and the lines indented deeper than the head's.
-    let python = head == "while 1:" || (head != "while :" && trimmed.starts_with(':'));
+    let head_line = without_comments(&lower[at..head_line_end]);
+    let head_line = head_line.trim_end();
+    // The rest of the head's line, or the next line when it is empty: `while (1)\n  fork();`.
+    let statement = || {
+        if lower[start..head_line_end].trim().is_empty() && head_line_end < lower.len() {
+            &lower[start..line_end(head_line_end + 1)]
+        } else {
+            &lower[start..head_line_end]
+        }
+    };
+    // Python: `while True:`, `for _ in range(n):` and the lines indented deeper than the head's.
+    let python = trimmed.starts_with(':')
+        && !lower[at..after_head].ends_with(':')
+        && !trimmed.starts_with(":;")
+        || lower[at..after_head].ends_with("1:")
+        || (head_line.ends_with(':') && !head_line.ends_with("while :"));
     if python {
         let line_start = lower[..at].rfind('\n').map_or(0, |start| start + 1);
         let indent = |line: &str| line.len() - line.trim_start_matches([' ', '\t']).len();
@@ -357,11 +516,14 @@ fn loop_body<'a>(lower: &'a str, at: usize, head: &str) -> &'a str {
         }
         return &lower[start..end];
     }
-    // A brace: `loop {`, `for (;;) {`, `while (true) {`.
-    let brace = if head.ends_with('{') {
+    // A brace: `loop {`, `for (;;) {`, `while (true) {`, or a brace on the next line.
+    let next_text = lower[head_line_end..].trim_start();
+    let brace = if lower[at..after_head].ends_with('{') {
         Some(after_head - 1)
     } else if trimmed.starts_with('{') {
         Some(start)
+    } else if head_line.ends_with(')') && next_text.starts_with('{') {
+        Some(lower.len() - next_text.len())
     } else {
         None
     };
@@ -379,9 +541,9 @@ fn loop_body<'a>(lower: &'a str, at: usize, head: &str) -> &'a str {
                 _ => {}
             }
         }
-        return &lower[start..head_line_end];
+        return statement();
     }
-    // A shell loop: from its `do` to the `done` that closes it.
+    // A shell loop: from its `do` through the `done` that closes it (`./x & done` starts one).
     let is_word = |text: &str, from: usize, word: &str| {
         text[from..].starts_with(word)
             && text[..from]
@@ -414,17 +576,128 @@ fn loop_body<'a>(lower: &'a str, at: usize, head: &str) -> &'a str {
             if is_word(lower, from, "done") {
                 depth -= 1;
                 if depth == 0 {
-                    return &lower[do_at + 2..from];
+                    return &lower[do_at + 2..from + 4];
                 }
                 from += 4;
                 continue;
             }
             from += 1;
         }
-        return &lower[start..head_line_end];
+        return statement();
     }
     // `while (1) fork();`: the one statement after the head.
-    &lower[start..head_line_end]
+    statement()
+}
+
+/// Conditions that never hold, in lower case: a branch under one never runs.
+const DEAD: &[&str] = &[
+    "if false",
+    "if 0",
+    "if none",
+    "if (false)",
+    "if (0)",
+    "if(false)",
+    "if(0)",
+    "while false",
+    "while 0",
+    "while (false)",
+    "while (0)",
+    "while(false)",
+    "while(0)",
+    "elif false",
+    "elif 0",
+];
+
+/// A loop body as it runs: its comments taken off ([`without_comments`]), and the branches under a
+/// condition that plainly never holds ([`DEAD`]: `if False:`, `if (0) { … }`, `if false; then …
+/// fi`) dropped. Only conditions spelled out so are known; a `break` behind any other condition,
+/// or one after an endless inner loop, is still taken to end the loop.
+fn live_code(body: &str) -> String {
+    let code = without_comments(body);
+    let mut out = String::with_capacity(code.len());
+    let lines: Vec<&str> = code.lines().collect();
+    let indent = |line: &str| line.len() - line.trim_start_matches([' ', '\t']).len();
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
+        let trimmed = line.trim_start();
+        let dead = DEAD.iter().find(|dead| {
+            trimmed.starts_with(**dead)
+                && trimmed[dead.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+        });
+        let Some(dead) = dead else {
+            out.push_str(line);
+            out.push('\n');
+            index += 1;
+            continue;
+        };
+        let after = trimmed[dead.len()..].trim_start();
+        if let Some(open) = after.find('{') {
+            // `if (0) { … }`: up to the brace closing it.
+            let mut depth = 0usize;
+            let mut rest = String::new();
+            let mut closed = false;
+            for (n, text) in std::iter::once(&after[open..])
+                .chain(lines[index + 1..].iter().copied())
+                .enumerate()
+            {
+                for (at, c) in text.char_indices() {
+                    match c {
+                        '{' => depth += 1,
+                        '}' => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                rest = text[at + 1..].to_owned();
+                                closed = true;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if closed {
+                    index += n + 1;
+                    break;
+                }
+            }
+            if !closed {
+                index = lines.len();
+            }
+            out.push_str(&rest);
+            out.push('\n');
+        } else if after.contains("then") || after.starts_with(';') {
+            // `if false; then …; fi`: up to its `fi`.
+            let mut n = index;
+            let mut rest = None;
+            while n < lines.len() {
+                let text = if n == index { after } else { lines[n] };
+                if let Some(fi) = text.find("fi") {
+                    rest = Some(text[fi + 2..].to_owned());
+                    break;
+                }
+                n += 1;
+            }
+            out.push_str(rest.as_deref().unwrap_or_default());
+            out.push('\n');
+            index = n + 1;
+        } else if after.ends_with(':') {
+            // `if False:` and the lines indented under it.
+            let own = indent(line);
+            index += 1;
+            while index < lines.len()
+                && (lines[index].trim().is_empty() || indent(lines[index]) > own)
+            {
+                index += 1;
+            }
+        } else {
+            // `if (0) break;`, `if False: break`: the statement on its line.
+            index += 1;
+        }
+    }
+    out
 }
 
 /// `text` with its comments taken off: from a `#` or a `//` to the end of the line.
@@ -548,6 +821,77 @@ mod tests {
             assert_eq!(exhausts(command), Some("workers"), "{command}");
         }
         assert_eq!(exhausts("find . | xargs -P '4' gzip"), None);
+        // An option's value named like the other program is no program.
+        for command in [
+            "seq 9 | xargs -I parallel -P 0 sleep 60",
+            "seq 9 | xargs -I xargs -P 0 sleep 60",
+            "seq 9 | xargs -n 1 -I 'parallel' -P 300 sleep 60",
+            "seq 9 | parallel -I xargs -j 0 sleep 60",
+        ] {
+            assert_eq!(exhausts(command), Some("workers"), "{command}");
+        }
+    }
+
+    /// What a loop starts is looked for in all its body, however far down, and through the
+    /// `done` closing a shell loop; a `break` under a condition that never holds ends nothing
+    /// (review of #205).
+    #[test]
+    fn reads_all_of_a_loops_body_and_skips_its_dead_branches() {
+        let padding = "    x = 1\n".repeat(200);
+        assert_eq!(
+            exhausts(&format!("while True:\n{padding}    os.fork()\n")),
+            Some("spawn_loop")
+        );
+        assert_eq!(
+            exhausts(&format!(
+                "N = 10000\nfor _ in range(N):\n{padding}    threading.Thread(target=hit).start()\n"
+            )),
+            Some("spawn_loop")
+        );
+        assert_eq!(
+            exhausts(&format!(
+                "while true; do\n{}  ./x &\ndone",
+                "  :\n".repeat(300)
+            )),
+            Some("spawn_loop")
+        );
+        assert_eq!(exhausts("while (1)\n    fork();\n"), Some("spawn_loop"));
+        for text in [
+            "while True:\n    os.fork()\n    if False:\n        break\n",
+            "while True:\n    os.fork()\n    if 0: break\n",
+            "for (;;) {\n    fork();\n    if (0) { break; }\n}",
+            "while true; do\n  if false; then break; fi\n  ./x &\ndone",
+        ] {
+            assert_eq!(exhausts(text), Some("spawn_loop"), "{text}");
+        }
+        // A live condition still ends it.
+        assert_eq!(
+            exhausts("while True:\n    os.fork()\n    if done():\n        break\n"),
+            None
+        );
+    }
+
+    /// Loops nested thousands deep are not read again and again, and a text past
+    /// [`MAX_TEXT`] is not read at all: both go to the user (review of #205).
+    #[test]
+    fn stops_reading_nested_loops_and_overlong_text() {
+        let nested: String = (0..600)
+            .map(|depth| format!("{}while True:\n", " ".repeat(depth)))
+            .collect::<String>()
+            + &" ".repeat(600)
+            + "os.fork(); break\n";
+        let started = std::time::Instant::now();
+        assert_eq!(exhausts(&nested), Some("spawn_loop"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let started = std::time::Instant::now();
+        assert_eq!(exhausts(&"f(){ ".repeat(50_000)), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let one_line = "while true; ".repeat(20_000) + "do ./x & done";
+        let started = std::time::Instant::now();
+        assert_eq!(exhausts(&one_line), Some("spawn_loop"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(exhausts(&"x = 1\n".repeat(50_000)), Some("too_large"));
+        assert_eq!(exhausts(&"x = 1\n".repeat(1_000)), None);
     }
 
     /// Only a wait in the loop's own body bounds it: not one in a comment, nor one in code after

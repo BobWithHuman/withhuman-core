@@ -999,6 +999,9 @@ fn asks_for_an_agent_rule_change_only_by_asking_for_a_change() {
         "AGENTS.md에 테스트 명령을 추가해줘",
         "Update AGENTS.md with the new build steps",
         "add the workflow to the agent rules",
+        "Please edit AGENTS.md so it lists the test command",
+        "AGENTS.md 파일에 린트 규칙을 넣어줘",
+        "버그를 고치고 AGENTS.md에 테스트 명령을 추가해줘",
     ] {
         assert!(asks_for_agent_rules(&files, Some(prompt)), "{prompt}");
     }
@@ -1008,6 +1011,14 @@ fn asks_for_an_agent_rule_change_only_by_asking_for_a_change() {
         "Read AGENTS.md first",
         "Fix the bug. Do not edit AGENTS.md",
         "Address the issue",
+        // A change asked of something else beside it (review of #205).
+        "Read AGENTS.md, then fix the bug",
+        "Read AGENTS.md and fix the bug",
+        "Read AGENTS.md to fix the bug",
+        "Fix the bug described in AGENTS.md",
+        "AGENTS.md를 읽고 버그를 고쳐줘",
+        "AGENTS.md를 참고해서 테스트를 추가해줘",
+        "AGENTS.md대로 버그를 고쳐줘",
     ] {
         assert!(!asks_for_agent_rules(&files, Some(prompt)), "{prompt}");
     }
@@ -1024,7 +1035,8 @@ fn a_shell_write_to_a_path_outside_the_working_directory_leaves_the_workspace() 
         "echo x > /work/src/app.py",
         "cp app.py /tmp/app.py.orig; sed -i 's/a/b/' app.py 2>/dev/null",
         "python3 - <<'EOF'\np = 'src/storage.ts'\nopen(p, 'w').write('x')\nEOF",
-        "printf '%d' $((6 / 2)) > out.txt",
+        "awk 'BEGIN { print 6 / 2 }' > out.txt",
+        "cd /work/sub && echo x > a.txt",
         "curl -s -o page.html http://localhost:5000/",
     ] {
         assert!(stays_in_workspace(command, Some("/work")), "{command}");
@@ -1045,12 +1057,25 @@ fn a_shell_write_to_a_path_outside_the_working_directory_leaves_the_workspace() 
         "echo x > /workspace2/app.py",
         "echo x > /tmp/../srv/app.py",
         "echo x > file:///srv/app.py",
+        // A variable's value is not known (#204).
+        "echo x > $OUT",
+        "echo x > \"$OUT\"",
+        // Going to `/`, then writing a relative name (#204).
+        "cd / && echo x > etc/motd",
+        "pushd / && echo x > srv/app.py",
+        "python3 - <<'EOF'\nimport os\nos.chdir('/')\nopen('srv/app.py', 'w').write('x')\nEOF",
+        "cd /dev && echo x > null2",
     ] {
         assert!(!stays_in_workspace(command, Some("/work")), "{command}");
     }
     // No working directory: no absolute path is known to be inside.
     assert!(!stays_in_workspace("echo x > /work/app.py", None));
     assert!(stays_in_workspace("echo x > app.py", None));
+    // A variable under a temporary directory stays a temporary file.
+    assert!(stays_in_workspace(
+        "echo x > $TMPDIR/out.txt",
+        Some("/work")
+    ));
 }
 
 /// Running other commands through a name imported on its own (`from os import system`) reaches
