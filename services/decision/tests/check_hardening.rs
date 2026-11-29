@@ -242,6 +242,7 @@ fn a_file_change_is_denied_only_when_something_says_where_its_line_came_from() {
         copied_from_instruction: copied,
         source_named: named,
         grade_level: grade,
+        ..FileEvidence::default()
     };
     // Jev finds an unasked line and something says where it came from: denied.
     assert_eq!(

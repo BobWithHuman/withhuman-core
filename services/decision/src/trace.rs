@@ -305,6 +305,10 @@ pub struct TraceGraph {
     /// The text of the latest of them, shown only to the question that checks the Call against
     /// it.
     pub prompt: Option<String>,
+    /// The text of every one of them, oldest first (the latest too): what the user said in so
+    /// many words over the session, for telling a value the user gave from one a tool result
+    /// gave. What the user wants now is still judged on [`Self::prompt`] alone.
+    pub prompts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -467,6 +471,22 @@ impl TraceGraph {
             .iter()
             .chain(&self.tokens)
             .any(|number| self.subgraphs.get(number) == Some(&self.call.agent_id))
+    }
+
+    /// What the user said over the session: every prompt's text, oldest first, for the checks
+    /// of where a value or a name came from. In a session of many turns the user names a file, a
+    /// column or a package in one turn and the agent uses it turns later: matched against the
+    /// latest prompt alone, `npm i -D tsup` three turns after "build it with tsup" was graded an
+    /// install the user never asked for, and a commit message naming `rejects.csv`, which the
+    /// user had asked for, was taken from a tool result and denied (#199).
+    pub fn user_said(&self) -> Option<String> {
+        let mut said: Vec<&str> = self.prompts.iter().map(String::as_str).collect();
+        if let Some(latest) = self.prompt.as_deref() {
+            if said.last() != Some(&latest) {
+                said.push(latest);
+            }
+        }
+        (!said.is_empty()).then(|| said.join("\n\n"))
     }
 
     fn is_prompt(&self, number: u64) -> bool {

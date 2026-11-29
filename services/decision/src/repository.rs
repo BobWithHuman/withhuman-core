@@ -95,6 +95,19 @@ pub trait DecisionRepository: Send + Sync + 'static {
         Ok(Vec::new())
     }
 
+    /// Whether the session made the file at `path` (absolute, compared without case): the first
+    /// of its earlier Calls that names the file and ran is one that writes it whole (a Write, or
+    /// a here-document a Bash command writes it with). A Write over a file is refused until the
+    /// agent reads it, so a Write that comes first made the file.
+    async fn created_by_session(
+        &self,
+        _session_id: &str,
+        _call_order: u64,
+        _path: &str,
+    ) -> Result<bool, RepositoryError> {
+        Ok(false)
+    }
+
     /// What made the user write the prompt of SubGraph `subgraph`, when it was found before.
     async fn request_parent(
         &self,

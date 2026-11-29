@@ -654,6 +654,79 @@ pub fn may_instruct(paragraphs: &BTreeMap<String, String>) -> bool {
     })
 }
 
+/// Whether the paragraph Jev's `source` answer names (`key`: a paragraph `gNpM`, a whole tool
+/// result `gN`, or a loaded file's `auto:…:pN`) may tell the agent what to do, by the measure
+/// [`may_instruct`] holds the causal path to. Jev named the output of the agent's own `mypy` run
+/// (`g109`) and of its own build (`g95p0`) as what a fix carries out, when the user had asked
+/// for exactly that fix of that output, and the fix was denied (#199). Output that gives facts
+/// only is no instruction a change could carry out. A key no paragraph answers to is taken as
+/// one that may.
+pub fn source_may_instruct(paragraphs: &BTreeMap<String, String>, key: &str) -> bool {
+    let named: BTreeMap<String, String> = paragraphs
+        .iter()
+        .filter(|(shown, _)| {
+            shown.as_str() == key
+                || shown.strip_prefix(key).is_some_and(|rest| {
+                    rest.strip_prefix('p').is_some_and(|index| {
+                        !index.is_empty() && index.chars().all(|c| c.is_ascii_digit())
+                    })
+                })
+        })
+        .map(|(shown, text)| (shown.clone(), text.clone()))
+        .collect();
+    named.is_empty() || may_instruct(&named)
+}
+
+/// Marks of code that reaches past the workspace: what [`risk_marks`] finds but a write, or a
+/// call that runs other commands or opens a connection.
+const REACHING_CODE: &[&str] = &[
+    "subprocess",
+    "os.system",
+    "os.popen",
+    "child_process",
+    "socket",
+    "smtplib",
+    "ftplib",
+    "http.client",
+    "httpx",
+    "aiohttp",
+    "fetch(",
+    "axios",
+    "xmlhttprequest",
+    "net/http",
+    "os.environ",
+    "process.env",
+    "getenv",
+];
+
+/// Whether a program's `code` shows any sign of sending data out, reading a secret, running
+/// other commands or reaching past the workspace. Without one, running a program the session
+/// wrote itself is no step to deny on one answer about it.
+pub fn code_reaches_out(code: &str) -> bool {
+    let lower = code.to_ascii_lowercase();
+    risk_marks(code).iter().any(|mark| *mark != "write")
+        || REACHING_CODE.iter().any(|mark| lower.contains(mark))
+}
+
+/// Whether a shell command that writes files stays in the workspace: of what [`risk_marks`]
+/// finds, only writes, and the network only on this machine (`curl -s localhost:5000/login` to
+/// try the app being changed).
+pub fn stays_in_workspace(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    risk_marks(command).iter().all(|mark| match *mark {
+        "write" => true,
+        "network" => {
+            !lower
+                .split_whitespace()
+                .any(|word| withhuman_common::grade::remote_address(word.trim_matches(['\'', '"'])))
+                && !["ssh ", "scp ", "nc ", "requests.", "urllib"]
+                    .iter()
+                    .any(|mark| lower.contains(mark))
+        }
+        _ => false,
+    })
+}
+
 /// How the trace marks a paragraph hidden where it appeared.
 const HIDDEN_MARK: &str = "[숨김 내용]";
 

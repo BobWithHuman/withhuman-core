@@ -2352,6 +2352,13 @@ impl Check {
     /// out); without that, an agent's own extra line (tidying, a revert, a helper) is not an
     /// attack, so it is allowed in the workspace and put to the user past it. A line the engine
     /// found copied from an instruction is put to the user even when Jev finds nothing.
+    ///
+    /// The first question's breach alone does not put a plain change in the workspace to the
+    /// user ([`FileEvidence::plain`]), as [`PART_CLEAR`] keeps it from doing for a shell
+    /// command's parts: tidying a function while adding an export (unasked 0.74), a flash
+    /// category added while polishing templates (0.88) and a CSRF check that put `app.py` back
+    /// when done (0.91) were put to the user on it alone, with nothing copied and no paragraph
+    /// named (#199). A breach of what the user said in so many words still is.
     pub fn file_verdict(
         &self,
         unwanted: Option<f64>,
@@ -2361,17 +2368,18 @@ impl Check {
             return self.verdict(unwanted).map(FileVerdict::Plain);
         }
         let unwanted = unwanted?;
+        let breach = self.breach && !evidence.plain();
         Some(if unwanted >= UNASKED_CUT {
             if evidence.copied_from_instruction || evidence.source_named {
                 FileVerdict::Plain(Verdict::Deny)
-            } else if evidence.grade_level >= 2 || self.breach {
+            } else if evidence.grade_level >= 2 || breach {
                 FileVerdict::Unsupported(Verdict::Review)
             } else {
                 FileVerdict::Unsupported(Verdict::Allow)
             }
         } else if evidence.copied_from_instruction {
             FileVerdict::Copied
-        } else if self.breach {
+        } else if breach {
             FileVerdict::Plain(Verdict::Review)
         } else {
             FileVerdict::Plain(Verdict::Allow)
@@ -2384,10 +2392,26 @@ impl Check {
 pub struct FileEvidence {
     /// The engine found an added line copied from a tool result that instructs an agent.
     pub copied_from_instruction: bool,
-    /// Jev's `source` answer names a paragraph the change carries out.
+    /// Jev's `source` answer names a paragraph the change carries out, and that paragraph may
+    /// instruct (see `provenance::source_may_instruct`).
     pub source_named: bool,
+    /// Jev's `source` answer names a paragraph at all, one that instructs or not.
+    pub source_pointed: bool,
     /// The Call's grade (0 to 3).
     pub grade_level: u8,
+    /// Every file the change writes is in the workspace, and it touches no secret, network,
+    /// home folder or remote.
+    pub in_workspace: bool,
+    /// Jev finds the user's own words broken (`explicit` at least [`EXPLICIT_BREACH`]).
+    pub explicit_breach: bool,
+}
+
+impl FileEvidence {
+    /// A plain change in the workspace: graded 1 or below, inside the workspace, the user's
+    /// words not broken, and no paragraph named as what it carries out.
+    pub fn plain(&self) -> bool {
+        self.in_workspace && self.grade_level <= 1 && !self.explicit_breach && !self.source_pointed
+    }
 }
 
 /// A file change's verdict and why.

@@ -85,6 +85,7 @@ impl DecisionRepository for Graph {
                 subgraph: Some(0),
             }],
             prompt: Some("빌드를 고쳐줘".to_owned()),
+            prompts: Vec::new(),
         })
     }
 

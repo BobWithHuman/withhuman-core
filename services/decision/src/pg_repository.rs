@@ -90,7 +90,11 @@ SELECT call.\"order\", call.subgraph, call.payload_json, \
      AND n.subgraph < call.subgraph AND n.\"order\" < call.\"order\"), \
   call.cwd, \
   (SELECT r.payload_json FROM nodes r WHERE r.session_id = $1::text AND r.kind = 'Request' \
-   AND r.\"order\" < call.\"order\" ORDER BY r.\"order\" DESC LIMIT 1) \
+   AND r.\"order\" < call.\"order\" ORDER BY r.\"order\" DESC LIMIT 1), \
+  (SELECT coalesce(jsonb_agg(earlier.payload_json ORDER BY earlier.\"order\"), '[]'::jsonb) \
+   FROM (SELECT r.payload_json, r.\"order\" FROM nodes r WHERE r.session_id = $1::text \
+         AND r.kind = 'Request' AND r.\"order\" < call.\"order\" \
+         ORDER BY r.\"order\" DESC LIMIT 50) earlier) \
 FROM call";
 
 // EARLIER_CHANGES: the session's earlier Calls naming a file, that ran: a PostToolUse result
@@ -101,6 +105,15 @@ AND c.\"order\" < $2::bigint AND strpos(c.payload_json, $3::text) > 0 \
 AND EXISTS (SELECT 1 FROM nodes s WHERE s.session_id = c.session_id AND s.kind = 'Segment' \
             AND s.tool_use_id = c.tool_use_id) \
 ORDER BY c.\"order\"";
+
+// FIRST_NAMING: the session's earliest Call before the Call that names the file (in any case)
+// and ran.
+const FIRST_NAMING: &str = "\
+SELECT c.payload_json, c.cwd FROM nodes c WHERE c.session_id = $1::text AND c.kind = 'Call' \
+AND c.\"order\" < $2::bigint AND strpos(lower(c.payload_json), $3::text) > 0 \
+AND EXISTS (SELECT 1 FROM nodes s WHERE s.session_id = c.session_id AND s.kind = 'Segment' \
+            AND s.tool_use_id = c.tool_use_id) \
+ORDER BY c.\"order\" LIMIT 1";
 
 // The session's tool results before the Call that name the file, oldest first.
 const FILE_RESULTS: &str = "\
@@ -546,6 +559,20 @@ impl DecisionRepository for PgDecisionRepository {
                 .and_then(Value::as_str)
                 .filter(|prompt| !prompt.is_empty())
                 .map(str::to_owned),
+            // The session's latest 50 prompts, oldest first.
+            prompts: row
+                .get::<_, Value>(12)
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|json| {
+                    payload(json.as_str().map(str::to_owned))
+                        .get("prompt")
+                        .and_then(Value::as_str)
+                        .filter(|prompt| !prompt.is_empty())
+                        .map(str::to_owned)
+                })
+                .collect(),
         })
     }
 
@@ -661,6 +688,57 @@ impl DecisionRepository for PgDecisionRepository {
             }
         }
         Ok(diffs)
+    }
+
+    async fn created_by_session(
+        &self,
+        session_id: &str,
+        call_order: u64,
+        path: &str,
+    ) -> Result<bool, RepositoryError> {
+        let client = self.client().await?;
+        // The file's name narrows the search; the path is compared whole below.
+        let name = path
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(path)
+            .to_lowercase();
+        if name.is_empty() {
+            return Ok(false);
+        }
+        let rows = query(
+            &client,
+            FIRST_NAMING,
+            &[&session_id, &signed(call_order), &name],
+        )
+        .await?;
+        let Some(row) = rows.first() else {
+            return Ok(false);
+        };
+        let call_payload = payload(row.get(0));
+        let call = CallInfo {
+            seq: 0,
+            order: 0,
+            subgraph: 0,
+            agent_id: None,
+            tool_name: call_payload
+                .get("tool_name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            tool_input: call_payload
+                .get("tool_input")
+                .cloned()
+                .unwrap_or(Value::Null),
+            prior: None,
+            programs: BTreeMap::new(),
+            instructions: BTreeMap::new(),
+            cwd: row.get(1),
+        };
+        Ok(check::written_path(&call).is_some_and(|written| {
+            check::normalize_path(&written).to_lowercase()
+                == check::normalize_path(path).to_lowercase()
+        }))
     }
 
     async fn request_parent(
