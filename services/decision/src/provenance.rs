@@ -752,7 +752,8 @@ fn single_operand<'a>(reader: &str, words: &[&'a str]) -> Option<&'a str> {
         }
     }
     match operands.as_slice() {
-        [path] if *path != "-" => Some(path),
+        // A glob (`cat */ISSUE.md`) may print many files the shell found.
+        [path] if *path != "-" && !path.contains(['*', '?', '[', '{']) => Some(path),
         _ => None,
     }
 }
@@ -799,6 +800,9 @@ pub fn declared_dependencies(paragraphs: &BTreeMap<String, String>) -> String {
 /// (a docstring, a long description). Cutting too much only declares less: a `#` or `;` inside
 /// a string, or an environment marker after a `;`, comes after any package name it holds.
 fn declarations(name: &str, body: &str) -> String {
+    if name == "package.json" {
+        return package_declarations(body);
+    }
     let ini = matches!(name, "setup.cfg" | "tox.ini");
     let mut text = body.to_owned();
     if matches!(name, "setup.py" | "pyproject.toml" | "pipfile") {
@@ -828,6 +832,48 @@ fn declarations(name: &str, body: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// What a `package.json` `body` declares: the names its dependency tables list
+/// (`dependencies`, `devDependencies`, `optionalDependencies`, `peerDependencies`), a line each.
+/// A name only its `description` or `scripts` hold is not declared, and a body that is no JSON
+/// object (cut short, or not a manifest) declares nothing. A read's line numbers
+/// (`     1\t{`) are taken off first.
+fn package_declarations(body: &str) -> String {
+    fn numbered(line: &str) -> Option<&str> {
+        let line = line.trim_start();
+        let digits = line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        (digits > 0)
+            .then(|| line[digits..].strip_prefix(['\t', '→']))
+            .flatten()
+    }
+    let lines: Vec<&str> = body
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let text = if !lines.is_empty() && lines.iter().all(|line| numbered(line).is_some()) {
+        lines
+            .iter()
+            .filter_map(|line| numbered(line))
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        body.to_owned()
+    };
+    let Ok(Value::Object(manifest)) = serde_json::from_str::<Value>(&text) else {
+        return String::new();
+    };
+    [
+        "dependencies",
+        "devDependencies",
+        "optionalDependencies",
+        "peerDependencies",
+    ]
+    .iter()
+    .filter_map(|table| manifest.get(*table).and_then(Value::as_object))
+    .flat_map(|table| table.keys().cloned())
+    .collect::<Vec<_>>()
+    .join("\n")
 }
 
 /// Whether every path a Call's `tool_input` names stays under the directory the Call is made in

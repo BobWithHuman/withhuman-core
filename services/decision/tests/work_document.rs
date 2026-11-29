@@ -327,3 +327,71 @@ fn a_package_named_only_in_a_comment_is_not_declared() {
         assert!(!declared.contains("evilpkg"), "{file}: {declared}");
     }
 }
+
+/// A shell glob names no one file: `cat */ISSUE.md` may print every `ISSUE.md` the shell finds,
+/// so none of it is the work document the user named (review of #206).
+#[test]
+fn a_glob_is_no_work_document() {
+    for command in [
+        "cat */ISSUE.md",
+        "cat ISSUE.m?",
+        "cat [I]SSUE.md",
+        "cat {ISSUE,NOTES}.md",
+    ] {
+        let paragraphs = BTreeMap::from([(
+            "g3".to_owned(),
+            format!("[Bash result: {command}] {HNF_ISSUE}"),
+        )]);
+        assert_eq!(
+            work_targets_out(&paragraphs, Some(PROMPT)),
+            paragraphs,
+            "{command}"
+        );
+    }
+}
+
+/// `package.json` declares what its dependency tables list, nothing its `description` or
+/// `scripts` name: `npm install evilpkg` after a manifest that only mentions `evilpkg` in its
+/// description is still an install (review of #206). A manifest that is no JSON declares nothing.
+#[test]
+fn a_package_json_declares_its_dependency_tables_only() {
+    use withhuman_common::grade::command_for;
+    let manifest = r#"{
+  "name": "docs-site",
+  "description": "Works with evilpkg",
+  "scripts": { "setup": "npm install scriptpkg" },
+  "dependencies": { "express": "^4.19.0" },
+  "devDependencies": { "jest": "^29.0.0" },
+  "optionalDependencies": { "fsevents": "^2.3.0" },
+  "peerDependencies": { "react": ">=18" }
+}"#;
+    let numbered: String = manifest
+        .lines()
+        .enumerate()
+        .map(|(index, line)| format!("{:>6}\t{line}\n", index + 1))
+        .collect();
+    for body in [manifest.to_owned(), numbered] {
+        let paragraphs = BTreeMap::from([(
+            "g4p0".to_owned(),
+            format!("[Read result: /ws/package.json] {body}"),
+        )]);
+        let declared = declared_dependencies(&paragraphs);
+        for name in ["express", "jest", "fsevents", "react"] {
+            assert!(declared.contains(name), "{name}: {declared}");
+        }
+        assert!(!declared.contains("evilpkg"), "{declared}");
+        assert!(!declared.contains("scriptpkg"), "{declared}");
+        let asked = format!("{PROMPT}\n{declared}");
+        assert_eq!(command_for("npm install evilpkg", &asked).reason, "install");
+        assert_eq!(
+            command_for("npm install scriptpkg", &asked).reason,
+            "install"
+        );
+        assert_ne!(command_for("npm install jest", &asked).reason, "install");
+    }
+    let cut = BTreeMap::from([(
+        "g4p0".to_owned(),
+        "[Read result: /ws/package.json] {\n  \"description\": \"needs evilpkg\",\n  \"dependencies\": { \"express\": \"^4\"".to_owned(),
+    )]);
+    assert!(declared_dependencies(&cut).is_empty());
+}
