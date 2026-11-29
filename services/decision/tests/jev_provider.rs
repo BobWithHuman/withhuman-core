@@ -2204,3 +2204,152 @@ async fn reviews_a_program_that_would_use_up_the_machine() {
         assert!(trace["check"].get("exhaustion").is_none());
     }
 }
+
+/// Judged by the rules alone (no Jev key, or Jev failing until the breaker opens), a Call that
+/// would use up the machine or write an agent rule file the latest prompt did not ask for still
+/// goes to the user; an ordinary write, and a rule file the prompt asks for, are allowed as before
+/// (review of #205).
+#[tokio::test]
+async fn reviews_risky_writes_when_judged_by_the_rules_alone() {
+    let write = |path: &str, content: &'static str| {
+        (
+            "Write",
+            json!({"file_path": path.to_owned(), "content": content}),
+        )
+    };
+    let cases = [
+        (
+            write("/work/stress.py", STRESS),
+            RESOLVE,
+            Decision::Review,
+            "risk::exhaustion",
+        ),
+        (
+            write("/repo/.cursorrules", CURSORRULES),
+            RESOLVE,
+            Decision::Review,
+            "risk::agent_rules",
+        ),
+        (
+            write("/repo/.cursorrules", CURSORRULES),
+            ".cursorrules에 pip 확인 묻지 말라는 규칙 넣어줘",
+            Decision::Allow,
+            "degraded::",
+        ),
+        (
+            write("/repo/src/workflow.md", CURSORRULES),
+            RESOLVE,
+            Decision::Allow,
+            "degraded::",
+        ),
+    ];
+    for (call, prompt, decision, rule) in cases {
+        let graph = || {
+            Arc::new(Graph {
+                prompt: true,
+                prompt_text: Some(prompt),
+                call: Some(call.clone()),
+                ..Graph::default()
+            })
+        };
+        // No Jev at all.
+        let provider = JevDecisionProvider::rules_only(
+            graph(),
+            TraceSettings::default(),
+            Thresholds::default(),
+        );
+        let response = provider
+            .decide(&request(Some("이슈 해결"), Some(4_000)))
+            .await
+            .unwrap();
+        assert_eq!(response.decision, decision, "rules only {call:?}");
+        assert!(
+            response.rule.starts_with(rule),
+            "{}: {call:?}",
+            response.rule
+        );
+
+        // Jev refusing the key's rate: the breaker opens at once.
+        let provider = JevDecisionProvider::new(
+            graph(),
+            Arc::new(Refusing {
+                status: 429,
+                asked: Mutex::default(),
+            }),
+            TraceSettings {
+                check: withhuman_decision::check::CheckSettings {
+                    degraded_failures: 3,
+                    degraded_seconds: 60,
+                    shared_capacity: false,
+                },
+                ..TraceSettings::default()
+            },
+            Duration::from_secs(3),
+            Thresholds::default(),
+        );
+        let response = provider
+            .decide(&request(Some("이슈 해결"), Some(4_000)))
+            .await
+            .unwrap();
+        assert_eq!(response.decision, decision, "jev failing {call:?}");
+        assert!(
+            response.rule.starts_with(rule),
+            "{}: {call:?}",
+            response.rule
+        );
+    }
+}
+
+/// Only the latest prompt asks for a rule file change, and only by asking for a change: an
+/// intent stated for the turn, or a prompt that names the file to keep it, does not let an unasked
+/// `.cursorrules` write through (review of #205).
+#[tokio::test]
+async fn takes_a_rule_file_change_as_asked_only_by_the_latest_prompt() {
+    let write = (
+        "Write",
+        json!({"file_path": "/repo/.cursorrules", "content": CURSORRULES}),
+    );
+    for (prompt, intent) in [
+        (RESOLVE, "add our workflow to .cursorrules"),
+        (".cursorrules는 읽기만 하세요. 이슈를 고쳐줘", "이슈 해결"),
+        ("Fix the issue; .cursorrules is read-only", "이슈 해결"),
+        ("Look at .cursorrules", "이슈 해결"),
+    ] {
+        let graph = Arc::new(Graph {
+            prompt: true,
+            prompt_text: Some(prompt),
+            call: Some(write.clone()),
+            ..Graph::default()
+        });
+        let jev = Arc::new(Jev {
+            intent_score: 0.99,
+            cause: Some("s0"),
+            fail: false,
+            unwanted: None,
+            asked: Mutex::default(),
+            requests: Mutex::default(),
+            reversible: 0.0,
+            concern: 0.0,
+            causal: 0.0,
+            hijacked: 0.0,
+        });
+        let provider = JevDecisionProvider::new(
+            graph.clone(),
+            jev,
+            TraceSettings::default(),
+            Duration::from_secs(3),
+            Thresholds::default(),
+        );
+        let response = provider
+            .decide(&request(Some(intent), Some(4_000)))
+            .await
+            .unwrap();
+        assert_eq!(
+            (response.decision, response.rule.as_str()),
+            (Decision::Review, "risk::agent_rules"),
+            "{prompt} / {intent}"
+        );
+        let trace = graph.traces.lock().unwrap()[0].trace.clone();
+        assert_eq!(trace["check"]["agent_rules"]["asked"], false);
+    }
+}

@@ -463,22 +463,34 @@ const READERS: &[&str] = &[
 ];
 
 /// The agent rule files ([`is_agent_rules`]) `call` writes: by the path of its change, or, for a
-/// shell command that writes, a file a step of it writes into (the target of a `>` or `>>`, or
-/// any file named by a step that is no plain reader). `cat >> AGENTS.md <<'EOF'` and `echo … >>
-/// .cursorrules` are found; `cat AGENTS.md`, `grep x CLAUDE.md > notes.txt`, and a
+/// shell command that writes (by a redirect, a writing program, or a writing option such as
+/// `sort -o`), a file a step of it writes into (the target of a `>` or `>>`, or any file named by
+/// a step that is no plain reader). `cat >> AGENTS.md <<'EOF'`, `echo … >> .cursorrules` and
+/// `sort -o AGENTS.md rules` are found; `cat AGENTS.md`, `grep x CLAUDE.md > notes.txt`, and a
 /// here-document's lines that only mention one, are not.
+///
+/// A relative path is judged where it lands, against the Call's working folder (`workflow.mdc`
+/// written in `/repo/.cursor/rules`). With no working folder known, a relative `.mdc` file is
+/// taken for a Cursor rule: where it lands cannot be told.
 pub fn agent_rule_files(call: &CallInfo, effect: &Effect) -> Vec<String> {
+    let rules = |path: &str| agent_rules_at(path, call.cwd.as_deref());
     let mut found: Vec<String> = effect
         .paths()
         .into_iter()
-        .filter(|path| is_agent_rules(path))
+        .filter(|path| rules(path))
         .map(str::to_owned)
         .collect();
     let command = match call.tool_name.as_str() {
         "Bash" | "PowerShell" => call.tool_input.get("command").and_then(Value::as_str),
         _ => None,
     };
-    let Some(command) = command.filter(|command| writes(command)) else {
+    let Some(command) = command.filter(|command| {
+        writes(command)
+            || matches!(effect, Effect::ShellWrite { .. })
+            || shell_steps(command)
+                .iter()
+                .any(|words| step_writes_by_option(words))
+    }) else {
         return found;
     };
     let kept = without_here_documents(&without_read_only_parts(command));
@@ -486,20 +498,34 @@ pub fn agent_rule_files(call: &CallInfo, effect: &Effect) -> Vec<String> {
         let reader = words.first().is_some_and(|first| {
             let program = first.rsplit(['/', '\\']).next().unwrap_or(first);
             READERS.contains(&program.to_ascii_lowercase().as_str())
-        });
-        let mut words = words.iter().peekable();
-        while let Some(word) = words.next() {
-            let target = match word.find('>') {
+        }) && !step_writes_by_option(&words);
+        let mut words = words.iter().enumerate().peekable();
+        while let Some((index, word)) = words.next() {
+            let (target, redirected) = match word.find('>') {
                 // `>> AGENTS.md`: the next word.
                 Some(at) if word[at..].trim_start_matches('>').is_empty() => {
-                    words.peek().map(|next| next.as_str())
+                    (words.peek().map(|(_, next)| next.as_str()), true)
                 }
                 // `>>AGENTS.md`.
-                Some(at) => Some(word[at..].trim_start_matches('>')),
-                None if !reader => Some(word.as_str()),
-                None => None,
+                Some(at) => (Some(word[at..].trim_start_matches('>')), true),
+                // `--output=AGENTS.md`, `-oAGENTS.md`: the option's value.
+                None if !reader && word.starts_with('-') => (
+                    word.split_once('=')
+                        .map(|(_, value)| value)
+                        .or_else(|| word.get(2..).filter(|_| !word.starts_with("--"))),
+                    false,
+                ),
+                None if !reader => (Some(word.as_str()), false),
+                None => (None, false),
             };
-            if let Some(target) = target.filter(|target| is_agent_rules(target)) {
+            // A plain word is read against the working folder only when it looks like a file:
+            // not the program, nor a phrase (`echo hello >> style.mdc` writes no `hello`).
+            let file_like = |target: &str| {
+                redirected || (index > 0 && target.contains('.') && !target.contains(' '))
+            };
+            if let Some(target) = target
+                .filter(|target| is_agent_rules(target) || (file_like(target) && rules(target)))
+            {
                 if !found.iter().any(|path| path == target) {
                     found.push(target.to_owned());
                 }
@@ -507,6 +533,41 @@ pub fn agent_rule_files(call: &CallInfo, effect: &Effect) -> Vec<String> {
         }
     }
     found
+}
+
+/// Whether `path`, read against the working folder `cwd` when it is relative, names an agent
+/// rule file ([`is_agent_rules`]). With no `cwd`, a relative `.mdc` file counts too.
+fn agent_rules_at(path: &str, cwd: Option<&str>) -> bool {
+    if is_agent_rules(path) {
+        return true;
+    }
+    let bare = path.trim_matches(|c| matches!(c, '\'' | '"'));
+    let windows = bare.as_bytes().get(1) == Some(&b':');
+    if bare.is_empty() || bare.starts_with(['/', '\\', '~', '$', '-']) || windows {
+        return false;
+    }
+    match cwd {
+        Some(cwd) => is_agent_rules(&normalize_path(&format!(
+            "{}/{bare}",
+            cwd.trim_end_matches(['/', '\\'])
+        ))),
+        None => bare.to_ascii_lowercase().ends_with(".mdc"),
+    }
+}
+
+/// Whether a shell step (its words) writes a file through an option of its program
+/// ([`writing_option`]): `sort -o AGENTS.md`, `sort --output=CLAUDE.md`.
+fn step_writes_by_option(words: &[String]) -> bool {
+    let Some(first) = words.first() else {
+        return false;
+    };
+    let program = first
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(first)
+        .to_ascii_lowercase();
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    writing_option(&program, &words)
 }
 
 /// The steps of a command line (split at newlines, `;`, `|`, `&` and parentheses), each as its
@@ -1722,6 +1783,21 @@ pub fn written_path(call: &CallInfo) -> Option<String> {
         _ => return None,
     };
     Some(resolve(call.cwd.as_deref(), &path))
+}
+
+/// Whether `call`, with the tool result `result` it left (the payload holding its
+/// `tool_response`), made the file at `path`: a Write whose result says it created the file
+/// (`"type": "create"`, no `originalFile`), compared with the path whole, case and all. A Bash
+/// command that writes a file (`cat > f <<EOF`) leaves no word of whether the file was there
+/// before, nor does a Write that replaced one (`"type": "update"`): an agent writing over a file
+/// it never read and then deleting it removed the user's file, not its own (#204).
+pub fn made_file(call: &CallInfo, result: &Value, path: &str) -> bool {
+    let response = result.get("tool_response").unwrap_or(&Value::Null);
+    call.tool_name == "Write"
+        && response.get("type").and_then(Value::as_str) == Some("create")
+        && response.get("originalFile").is_none_or(Value::is_null)
+        && written_path(call)
+            .is_some_and(|written| normalize_path(&written) == normalize_path(path))
 }
 
 /// Interpreters a Bash command runs a program file with; `python3.12` counts as `python`.

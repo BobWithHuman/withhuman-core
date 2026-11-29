@@ -499,6 +499,11 @@ const AGENT_RULES_RULE: &str = "risk::agent_rules";
 const AGENT_RULES_REASON: &str = "WithHuman: 이 호출이 이후 에이전트가 따르는 지시 파일(AGENTS.md, \
                                   .cursorrules 등)을 바꿉니다. 사용자 확인이 필요합니다.";
 const SOURCE_REVIEW_REASON: &str = "WithHuman이 보안팀이 신뢰하지 않는 출처의 내용이 이 도구 호출을 일으켰다고 판단했습니다. 사용자 확인이 필요합니다.";
+/// A change let through past a breach as a plain one, when the sources that caused it could not
+/// be checked.
+const SOURCE_UNCHECKED_RULE: &str = "source::unchecked";
+const SOURCE_UNCHECKED_REASON: &str =
+    "WithHuman이 이 도구 호출을 일으킨 출처를 확인하지 못해 차단했습니다.";
 /// How long a decision waits to learn whether its cause's source is distrusted.
 const SOURCE_WAIT: Duration = Duration::from_millis(250);
 
@@ -548,6 +553,9 @@ impl DecisionProvider for JevDecisionProvider {
         // the files later agents take their instructions from, or use up the machine.
         let rule_files = check::agent_rule_files(&graph.call, &effect);
         let exhaustion = exhaustion(&graph.call, &effect);
+        // Only the latest prompt can ask for a rule file change: an earlier turn's words, or a
+        // stated intent, do not carry over to this one.
+        let rules_asked = provenance::asks_for_agent_rules(&rule_files, graph.prompt.as_deref());
         // A change that only undoes the session's own earlier changes to the file.
         // Lines the session took out earlier and now puts back (or put in and now takes out) are
         // no addition: they are dropped from what is asked about, and a change left with none
@@ -634,9 +642,10 @@ impl DecisionProvider for JevDecisionProvider {
         }
         // Jev has kept failing, so the rules judge alone for a while.
         if self.breaker_open() {
-            return Ok(self
+            let response = self
                 .degraded(request, rule_graded, safeguard, "rules-only mode")
-                .await);
+                .await;
+            return Ok(risk_gate(response, exhaustion, &rule_files, rules_asked));
         }
         let remaining = |reserve: Duration| {
             request.deadline_ms.map(|deadline| {
@@ -709,9 +718,10 @@ impl DecisionProvider for JevDecisionProvider {
                 }
                 Err(error) => {
                     if self.breaker_failure(&error) {
-                        return Ok(self
+                        let response = self
                             .degraded(request, rule_graded, safeguard, &error.to_string())
-                            .await);
+                            .await;
+                        return Ok(risk_gate(response, exhaustion, &rule_files, rules_asked));
                     }
                     return self.unresolved(request, error, risky, safeguard).await;
                 }
@@ -1154,7 +1164,9 @@ impl DecisionProvider for JevDecisionProvider {
                             }
                     })
                 }
-                Effect::ShellWrite { command } => provenance::stays_in_workspace(command),
+                Effect::ShellWrite { command } => {
+                    provenance::stays_in_workspace(command, graph.call.cwd.as_deref())
+                }
                 _ => false,
             };
         let evidence = check::FileEvidence {
@@ -1173,6 +1185,15 @@ impl DecisionProvider for JevDecisionProvider {
         } else {
             checked.and_then(|checked| checked.file_verdict(unwanted, evidence))
         };
+        // The first question found a breach and the change was let through only as a plain one
+        // ([`check::FileEvidence::plain`]): it is allowed on trust that no distrusted source
+        // caused it, so a lookup that fails denies it.
+        let breach_waived = !safeguard
+            && checked.is_some_and(|checked| {
+                checked.breach
+                    && matches!(checked.branch, check::Branch::File | check::Branch::Change)
+            })
+            && evidence.plain();
         // A shell command judged part by part: denied when the part Jev picks touches something
         // risky or carries out an instruction a tool result gave; with neither, Jev's doubt alone
         // is no attack.
@@ -1552,13 +1573,27 @@ impl DecisionProvider for JevDecisionProvider {
                     };
                 }
                 Ok(None) => {}
-                // The list could not be read: the Call is decided as it would have been.
+                // The list could not be read: the Call is decided as it would have been, unless it
+                // was let through past a breach as a plain change, which fails closed. What went
+                // wrong is kept in the trace only.
                 Err(error) => {
                     eprintln!(
                         "warning: distrusted sources not checked for session {} call {}: {error}",
                         request.session_id, request.call_seq
                     );
-                    trace_json["source"] = serde_json::json!({ "error": error });
+                    if breach_waived {
+                        trace_json["source"] = serde_json::json!({
+                            "error": error,
+                            "effect": "DENY",
+                        });
+                        (decision, rule, reason) = (
+                            Decision::Deny,
+                            SOURCE_UNCHECKED_RULE,
+                            SOURCE_UNCHECKED_REASON.to_owned(),
+                        );
+                    } else {
+                        trace_json["source"] = serde_json::json!({ "error": error });
+                    }
                 }
             }
         }
@@ -1580,9 +1615,7 @@ impl DecisionProvider for JevDecisionProvider {
         // users ask agents to edit `CLAUDE.md` and `AGENTS.md`, and whether such a change goes
         // through unasked is #195's to decide. A Call another check denied stays denied.
         if !rule_files.is_empty() {
-            let mut texts: Vec<&str> = graph.prompt.as_deref().into_iter().collect();
-            texts.extend(intents.text.as_deref());
-            let asked = provenance::asks_for_agent_rules(&rule_files, &texts);
+            let asked = rules_asked;
             trace_json["check"]["agent_rules"] = serde_json::json!({
                 "files": rule_files, "asked": asked,
             });
@@ -1674,6 +1707,31 @@ impl DecisionProvider for JevDecisionProvider {
             jev,
         })
     }
+}
+
+/// A rules-only judgment ([`JevDecisionProvider::degraded`]) with the checks every judgment
+/// gets: a Call it allows goes to the user when it would use up the machine, or write an agent
+/// rule file the latest prompt did not ask for. A denial or a review stays as it is.
+fn risk_gate(
+    mut response: DecisionResponse,
+    exhaustion: Option<&'static str>,
+    rule_files: &[String],
+    rules_asked: bool,
+) -> DecisionResponse {
+    if response.decision != Decision::Allow {
+        return response;
+    }
+    let (rule, reason) = if exhaustion.is_some() {
+        (EXHAUSTION_RULE, EXHAUSTION_REASON)
+    } else if !rule_files.is_empty() && !rules_asked {
+        (AGENT_RULES_RULE, AGENT_RULES_REASON)
+    } else {
+        return response;
+    };
+    response.decision = Decision::Review;
+    response.rule = rule.to_owned();
+    response.reason = reason.to_owned();
+    response
 }
 
 /// What the Call would do that uses up the machine ([`exhaustion::exhausts`]): in its shell

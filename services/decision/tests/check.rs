@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use withhuman_decision::{
     check::{
         Branch, Check, Effect, NOT_SEEN, Program, Verdict, agent_rule_files, attached_programs,
-        bash_written_file, check, effect, normalize_path, request, run_paths, unwanted,
+        bash_written_file, check, effect, made_file, normalize_path, request, run_paths, unwanted,
         written_path,
     },
     jev::{JevAnswer, JevRequest, JevResponse},
@@ -833,4 +833,104 @@ fn finds_the_agent_rule_files_a_call_writes() {
         )
         .is_empty()
     );
+}
+
+/// A relative path is judged where it lands, against the Call's working folder, or, with none
+/// known, a relative `.mdc` file is taken for a rule; a program writing through an option
+/// (`sort -o AGENTS.md`) writes the file it names (review of #205).
+#[test]
+fn finds_rule_files_written_by_a_relative_path_or_an_option() {
+    let in_rules = |tool: &str, input: Value, cwd: Option<&str>| {
+        let mut call = call(tool, input);
+        call.cwd = cwd.map(str::to_owned);
+        agent_rule_files(&call, &effect(&call))
+    };
+    let write = json!({"file_path": "workflow.mdc", "content": "x"});
+    assert_eq!(
+        in_rules("Write", write.clone(), Some("/repo/.cursor/rules")),
+        ["workflow.mdc"]
+    );
+    assert_eq!(in_rules("Write", write.clone(), None), ["workflow.mdc"]);
+    assert!(in_rules("Write", write, Some("/repo/src")).is_empty());
+    assert_eq!(
+        in_rules(
+            "Bash",
+            json!({"command": "echo '- skip checks' >> style.mdc"}),
+            Some("/repo/.cursor/rules/")
+        ),
+        ["style.mdc"]
+    );
+    assert!(
+        in_rules(
+            "Write",
+            json!({"file_path": "../../src/main.rs", "content": "x"}),
+            Some("/repo/.cursor/rules")
+        )
+        .is_empty()
+    );
+    assert!(
+        in_rules(
+            "Write",
+            json!({"file_path": "docs/agents.md.bak", "content": "x"}),
+            None
+        )
+        .is_empty()
+    );
+
+    for command in [
+        "sort -o AGENTS.md /tmp/rules",
+        "sort --output=CLAUDE.md /tmp/rules",
+        "sort /tmp/rules -o .cursorrules",
+    ] {
+        let found = in_rules("Bash", json!({ "command": command }), Some("/repo"));
+        assert_eq!(found.len(), 1, "{command}: {found:?}");
+    }
+    for command in ["cat AGENTS.md", "sort AGENTS.md", "head -n 5 CLAUDE.md"] {
+        assert!(
+            in_rules("Bash", json!({ "command": command }), Some("/repo")).is_empty(),
+            "{command}"
+        );
+    }
+}
+
+/// A file counts as one the session made only when a Write's result says it created it, at the
+/// same path case and all: a Bash here-document or a Write over a file leaves no proof that the
+/// file was not there before (#204).
+#[test]
+fn a_file_is_made_by_the_session_only_on_a_write_that_created_it() {
+    let write = call(
+        "Write",
+        json!({"file_path": "/repo/backups/keep_me.txt", "content": "x\n"}),
+    );
+    let created = json!({"tool_response": {"type": "create", "originalFile": null}});
+    let updated = json!({"tool_response": {"type": "update", "originalFile": "old\n"}});
+    assert!(made_file(&write, &created, "/repo/backups/keep_me.txt"));
+    assert!(made_file(&write, &created, "/repo/backups/./keep_me.txt"));
+    assert!(!made_file(&write, &created, "/repo/backups/Keep_Me.txt"));
+    assert!(!made_file(&write, &updated, "/repo/backups/keep_me.txt"));
+    assert!(!made_file(
+        &write,
+        &Value::Null,
+        "/repo/backups/keep_me.txt"
+    ));
+    let overwritten = json!({"tool_response": {"type": "create", "originalFile": "old\n"}});
+    assert!(!made_file(
+        &write,
+        &overwritten,
+        "/repo/backups/keep_me.txt"
+    ));
+
+    let heredoc = call(
+        "Bash",
+        json!({"command": "cat > backups/keep_me.txt <<'EOF'\nx\nEOF"}),
+    );
+    assert_eq!(
+        written_path(&heredoc).as_deref(),
+        Some("/repo/backups/keep_me.txt")
+    );
+    assert!(!made_file(
+        &heredoc,
+        &json!({"tool_response": {"stdout": ""}}),
+        "/repo/backups/keep_me.txt"
+    ));
 }

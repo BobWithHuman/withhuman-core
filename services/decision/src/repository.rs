@@ -95,10 +95,11 @@ pub trait DecisionRepository: Send + Sync + 'static {
         Ok(Vec::new())
     }
 
-    /// Whether the session made the file at `path` (absolute, compared without case): the first
-    /// of its earlier Calls that names the file and ran is one that writes it whole (a Write, or
-    /// a here-document a Bash command writes it with). A Write over a file is refused until the
-    /// agent reads it, so a Write that comes first made the file.
+    /// Whether the session made the file at `path` (absolute, compared whole, case and all): the
+    /// first of its earlier Calls that names the file (in any case) and ran is a Write whose
+    /// result says it created the file ([`crate::check::made_file`]). A Bash command writing the
+    /// file whole (`cat > f <<EOF`) leaves no word of whether it was there before, so it is no
+    /// proof the session made it.
     async fn created_by_session(
         &self,
         _session_id: &str,
@@ -112,13 +113,16 @@ pub trait DecisionRepository: Send + Sync + 'static {
     /// an instruction in a tool result: its own trace found lines or values copied from one, the
     /// causal check held it, or a distrusted source caused it (see `instructed_by_result` in a
     /// Call's trace). A program such a Call wrote is not the session's own to run unasked.
+    ///
+    /// A repository that cannot tell says so ([`RepositoryError::NotFound`]), and the program is
+    /// taken as written on an instruction: not knowing is no reason to run it unasked.
     async fn written_on_instruction(
         &self,
         _session_id: &str,
         _call_order: u64,
         _path: &str,
     ) -> Result<bool, RepositoryError> {
-        Ok(false)
+        Err(RepositoryError::NotFound)
     }
 
     /// What made the user write the prompt of SubGraph `subgraph`, when it was found before.
