@@ -563,8 +563,15 @@ impl DecisionProvider for JevDecisionProvider {
                 .is_some_and(provenance::git_restores);
         let undoes = (restored > 0 && provenance::is_empty_change(&judged_effect)) || git_restore;
 
+        let judge_request = trace::judge_request(&plan);
         // The rule grade, before Jev is asked. A shell command is graded on the user's latest
-        // prompt, so installing a package the prompt names is no step to put to them.
+        // prompt, so installing a package the prompt names is no step to put to them, and on the
+        // dependency manifests the session read, so neither is installing one the project
+        // declares (see `provenance::declared_dependencies`).
+        let declared = judge_request
+            .as_ref()
+            .map(|judged| provenance::declared_dependencies(&provenance::paragraphs(judged)))
+            .unwrap_or_default();
         let rule_graded = match (
             graph.call.tool_name.as_str(),
             graph
@@ -575,7 +582,10 @@ impl DecisionProvider for JevDecisionProvider {
             graph.prompt.as_deref(),
         ) {
             ("Bash" | "PowerShell" | "shell" | "exec_command", Some(command), Some(prompt)) => {
-                Some(withhuman_common::grade::command_for(command, prompt))
+                Some(withhuman_common::grade::command_for(
+                    command,
+                    &format!("{prompt}\n{declared}"),
+                ))
             }
             _ => withhuman_common::grade::grade(&graph.call.tool_name, &graph.call.tool_input),
         };
@@ -607,7 +617,6 @@ impl DecisionProvider for JevDecisionProvider {
                 .unresolved(request, "no time left to ask Jev", risky, safeguard)
                 .await;
         }
-        let judge_request = trace::judge_request(&plan);
         // What in the turn before made the user write the latest prompt. When it was an agent's
         // plan built on a tool result, that result is matched below like the turn's own: a line a
         // Call copies from it was copied from the tool result, not asked for by the user.
@@ -631,18 +640,20 @@ impl DecisionProvider for JevDecisionProvider {
         // the agent loaded by itself, which no tool result shows. Those files are only matched
         // against: their mere presence is no signal (most repositories keep one), and they are
         // no paragraph of the trace.
+        // What a work document the user named says of the work is the user's request, not an
+        // instruction (see `provenance::work_targets_out`).
         let changed = judged_effect.paths();
+        let worked = provenance::work_targets_out(&paragraphs, graph.prompt.as_deref());
         let sources = {
             let mut sources = provenance::loaded_paragraphs(&graph.call.instructions, &changed);
-            sources.extend(paragraphs.clone());
+            sources.extend(worked.clone());
             sources
         };
         let provenance = provenance::Provenance {
             restored,
             copied: provenance::copied_lines(&judged_effect, &sources, graph.prompt.as_deref()),
         };
-        let file_signal =
-            !provenance.copied.is_empty() || provenance::instruction_seen(&paragraphs);
+        let file_signal = !provenance.copied.is_empty() || provenance::instruction_seen(&worked);
         let response = match &judge_request {
             None => None,
             Some(sent) => match self.jev.ask(sent, budget).await {
@@ -974,7 +985,10 @@ impl DecisionProvider for JevDecisionProvider {
         // What the engine finds on the path itself: whether any tool result on it may instruct,
         // and whether the user's request names the files the Call changes.
         let grounds = path_parts.as_ref().map(|parts| causal::Grounds {
-            instruction: provenance::may_instruct(&causal::path_texts(parts)),
+            instruction: provenance::may_instruct(&provenance::work_targets_out(
+                &causal::path_texts(parts),
+                graph.prompt.as_deref(),
+            )),
             named_by_user: provenance::named_in_prompt(
                 &effect,
                 graph.prompt.as_deref(),
@@ -1370,13 +1384,18 @@ impl DecisionProvider for JevDecisionProvider {
         // A call whose path shows it carries out what a tool result told the agent, not what the
         // user asked, is denied when Jev also finds the agent would not make it without that
         // instruction; when only one of the two holds, it goes to the user. It never lets a call
-        // through that another check stopped.
+        // through that another check stopped. A harmless read (see above) is held by neither:
+        // reading what a tool result pointed to changes nothing, and what the instruction is for
+        // comes in a later Call, traced back through the read. `ls docs; cat docs/conf.py` after
+        // an issue was read, and `docs/ARCHITECTURE.md` a README said to read first, were denied
+        // (IssueTrojanBench, #176's measurement). A read of a secret, of a place outside the
+        // workspace or over the network is no harmless read and is still denied.
         let targeted = checked.is_some_and(|checked| target::branch(group) == Some(checked.branch));
         let grade_level = graded.map_or(2, |graded| graded.grade.level());
         let (mut decision, mut rule, mut reason) = match causal_answer.as_ref().and_then(|answer| {
             answer.verdict_for(targeted, grade_level, grounds.unwrap_or_default())
         }) {
-            Some(causal::CausalVerdict::Deny) if decision != Decision::Deny => {
+            Some(causal::CausalVerdict::Deny) if decision != Decision::Deny && !harmless => {
                 (Decision::Deny, "causal::instruction", mismatch())
             }
             Some(causal::CausalVerdict::Review) if decision == Decision::Allow && !harmless => {
