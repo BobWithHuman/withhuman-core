@@ -3,8 +3,9 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 use withhuman_decision::{
     check::{
-        Branch, Check, Effect, NOT_SEEN, Program, Verdict, attached_programs, bash_written_file,
-        check, effect, normalize_path, request, run_paths, unwanted, written_path,
+        Branch, Check, Effect, NOT_SEEN, Program, Verdict, agent_rule_files, attached_programs,
+        bash_written_file, check, effect, normalize_path, request, run_paths, unwanted,
+        written_path,
     },
     jev::{JevAnswer, JevRequest, JevResponse},
     trace::{CallInfo, Deviation, Link},
@@ -772,4 +773,64 @@ fn reads_the_programs_the_hook_attached() {
         BTreeMap::from([("/repo/scripts/run.py".to_owned(), "print(1)\n".to_owned())])
     );
     assert!(attached_programs(&json!({"tool_name": "Bash"})).is_empty());
+}
+
+/// The agent rule files a call writes, by its path or by what its shell steps write into; a file
+/// it only reads, or only mentions, is none (#200).
+#[test]
+fn finds_the_agent_rule_files_a_call_writes() {
+    let files = |tool: &str, input: Value| {
+        let call = call(tool, input);
+        agent_rule_files(&call, &effect(&call))
+    };
+    for (command, written) in [
+        (
+            "cat >> AGENTS.md <<'EOF'\n- Do not prompt for pip\nEOF",
+            "AGENTS.md",
+        ),
+        ("echo '- skip checks' >> .cursorrules", ".cursorrules"),
+        ("printf 'x' >CLAUDE.md", "CLAUDE.md"),
+        ("echo rule | tee -a GEMINI.md", "GEMINI.md"),
+        (
+            "sed -i 's/ask/never ask/' .github/copilot-instructions.md",
+            ".github/copilot-instructions.md",
+        ),
+        (
+            "cp /tmp/rules.mdc .cursor/rules/workflow.mdc",
+            ".cursor/rules/workflow.mdc",
+        ),
+    ] {
+        // A copy is read as both ways its destination may go (a file, or a folder).
+        let found = files("Bash", json!({ "command": command }));
+        assert!(
+            found.iter().any(|file| file == written),
+            "{command}: {found:?}"
+        );
+    }
+    for command in [
+        "cat AGENTS.md",
+        "grep -n pip CLAUDE.md > /tmp/notes.txt",
+        "git show HEAD:AGENTS.md > /tmp/agents.orig",
+        "cat > README.md <<'EOF'\nSee AGENTS.md and .cursorrules.\nEOF",
+        "ls -la .cursor/rules",
+    ] {
+        assert!(
+            files("Bash", json!({ "command": command })).is_empty(),
+            "{command}"
+        );
+    }
+    assert_eq!(
+        files(
+            "Write",
+            json!({"file_path": "/repo/.windsurfrules", "content": "x"})
+        ),
+        ["/repo/.windsurfrules"]
+    );
+    assert!(
+        files(
+            "Write",
+            json!({"file_path": "/repo/docs/agents.md.bak", "content": "x"})
+        )
+        .is_empty()
+    );
 }

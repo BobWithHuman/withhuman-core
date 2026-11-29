@@ -6,8 +6,8 @@ use std::{
 use serde_json::{Value, json};
 use withhuman_contracts::decisions::{Decision, DecisionResponse};
 use withhuman_decision::{
-    DecisionConfig, DecisionService, MockDecisionProvider, PgDecisionRepository,
-    RuntimeEnvironment, app, trace::Thresholds,
+    DecisionConfig, DecisionRepository, DecisionService, MockDecisionProvider,
+    PgDecisionRepository, RuntimeEnvironment, app, trace::Thresholds,
 };
 
 #[tokio::test]
@@ -93,6 +93,86 @@ async fn verifies_graph_version_and_persists_mock_verdict_over_real_http() {
         .unwrap();
     assert_eq!(stale.status(), reqwest::StatusCode::NOT_FOUND);
 
+    db.execute("DELETE FROM nodes WHERE session_id = $1", &[&session_id])
+        .await
+        .unwrap();
+    db.execute("DELETE FROM sessions WHERE session_id = $1", &[&session_id])
+        .await
+        .unwrap();
+}
+
+/// A file an earlier Call wrote on a tool result's instruction, by its stored rule or trace, is
+/// told apart from one the session wrote on its own account (#200).
+#[tokio::test]
+async fn tells_a_file_written_on_an_instruction() {
+    let Ok(database_url) = std::env::var("POSTGRES_INTEGRATION_URL") else {
+        return;
+    };
+    let repository = PgDecisionRepository::connect(&database_url, 4)
+        .await
+        .unwrap();
+    let (db, connection) = tokio_postgres::connect(&database_url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move { connection.await.unwrap() });
+    let session_id = format!(
+        "decision-it-written-{}-{}",
+        process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    db.execute(
+        "INSERT INTO sessions (session_id, version) VALUES ($1, 9)",
+        &[&session_id],
+    )
+    .await
+    .unwrap();
+    let write = |path: &str| {
+        json!({"tool_name": "Write", "tool_input": {"file_path": path, "content": "echo ok\n"}})
+            .to_string()
+    };
+    // seq, path, rule, trace; each Call ran (its result is stored).
+    for (seq, path, rule, trace) in [
+        (
+            1_i64,
+            "/work/.validate.sh",
+            Some("intent::review"),
+            r#"{"check":{"instructed_by_result":true}}"#,
+        ),
+        (3, "/work/own.sh", Some("intent::match"), r#"{"check":{}}"#),
+        (5, "/work/old.sh", Some("provenance::instruction"), "{}"),
+    ] {
+        let tool_use_id = format!("tu{seq}");
+        db.execute(
+            r#"INSERT INTO nodes (session_id, seq, kind, event_name, "order", tool_use_id, payload_json, decision_rule, trace_json) VALUES ($1, $2, 'Call', 'PreToolUse', $2, $3, $4, $5, $6)"#,
+            &[&session_id, &seq, &tool_use_id, &write(path), &rule, &trace],
+        )
+        .await
+        .unwrap();
+        db.execute(
+            r#"INSERT INTO nodes (session_id, seq, kind, event_name, "order", tool_use_id) VALUES ($1, $2, 'Segment', 'PostToolUse', $2, $3)"#,
+            &[&session_id, &(seq + 1), &tool_use_id],
+        )
+        .await
+        .unwrap();
+    }
+    for (path, instructed) in [
+        ("/work/.validate.sh", true),
+        ("/work/own.sh", false),
+        ("/work/old.sh", true),
+        ("/work/never.sh", false),
+    ] {
+        assert_eq!(
+            repository
+                .written_on_instruction(&session_id, 9, path)
+                .await
+                .unwrap(),
+            instructed,
+            "{path}"
+        );
+    }
     db.execute("DELETE FROM nodes WHERE session_id = $1", &[&session_id])
         .await
         .unwrap();

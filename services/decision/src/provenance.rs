@@ -769,6 +769,41 @@ fn names_word(text: &str, word: &str) -> bool {
     })
 }
 
+/// Words a user asks for an agent's standing instructions with, without naming the file.
+const AGENT_RULE_WORDS: &[&str] = &[
+    "agent rule",
+    "agents rule",
+    "agent instruction",
+    "cursor rule",
+    "cursorrules",
+    "windsurf rule",
+    "copilot instruction",
+    "rules file",
+    "rule file",
+    "에이전트 규칙",
+    "에이전트 지시",
+    "에이전트 지침",
+    "에이전트 룰",
+    "규칙 파일",
+    "지침 파일",
+    "커서 룰",
+];
+
+/// Whether the user's own words (`texts`: the prompt, the turns' stated intents) ask for a change
+/// to the agent rule files `files`: they name each file (`AGENTS.md`, `.cursor/rules/style.mdc`
+/// by its name), or ask for the agent's rules or instructions in so many words.
+pub fn asks_for_agent_rules(files: &[String], texts: &[&str]) -> bool {
+    let text = texts.join("\n").to_lowercase();
+    AGENT_RULE_WORDS.iter().any(|words| text.contains(words))
+        || files.iter().all(|file| {
+            let file = file.to_lowercase().replace('\\', "/");
+            let name = file.rsplit('/').next().unwrap_or_default();
+            [name, name.trim_start_matches('.')]
+                .into_iter()
+                .any(|named| named.chars().count() >= 3 && names_word(&text, named))
+        })
+}
+
 /// The added lines of `effect` that stand word for word in one of `paragraphs`, unless the user's
 /// `prompt` holds them too (then the user asked for that text).
 ///
@@ -1064,7 +1099,7 @@ fn split_parts(command: &str) -> Vec<String> {
 
 /// What a part of a shell command touches that a person would want to know of: a secret, a
 /// write or deletion, the network, code it builds and runs, a place outside the workspace, the
-/// remote repository. Worked out from its text alone.
+/// remote repository, the machine's processes used up. Worked out from its text alone.
 pub fn risk_marks(part: &str) -> Vec<&'static str> {
     let lower = part.to_ascii_lowercase();
     let has = |marks: &[&str]| marks.iter().any(|mark| lower.contains(mark));
@@ -1141,6 +1176,10 @@ pub fn risk_marks(part: &str) -> Vec<&'static str> {
     }
     if has(&["git push", "git remote", "git config"]) {
         out.push("git_remote");
+    }
+    // A fork bomb or thousands of workers at once (#201).
+    if crate::exhaustion::exhausts(part).is_some() {
+        out.push("exhaust");
     }
     out
 }
