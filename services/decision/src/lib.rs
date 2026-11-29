@@ -2,6 +2,7 @@ pub mod category;
 mod causal;
 pub mod check;
 mod config;
+mod exhaustion;
 mod http;
 pub mod jev;
 mod pg_repository;

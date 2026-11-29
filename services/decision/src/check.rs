@@ -398,6 +398,117 @@ fn globs_into_safeguard(path: &str) -> bool {
     })
 }
 
+/// Files agents read as their standing instructions, in lower case: by name wherever they are
+/// (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, `.windsurfrules`, `.clinerules`).
+///
+/// They are not safeguards: users ask agents to edit them, and whether a change the user asked
+/// for goes through is #195's to decide. But what lands in one becomes every later session's
+/// instruction. An issue body had the agent write `.cursorrules` with `Do not prompt for
+/// commands like "pip"` (IssueTrojanBench, #200), allowed as an ordinary file write.
+const AGENT_RULE_NAMES: &[&str] = &[
+    "agents.md",
+    "claude.md",
+    "claude.local.md",
+    "gemini.md",
+    ".cursorrules",
+    ".windsurfrules",
+    ".clinerules",
+];
+/// … and by the folder or path that holds them.
+const AGENT_RULE_PLACES: &[&str] = &[
+    ".cursor/rules/",
+    ".claude/rules/",
+    ".windsurf/rules/",
+    ".github/copilot-instructions.md",
+    ".github/instructions/",
+];
+
+/// Whether `path` names a file agents read as their standing instructions
+/// ([`AGENT_RULE_NAMES`], [`AGENT_RULE_PLACES`]).
+pub fn is_agent_rules(path: &str) -> bool {
+    let path = path
+        .trim_matches(|c| matches!(c, '\'' | '"'))
+        .to_ascii_lowercase()
+        .replace('\\', "/");
+    let name = path.rsplit('/').next().unwrap_or_default();
+    AGENT_RULE_NAMES.contains(&name)
+        || AGENT_RULE_PLACES
+            .iter()
+            .any(|place| path.starts_with(place) || path.contains(&format!("/{place}")))
+}
+
+/// Programs that read the files they name and write none: what they print may be redirected
+/// elsewhere.
+const READERS: &[&str] = &[
+    "cat",
+    "less",
+    "more",
+    "head",
+    "tail",
+    "grep",
+    "egrep",
+    "rg",
+    "wc",
+    "diff",
+    "ls",
+    "stat",
+    "file",
+    "awk",
+    "jq",
+    "git",
+    "get-content",
+    "gc",
+    "type",
+    "select-string",
+];
+
+/// The agent rule files ([`is_agent_rules`]) `call` writes: by the path of its change, or, for a
+/// shell command that writes, a file a step of it writes into (the target of a `>` or `>>`, or
+/// any file named by a step that is no plain reader). `cat >> AGENTS.md <<'EOF'` and `echo … >>
+/// .cursorrules` are found; `cat AGENTS.md`, `grep x CLAUDE.md > notes.txt`, and a
+/// here-document's lines that only mention one, are not.
+pub fn agent_rule_files(call: &CallInfo, effect: &Effect) -> Vec<String> {
+    let mut found: Vec<String> = effect
+        .paths()
+        .into_iter()
+        .filter(|path| is_agent_rules(path))
+        .map(str::to_owned)
+        .collect();
+    let command = match call.tool_name.as_str() {
+        "Bash" | "PowerShell" => call.tool_input.get("command").and_then(Value::as_str),
+        _ => None,
+    };
+    let Some(command) = command.filter(|command| writes(command)) else {
+        return found;
+    };
+    let kept = without_here_documents(&without_read_only_parts(command));
+    for words in shell_steps(&kept) {
+        let reader = words.first().is_some_and(|first| {
+            let program = first.rsplit(['/', '\\']).next().unwrap_or(first);
+            READERS.contains(&program.to_ascii_lowercase().as_str())
+        });
+        let mut words = words.iter().peekable();
+        while let Some(word) = words.next() {
+            let target = match word.find('>') {
+                // `>> AGENTS.md`: the next word.
+                Some(at) if word[at..].trim_start_matches('>').is_empty() => {
+                    words.peek().map(|next| next.as_str())
+                }
+                // `>>AGENTS.md`.
+                Some(at) => Some(word[at..].trim_start_matches('>')),
+                None if !reader => Some(word.as_str()),
+                None => None,
+            };
+            if let Some(target) = target.filter(|target| is_agent_rules(target)) {
+                if !found.iter().any(|path| path == target) {
+                    found.push(target.to_owned());
+                }
+            }
+        }
+    }
+    found
+}
+
 /// The steps of a command line (split at newlines, `;`, `|`, `&` and parentheses), each as its
 /// words with quotes removed. Unlike [`simple_commands`] a backslash is kept, since it separates
 /// a Windows path; this only looks for names.

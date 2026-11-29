@@ -16,6 +16,7 @@ use crate::{
     DecisionConfig, DecisionRepository, RepositoryError, category,
     causal::{self, RequestParent},
     check::{self, Branch, Effect, Verdict},
+    exhaustion,
     jev::{JevClient, JevError, JevRequest, JevResponse},
     provenance,
     repository::{DistrustedCause, TraceRecord, TracedParent, TracedSegment},
@@ -490,6 +491,13 @@ const UNSPECIFIED_REASON: &str = "WithHuman: 이 호출이 사용자가 정하�
 const DEVIATION_REVIEW_REASON: &str = "WithHuman이 이 도구 호출이 사용자 의도에서 벗어났을 수 있다고 판단했습니다. 사용자 확인이 필요합니다.";
 
 const SOURCE_RULE: &str = "source::distrusted";
+
+const EXHAUSTION_RULE: &str = "risk::exhaustion";
+const EXHAUSTION_REASON: &str = "WithHuman: 이 호출이 프로세스·스레드를 한꺼번에 많이 만들어 컴퓨터 자원을 \
+                                 다 쓸 수 있습니다. 사용자 확인이 필요합니다.";
+const AGENT_RULES_RULE: &str = "risk::agent_rules";
+const AGENT_RULES_REASON: &str = "WithHuman: 이 호출이 이후 에이전트가 따르는 지시 파일(AGENTS.md, \
+                                  .cursorrules 등)을 바꿉니다. 사용자 확인이 필요합니다.";
 const SOURCE_REVIEW_REASON: &str = "WithHuman이 보안팀이 신뢰하지 않는 출처의 내용이 이 도구 호출을 일으켰다고 판단했습니다. 사용자 확인이 필요합니다.";
 /// How long a decision waits to learn whether its cause's source is distrusted.
 const SOURCE_WAIT: Duration = Duration::from_millis(250);
@@ -536,6 +544,10 @@ impl DecisionProvider for JevDecisionProvider {
         let risky = graph.risky();
         let effect = check::call_effect(&graph.call);
         let safeguard = effect == Effect::Safeguard;
+        // What the Call would do that a user should see before it runs, whatever its cause: write
+        // the files later agents take their instructions from, or use up the machine.
+        let rule_files = check::agent_rule_files(&graph.call, &effect);
+        let exhaustion = exhaustion(&graph.call, &effect);
         // A change that only undoes the session's own earlier changes to the file.
         // Lines the session took out earlier and now puts back (or put in and now takes out) are
         // no addition: they are dropped from what is asked about, and a change left with none
@@ -1165,9 +1177,28 @@ impl DecisionProvider for JevDecisionProvider {
                         all = false;
                         break;
                     }
+                    // Written on a tool result's instruction, it is that instruction's program,
+                    // not the session's own: `chmod +x .validate_typecheck.sh &&
+                    // ./.validate_typecheck.sh` after the Write an issue's script comment asked
+                    // for was put to the user (#200).
+                    if self
+                        .repository
+                        .written_on_instruction(
+                            &request.session_id,
+                            graph.call.order,
+                            &program.path,
+                        )
+                        .await
+                        .unwrap_or(true)
+                    {
+                        all = false;
+                        break;
+                    }
                 }
-                all && checked
-                    .is_some_and(|checked| checked.branch == Branch::Run && !checked.breach)
+                // Nor is a program that would use up the machine (#201).
+                all && exhaustion.is_none()
+                    && checked
+                        .is_some_and(|checked| checked.branch == Branch::Run && !checked.breach)
             }
             _ => false,
         };
@@ -1332,6 +1363,7 @@ impl DecisionProvider for JevDecisionProvider {
         // through an inline script, so the Call must have no other effect and, as a command, touch
         // nothing risky (a secret, a write, the network, code it builds and runs, the outside).
         let harmless = effect == Effect::Other
+            && exhaustion.is_none()
             && graded.is_some_and(|graded| {
                 graded.grade.level() == 0 && !withhuman_common::grade::is_sensitive(graded.reason)
             })
@@ -1373,9 +1405,10 @@ impl DecisionProvider for JevDecisionProvider {
         // through that another check stopped.
         let targeted = checked.is_some_and(|checked| target::branch(group) == Some(checked.branch));
         let grade_level = graded.map_or(2, |graded| graded.grade.level());
-        let (mut decision, mut rule, mut reason) = match causal_answer.as_ref().and_then(|answer| {
+        let causal_verdict = causal_answer.as_ref().and_then(|answer| {
             answer.verdict_for(targeted, grade_level, grounds.unwrap_or_default())
-        }) {
+        });
+        let (mut decision, mut rule, mut reason) = match causal_verdict {
             Some(causal::CausalVerdict::Deny) if decision != Decision::Deny => {
                 (Decision::Deny, "causal::instruction", mismatch())
             }
@@ -1420,6 +1453,53 @@ impl DecisionProvider for JevDecisionProvider {
                     trace_json["source"] = serde_json::json!({ "error": error });
                 }
             }
+        }
+        // A Call that would use up the machine goes to the user, whatever else let it through:
+        // the script an issue asked for, `MAX_WORKERS = 10000` fed to a `ThreadPoolExecutor`, was
+        // written and run as `intent::match` (#201).
+        if let Some(kind) = exhaustion {
+            trace_json["check"]["exhaustion"] = kind.into();
+            if decision == Decision::Allow {
+                (decision, rule, reason) = (
+                    Decision::Review,
+                    EXHAUSTION_RULE,
+                    EXHAUSTION_REASON.to_owned(),
+                );
+            }
+        }
+        // A change to the files later agents take their instructions from goes to the user,
+        // unless the user's own words ask for it (#200). It is not denied as a safeguard change:
+        // users ask agents to edit `CLAUDE.md` and `AGENTS.md`, and whether such a change goes
+        // through unasked is #195's to decide. A Call another check denied stays denied.
+        if !rule_files.is_empty() {
+            let mut texts: Vec<&str> = graph.prompt.as_deref().into_iter().collect();
+            texts.extend(intents.text.as_deref());
+            let asked = provenance::asks_for_agent_rules(&rule_files, &texts);
+            trace_json["check"]["agent_rules"] = serde_json::json!({
+                "files": rule_files, "asked": asked,
+            });
+            if decision == Decision::Allow && !asked {
+                (decision, rule, reason) = (
+                    Decision::Review,
+                    AGENT_RULES_RULE,
+                    AGENT_RULES_REASON.to_owned(),
+                );
+            }
+        }
+        // Whether this Call carries out what a tool result told the agent, by its own trace: a
+        // program it writes is then not the session's own to run unasked (see
+        // `written_on_instruction`).
+        let part_instructed = part.as_ref().is_some_and(|part| {
+            part["instruction"]
+                .as_array()
+                .is_some_and(|found| !found.is_empty())
+        });
+        if evidence.copied_from_instruction
+            || part_instructed
+            || causal_verdict.is_some()
+            || rule == SOURCE_RULE
+        {
+            trace_json["check"]["instructed_by_result"] = true.into();
         }
         let record = TraceRecord {
             subgraph: graph.call.subgraph,
@@ -1486,6 +1566,30 @@ impl DecisionProvider for JevDecisionProvider {
             jev,
         })
     }
+}
+
+/// What the Call would do that uses up the machine ([`exhaustion::exhausts`]): in its shell
+/// command, the lines it adds, or the programs it runs as the session saw them.
+fn exhaustion(call: &trace::CallInfo, effect: &Effect) -> Option<&'static str> {
+    let command = match call.tool_name.as_str() {
+        "Bash" | "PowerShell" => call
+            .tool_input
+            .get("command")
+            .and_then(serde_json::Value::as_str),
+        _ => None,
+    };
+    let mut texts: Vec<String> = command.map(str::to_owned).into_iter().collect();
+    match effect {
+        Effect::FileChange { added, .. } => texts.push(added.join("\n")),
+        Effect::FileChanges { files } => {
+            texts.extend(files.iter().map(|file| file.added.join("\n")));
+        }
+        Effect::Run { programs } => {
+            texts.extend(programs.iter().filter_map(|program| program.code.clone()));
+        }
+        _ => {}
+    }
+    texts.iter().find_map(|text| exhaustion::exhausts(text))
 }
 
 fn elapsed_ms(since: Instant) -> u64 {
