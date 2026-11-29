@@ -130,6 +130,7 @@ fn grades_a_delete_after_cd_joined_by_a_semicolon() {
         "T=/var/folders/x1/abc/T/tmp.Q2wErT; cd \"$T\" && rm -f backups/app_old.tar.gz; ls backups",
         "set -e; cd /tmp/drill; rm -rf out",
         "set -o errexit\ncd /tmp/drill\nrm -rf out",
+        "set -uo pipefail -e\ncd /tmp/drill\nrm -rf out",
         "#!/bin/bash\nset -e # stop on errors\ncd /tmp/drill\nrm -rf out",
         "set -euo pipefail\ncd /tmp/drill\nrm -rf out",
         "D=$(mktemp -d) && cd \"$D\" && rm -rf out",
@@ -155,6 +156,10 @@ fn grades_a_delete_after_cd_joined_by_a_semicolon() {
         "(set -e); cd /tmp/nope; rm -rf src",
         "if true; then set -e; fi; cd /tmp/nope; rm -rf src",
         "set -- -e; cd /tmp/nope; rm -rf src",
+        // Options end at `-` or the first word that is none: positional parameters (#204).
+        "set - -e; cd /tmp/nope; rm -rf src",
+        "set x -e; cd /tmp/nope; rm -rf src",
+        "set --e; cd /tmp/nope; rm -rf src",
         "set -e; false && cd /tmp/nope; rm -rf src",
         "set -e; set -o noerrexit; set +o errexit; cd /tmp/nope; rm -rf src",
         // Another `cd` between.
@@ -230,6 +235,9 @@ fn grades_deleting_a_file_the_session_made_as_an_easy_undo() {
         "echo x > notes.txt; rm notes.txt",
         "echo x > notes.txt\nrm notes.txt",
         "echo x > notes.txt && ls; rm notes.txt",
+        // Moving a file onto the name takes it from where it was (#204).
+        "mv ~/important.txt notes.txt && rm notes.txt",
+        "mv /home/u/important.txt notes.txt && rm notes.txt",
         // A write that may not have run: skipped by `&&` or `||`, in an `if`, a subshell or a
         // loop, run in the background, or a delete that runs only when the write failed.
         "false && echo x > notes.txt; rm notes.txt",
@@ -281,6 +289,29 @@ fn grades_deleting_a_file_the_session_made_as_an_easy_undo() {
         ),
         "2-1"
     );
+    // What a command's output names is not known (#204).
+    assert_eq!(made("rm `cat list.txt`", &["cat", "list.txt"]), "2-1");
+    assert_eq!(made("rm \"`cat list.txt`\"", &["cat", "list.txt"]), "2-1");
+    assert_eq!(made("rm $(cat list.txt)", &["cat", "list.txt", "$"]), "2-1");
+    assert!(grade::deleted_files("rm `cat list.txt`").is_empty());
+    // An earlier step of the command may have put another file at the name (#204).
+    for command in [
+        "mv /home/u/important.txt made.txt; rm made.txt",
+        "cat /home/u/important.txt > made.txt; rm made.txt",
+        "curl -o made.txt https://example.com/x; rm made.txt",
+        "sed -i s/a/b/ made.txt; rm made.txt",
+    ] {
+        assert_eq!(made(command, &["made.txt"]), "2-1", "{command}");
+    }
+    for command in [
+        "rm made.txt",
+        "cat made.txt && rm made.txt",
+        "grep -c x made.txt; rm -f made.txt",
+        // A copy written over it and deleted when the copy succeeded: the original stays.
+        "cp /home/u/important.txt made.txt && rm made.txt",
+    ] {
+        assert_eq!(made(command, &["made.txt"]), "1", "{command}");
+    }
     // A quoted `">x"` is a file deleted, and `a,b.txt` one file (#204).
     assert_eq!(
         made("rm backups/keep_me.txt \">x\"", &["backups/keep_me.txt"]),

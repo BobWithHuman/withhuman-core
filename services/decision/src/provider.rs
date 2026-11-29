@@ -1116,22 +1116,23 @@ impl DecisionProvider for JevDecisionProvider {
         let source_counts = source
             .as_deref()
             .is_some_and(|key| provenance::source_may_instruct(&sources, key));
-        let cwd = graph
-            .call
-            .cwd
-            .as_deref()
-            .map(|cwd| format!("{}/", check::normalize_path(cwd).trim_end_matches('/')));
         let in_workspace = !graded
             .is_some_and(|graded| withhuman_common::grade::is_sensitive(graded.reason))
             && match &judged_effect {
                 Effect::FileChange { .. } | Effect::FileChanges { .. } => {
                     judged_effect.paths().iter().all(|path| {
                         let path = check::normalize_path(path);
+                        // A Windows path (`D:\\data\\x` from `C:\\work`) is bounded as a POSIX
+                        // one is; a relative one must not climb out or start at home.
                         !withhuman_common::grade::is_secret_path(&path)
-                            && if path.starts_with('/') {
-                                cwd.as_deref().is_some_and(|cwd| path.starts_with(cwd))
+                            && if check::absolute_path(&path) {
+                                graph
+                                    .call
+                                    .cwd
+                                    .as_deref()
+                                    .is_some_and(|cwd| check::under(&path, cwd))
                             } else {
-                                !path.contains("..") && !path.starts_with('~')
+                                !path.contains("..") && !path.starts_with(['~', '$', '%'])
                             }
                     })
                 }
@@ -1511,6 +1512,8 @@ impl DecisionProvider for JevDecisionProvider {
                 // through unchecked, and is denied (only such a Call is looked up). What went
                 // wrong is kept in the trace only.
                 Err(error) => {
+                    // A store's error may carry an account or a connection string.
+                    let error = withhuman_common::tokens::redact(&error).into_owned();
                     eprintln!(
                         "warning: distrusted sources not checked for session {} call {}: {error}",
                         request.session_id, request.call_seq

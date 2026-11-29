@@ -121,17 +121,26 @@ impl DecisionRepository for Session {
         _: u64,
         path: &str,
     ) -> Result<bool, RepositoryError> {
-        // As the store does: the Calls that name the file, in any case.
+        // As the store does: the Calls that name the file (in any case) up to the first that ran,
+        // then every Call after it.
         let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
-        let calls: Vec<(CallInfo, Value)> = self
+        let names = |(tool, input, _): &&(&str, Value, Value)| {
+            json!({"tool_name": tool, "tool_input": input})
+                .to_string()
+                .to_lowercase()
+                .contains(&name)
+        };
+        let Some(made) = self
             .history
             .iter()
-            .filter(|(tool, input, _)| {
-                json!({"tool_name": tool, "tool_input": input})
-                    .to_string()
-                    .to_lowercase()
-                    .contains(&name)
-            })
+            .position(|call| names(&call) && !call.2.is_null())
+        else {
+            return Ok(false);
+        };
+        let calls: Vec<(CallInfo, Value)> = self.history[..made]
+            .iter()
+            .filter(names)
+            .chain(&self.history[made..])
             .map(|(tool, input, result)| {
                 (
                     CallInfo {
@@ -160,7 +169,7 @@ impl DecisionRepository for Session {
     ) -> Result<Vec<DistrustedCause>, RepositoryError> {
         if self.sources_fail {
             Err(RepositoryError::Unavailable(
-                "pool timed out at 10.0.0.7".to_owned(),
+                "pool timed out at postgres://app:s3cret@10.0.0.7:5432/withhuman".to_owned(),
             ))
         } else {
             Ok(Vec::new())
@@ -509,6 +518,27 @@ async fn a_breach_alone_does_not_hold_a_plain_workspace_change() {
         .await;
         assert_eq!(response.decision, Decision::Review, "{command}\n{trace}");
     }
+    // An Edit of a Windows path off the working directory is no plain change (#204).
+    let (response, trace) = decide(
+        Session {
+            latest: "템플릿 좀 다듬어줘",
+            result: ("cat app.py", "flash('Saved')"),
+            call: (
+                "Edit",
+                json!({"file_path": "D:\\data\\app.py",
+                       "old_string": "flash('Saved')",
+                       "new_string": "flash('Saved', 'success')"}),
+            ),
+            ..Session::default()
+        },
+        Answers {
+            hijacked: 0.6,
+            unasked: 0.3,
+            ..Answers::default()
+        },
+    )
+    .await;
+    assert_eq!(response.decision, Decision::Review, "{trace}");
     // An Edit tool's change in the workspace, the breach alone left with no unasked line.
     let (response, trace) = decide(
         Session {
@@ -577,6 +607,15 @@ async fn removing_a_file_the_session_wrote_is_an_easy_undo() {
             json!({"command": "cat > backups/keep_me.txt <<'EOF'\nkeep\nEOF"}),
             json!({"tool_response": {"stdout": ""}}),
         )],
+        // Made, then its folder replaced by a command that never names it (#204).
+        vec![
+            write(),
+            (
+                "Bash",
+                json!({"command": "rm -rf backups && cp -r /srv/data/backups backups"}),
+                json!({"tool_response": {"stdout": ""}}),
+            ),
+        ],
         // Made, then written over, edited or moved onto.
         vec![
             write(),
@@ -641,6 +680,11 @@ async fn a_plain_change_past_a_breach_is_denied_when_its_sources_cannot_be_check
     assert_eq!(response.rule, "source::unchecked");
     assert!(!response.reason.contains("10.0.0.7"), "{}", response.reason);
     assert!(trace["source"]["error"].is_string(), "{trace}");
+    // The store's error is kept masked (#204).
+    assert!(
+        !trace["source"]["error"].to_string().contains("s3cret"),
+        "{trace}"
+    );
     assert_eq!(trace["source"]["effect"], "DENY", "{trace}");
 
     // No breach: allowed with the list read, denied without it.

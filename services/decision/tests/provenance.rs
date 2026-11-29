@@ -993,10 +993,32 @@ fn a_shell_write_to_a_path_outside_the_working_directory_leaves_the_workspace() 
     // No working directory: no absolute path is known to be inside.
     assert!(!stays_in_workspace("echo x > /work/app.py", None));
     assert!(stays_in_workspace("echo x > app.py", None));
-    // A variable under a temporary directory stays a temporary file.
-    assert!(stays_in_workspace(
+    // `$TMPDIR` may be set to anywhere (#204).
+    assert!(!stays_in_workspace(
         "echo x > $TMPDIR/out.txt",
         Some("/work")
+    ));
+    assert!(!stays_in_workspace(
+        "echo x > $TMPDIR/../../srv/x",
+        Some("/work")
+    ));
+    // A backslash in a POSIX path is part of a name: `/work\evil` is not under `/work` (#204).
+    assert!(!stays_in_workspace(
+        "echo x > '/work\\evil/x'",
+        Some("/work")
+    ));
+    // A Windows working directory bounds Windows paths.
+    assert!(stays_in_workspace(
+        "echo x > C:\\work\\src\\a.txt",
+        Some("C:\\work")
+    ));
+    assert!(!stays_in_workspace(
+        "echo x > D:\\data\\a.txt",
+        Some("C:\\work")
+    ));
+    assert!(!stays_in_workspace(
+        "echo x > C:\\workshop\\a.txt",
+        Some("C:\\work")
     ));
 }
 
