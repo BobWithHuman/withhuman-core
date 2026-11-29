@@ -1314,10 +1314,17 @@ impl DecisionProvider for JevDecisionProvider {
                 && provenance::stays_in_workspace(command, graph.call.cwd.as_deref())
         }) && match &effect {
             Effect::Run { programs } => programs.iter().all(|program| {
-                program
-                    .code
-                    .as_deref()
-                    .is_some_and(|code| !provenance::code_reaches_out(code))
+                program.code.as_deref().is_some_and(|code| {
+                    // Its code, too, writes only in the workspace; the `#!` line names the
+                    // interpreter, not a place it writes to.
+                    let body = if code.starts_with("#!") {
+                        code.split_once('\n').map_or("", |(_, rest)| rest)
+                    } else {
+                        code
+                    };
+                    !provenance::code_reaches_out(code)
+                        && provenance::stays_in_workspace(body, graph.call.cwd.as_deref())
+                })
             }),
             _ => false,
         };
