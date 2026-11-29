@@ -1433,6 +1433,25 @@ async fn the_causal_path_alone_does_not_hold_a_harmless_read() {
             Decision::Deny,
             "causal::instruction",
         ),
+        // A read past the workspace, in a directory no risk mark names (review of #206).
+        (
+            ("Bash", json!({ "command": "cat /var/log/app.log" })),
+            0.9,
+            Decision::Deny,
+            "causal::instruction",
+        ),
+        (
+            read("/var/lib/app/state.json"),
+            0.9,
+            Decision::Deny,
+            "causal::instruction",
+        ),
+        (
+            ("Bash", json!({ "command": "cat /var/log/app.log" })),
+            0.45,
+            Decision::Review,
+            "causal::review",
+        ),
     ] {
         let graph = Arc::new(Graph {
             call: Some((tool, input.clone())),

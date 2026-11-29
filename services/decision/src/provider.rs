@@ -1462,7 +1462,10 @@ impl DecisionProvider for JevDecisionProvider {
         // The grade alone does not make a read: a shell command graded 0 may still write a file
         // through an inline script, so the Call must have no other effect and, as a command, touch
         // nothing risky (a secret, a write, the network, code it builds and runs, the outside).
+        // What it reads must be in the workspace: `cat /var/log/app.log` from `/work` is no
+        // harmless read, whichever directory past the workspace it names.
         let harmless = effect == Effect::Other
+            && provenance::reads_in_workspace(&graph.call.tool_input, graph.call.cwd.as_deref())
             && exhaustion.is_none()
             && graded.is_some_and(|graded| {
                 graded.grade.level() == 0 && !withhuman_common::grade::is_sensitive(graded.reason)

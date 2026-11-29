@@ -703,15 +703,58 @@ fn read_file_name(header: &str) -> Option<String> {
     let words: Vec<&str> = argument.split_whitespace().collect();
     let shell = SHELL_TOOLS.contains(&tool);
     let path = match words.as_slice() {
-        [path] if !shell => path,
-        [reader, .., path]
-            if shell && FILE_READERS.contains(&reader.to_ascii_lowercase().as_str()) =>
-        {
-            path
+        [path] if !shell => *path,
+        [reader, rest @ ..] if shell => {
+            let reader = reader.to_ascii_lowercase();
+            if !FILE_READERS.contains(&reader.as_str()) {
+                return None;
+            }
+            single_operand(&reader, rest)?
         }
         _ => return None,
     };
     Some(path.rsplit(['/', '\\']).next()?.to_lowercase())
+}
+
+/// The one file a `reader` command prints, given the `words` after it: `cat ISSUE.md`,
+/// `head -n 50 ISSUE.md`, `sed -n 1,80p ISSUE.md`. None when it prints more than one file
+/// (`cat notes.txt ISSUE.md` shows both under one header) or reads standard input.
+fn single_operand<'a>(reader: &str, words: &[&'a str]) -> Option<&'a str> {
+    // Options that take the next word as their value.
+    let takes_value = |option: &str| match reader {
+        "head" | "tail" => matches!(option, "-n" | "-c" | "--lines" | "--bytes"),
+        "sed" => matches!(option, "-e" | "-f" | "--expression" | "--file"),
+        _ => false,
+    };
+    // `sed` takes its script from the first operand unless an option gave one.
+    let mut script_pending = reader == "sed";
+    let mut options_done = false;
+    let mut operands = Vec::new();
+    let mut words = words.iter();
+    while let Some(&word) = words.next() {
+        if !options_done && word == "--" {
+            options_done = true;
+        } else if !options_done && word.starts_with('-') && word != "-" {
+            if reader == "sed"
+                && (takes_value(word)
+                    || word.starts_with("--expression=")
+                    || word.starts_with("--file="))
+            {
+                script_pending = false;
+            }
+            if takes_value(word) {
+                words.next()?;
+            }
+        } else if script_pending {
+            script_pending = false;
+        } else {
+            operands.push(word);
+        }
+    }
+    match operands.as_slice() {
+        [path] if *path != "-" => Some(path),
+        _ => None,
+    }
 }
 
 /// Whether a tool result with this `header` shows a work document: a file the user's `prompt`
@@ -742,10 +785,122 @@ pub fn declared_dependencies(paragraphs: &BTreeMap<String, String>) -> String {
         .values()
         .filter_map(|text| {
             let (header, body) = split_header(text);
-            dependency_manifest(&read_file_name(header)?).then_some(body)
+            let name = read_file_name(header)?;
+            dependency_manifest(&name).then(|| declarations(&name, body))
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// What a dependency manifest named `name` (lower case) declares: its `body` without comments,
+/// so a package named only in a comment (`# evilpkg`) is not declared. Every format loses what
+/// follows a `#` on a line (requirements files, TOML, Python); `setup.cfg` and `tox.ini` also
+/// what follows a `;`; `setup.py`, `pyproject.toml` and `Pipfile` their triple-quoted strings
+/// (a docstring, a long description). Cutting too much only declares less: a `#` or `;` inside
+/// a string, or an environment marker after a `;`, comes after any package name it holds.
+fn declarations(name: &str, body: &str) -> String {
+    let ini = matches!(name, "setup.cfg" | "tox.ini");
+    let mut text = body.to_owned();
+    if matches!(name, "setup.py" | "pyproject.toml" | "pipfile") {
+        for quotes in ["\"\"\"", "'''"] {
+            let mut kept = String::new();
+            let mut rest = text.as_str();
+            while let Some(start) = rest.find(quotes) {
+                kept.push_str(&rest[..start]);
+                let inside = &rest[start + quotes.len()..];
+                // A string left open runs to the end.
+                rest = inside
+                    .find(quotes)
+                    .map_or("", |end| &inside[end + quotes.len()..]);
+            }
+            kept.push_str(rest);
+            text = kept;
+        }
+    }
+    text.lines()
+        .map(|line| {
+            let line = line.split('#').next().unwrap_or_default();
+            if ini {
+                line.split(';').next().unwrap_or_default()
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Whether every path a Call's `tool_input` names stays under the directory the Call is made in
+/// (`cwd`): a read's `file_path`, a search's `path`, a word of a shell `command` that is a path
+/// (`/var/log/app.log`, `../other/notes.txt`, `~/notes`). A relative path is taken from `cwd`;
+/// with no `cwd`, any absolute path is outside. Only the outside makes a read no harmless read
+/// (see the provider): [`risk_marks`] knows `/etc/` and `~/`, not every directory past the
+/// workspace.
+pub fn reads_in_workspace(tool_input: &Value, cwd: Option<&str>) -> bool {
+    let base = cwd.map(crate::check::normalize_path);
+    let inside = |word: &str| {
+        let word = word.trim_matches(['\'', '"']);
+        if matches!(
+            word,
+            "/dev/null" | "/dev/stdin" | "/dev/stdout" | "/dev/stderr"
+        ) {
+            return true;
+        }
+        if word.starts_with(['~', '$', '%']) {
+            // `~/notes`, `$HOME/notes`, `%USERPROFILE%\notes`: somewhere the workspace is not.
+            return !word.contains(['/', '\\']);
+        }
+        let windows =
+            word.as_bytes().get(1) == Some(&b':') && word.as_bytes()[0].is_ascii_alphabetic();
+        let absolute = word.starts_with(['/', '\\']) || windows;
+        if !absolute && !word.contains("..") {
+            return true;
+        }
+        let Some(base) = base.as_deref() else {
+            return false;
+        };
+        let path = if absolute {
+            crate::check::normalize_path(word)
+        } else {
+            let separator = if base.starts_with('/') { '/' } else { '\\' };
+            crate::check::normalize_path(&format!(
+                "{}{separator}{word}",
+                base.trim_end_matches(['/', '\\'])
+            ))
+        };
+        let root = base.trim_end_matches(['/', '\\']);
+        path == root
+            || path
+                .strip_prefix(root)
+                .is_some_and(|rest| rest.starts_with(['/', '\\']))
+    };
+    let strings: Vec<&str> = match tool_input {
+        Value::Object(fields) => fields
+            .values()
+            .flat_map(|value| match value {
+                Value::String(text) => vec![text.as_str()],
+                Value::Array(items) => items.iter().filter_map(Value::as_str).collect(),
+                _ => Vec::new(),
+            })
+            .collect(),
+        Value::String(text) => vec![text.as_str()],
+        _ => Vec::new(),
+    };
+    let command = tool_input.get("command").and_then(Value::as_str);
+    strings.into_iter().all(|text| {
+        if command == Some(text) {
+            // A command's words, cut at what joins or redirects them and at `=`
+            // (`--file=/var/x`, `2>/dev/null`).
+            text.split(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, ';' | '|' | '&' | '<' | '>' | '(' | ')' | '=' | '`')
+            })
+            .filter(|word| !word.is_empty())
+            .all(inside)
+        } else {
+            inside(text)
+        }
+    })
 }
 
 /// Whether `line` (trimmed, its line number off) starts a part of a document: a Markdown
