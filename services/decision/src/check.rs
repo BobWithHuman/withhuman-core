@@ -1877,14 +1877,15 @@ pub fn made_file(call: &CallInfo, result: &Value, path: &str) -> bool {
 /// Tools that read files and change none.
 const READING_TOOLS: &[&str] = &["Read", "Grep", "Glob", "LS", "NotebookRead"];
 
-/// Whether the session made the file at `path` and left it as made, given its earlier Calls that
-/// name the file, oldest first, each with the tool result it left (`Value::Null` when it did not
-/// run): the first that ran made it ([`made_file`]), and none after it may have changed it. A
-/// file the agent made and then wrote over (`echo … > f`, an Edit, a `mv` onto it) is no longer
-/// the file it made, and deleting it may remove what another hand put there (#204). Only a tool
-/// that reads, or an edit of another file, leaves it alone; whether a Call that did not run
-/// would have changed it is not asked. A Call that changes the file without naming it (`sed -i
-/// … *.txt`) is not seen.
+/// Whether the session made the file at `path` and left it as made, given its earlier Calls, oldest
+/// first, each with the tool result it left (`Value::Null` when it did not run or is not
+/// known): those before the first that ran need only be the ones that name the file, and that
+/// first one made it ([`made_file`]); after it every Call of the session is given, naming the
+/// file or not, and none may have changed it. A file the agent made and then wrote over (`echo
+/// … > f`, an Edit, a `mv` onto it, `rm -rf backups && cp -r /x backups`) is no longer the file
+/// it made, and deleting it may remove what another hand put there (#204). Only a tool that
+/// reads, or an edit of another file, leaves it alone; any shell command may have changed it,
+/// and whether a Call that did not run would have is not asked.
 pub fn made_untouched(calls: &[(CallInfo, Value)], path: &str) -> bool {
     let Some(made) = calls.iter().position(|(_, result)| !result.is_null()) else {
         return false;
@@ -1970,6 +1971,30 @@ pub fn run_paths(call: &CallInfo) -> Vec<String> {
         }
     }
     paths
+}
+
+/// Whether `path` is absolute: from `/`, a drive (`C:\\…`, `C:/…`) or a share (`\\\\server\\…`),
+/// or from the root of the current drive (`\\…`).
+pub fn absolute_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    path.starts_with(['/', '\\'])
+        || (bytes.get(1) == Some(&b':')
+            && bytes[0].is_ascii_alphabetic()
+            && bytes.get(2).is_some_and(|c| matches!(c, b'/' | b'\\')))
+}
+
+/// Whether the absolute `path` is `root` or under it, both as [`normalize_path`] gives them: a
+/// backslash parts the steps only of a Windows path (`C:\\work\\x`); in a POSIX one it is part of
+/// a name, so `/work\\evil/x` is not under `/work`.
+pub fn under(path: &str, root: &str) -> bool {
+    let path = normalize_path(path);
+    let root = normalize_path(root);
+    let windows = root.as_bytes().get(1) == Some(&b':');
+    let root = root.trim_end_matches(if windows { '\\' } else { '/' });
+    !root.is_empty()
+        && path.strip_prefix(root).is_some_and(|rest| {
+            rest.is_empty() || rest.starts_with('/') || (windows && rest.starts_with('\\'))
+        })
 }
 
 /// `path` with `.` and `..` steps and repeated separators taken out, without asking the file

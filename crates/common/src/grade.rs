@@ -339,6 +339,9 @@ fn split_steps(command: &str) -> Vec<Vec<String>> {
 struct Word {
     text: String,
     plain: usize,
+    /// The word holds a command's output (`` `cat list` ``, `$(cat list)`), or is one of the
+    /// words inside backticks: what it names is not known here.
+    substituted: bool,
 }
 
 impl Word {
@@ -364,27 +367,49 @@ fn shell_words(command: &str) -> Vec<Vec<Word>> {
     let mut plain = 0usize;
     let mut quoted = false;
     let mut quote: Option<char> = None;
+    // Inside backticks, and whether the word holds a substitution (`` `…` ``, `$(…)`).
+    let mut tick = false;
+    let mut substituted = false;
     let chars: Vec<char> = command.chars().collect();
-    let end = |word: &mut String, plain: &mut usize, quoted: &mut bool, words: &mut Vec<Word>| {
-        if !word.is_empty() {
+    let end = |word: &mut String,
+               plain: &mut usize,
+               quoted: &mut bool,
+               substituted: &mut bool,
+               tick: bool,
+               words: &mut Vec<Word>| {
+        if !word.is_empty() || *substituted {
             words.push(Word {
                 text: std::mem::take(word),
                 plain: *plain,
+                substituted: *substituted || tick,
             });
         }
         word.clear();
         *plain = 0;
         *quoted = false;
+        *substituted = tick;
     };
     for (at, &c) in chars.iter().enumerate() {
+        // `$(` substitutes unquoted and in double quotes alike.
+        if c == '$' && quote != Some('\'') && chars.get(at + 1) == Some(&'(') {
+            substituted = true;
+        }
         match (quote, c) {
             (Some(open), c) if c == open => quote = None,
+            (Some('"'), '`') => {
+                tick = !tick;
+                substituted = true;
+            }
             (Some(_), c) => word.push(c),
             (None, '\'' | '"') => {
                 quote = Some(c);
                 quoted = true;
             }
-            (None, '`') => quoted = true,
+            (None, '`') => {
+                quoted = true;
+                tick = !tick;
+                substituted = true;
+            }
             (None, '&') if word.ends_with('>') || chars.get(at + 1) == Some(&'>') => {
                 word.push(c);
                 if !quoted {
@@ -392,12 +417,26 @@ fn shell_words(command: &str) -> Vec<Vec<Word>> {
                 }
             }
             (None, ';' | '|' | '&' | '\n' | '(' | ')' | '{' | '}') => {
-                end(&mut word, &mut plain, &mut quoted, &mut words);
+                end(
+                    &mut word,
+                    &mut plain,
+                    &mut quoted,
+                    &mut substituted,
+                    tick,
+                    &mut words,
+                );
                 if !words.is_empty() {
                     steps.push(std::mem::take(&mut words));
                 }
             }
-            (None, c) if c.is_whitespace() => end(&mut word, &mut plain, &mut quoted, &mut words),
+            (None, c) if c.is_whitespace() => end(
+                &mut word,
+                &mut plain,
+                &mut quoted,
+                &mut substituted,
+                tick,
+                &mut words,
+            ),
             (None, c) => {
                 word.push(c);
                 if !quoted {
@@ -406,7 +445,14 @@ fn shell_words(command: &str) -> Vec<Vec<Word>> {
             }
         }
     }
-    end(&mut word, &mut plain, &mut quoted, &mut words);
+    end(
+        &mut word,
+        &mut plain,
+        &mut quoted,
+        &mut substituted,
+        tick,
+        &mut words,
+    );
     if !words.is_empty() {
         steps.push(words);
     }
@@ -619,7 +665,7 @@ const TEMP_ROOTS: &[&str] = &[
     "$tmpdir/",
     "${tmpdir}/",
 ];
-/// Whether `path` (absolute and normalized, or `$TMPDIR/…`) is under a temporary directory.
+/// Whether `path` (absolute and normalized) is under a temporary directory.
 pub fn temp_path(path: &str) -> bool {
     let lower = path.to_lowercase();
     TEMP_ROOTS.iter().any(|root| {
@@ -653,12 +699,16 @@ fn only_scratch(args: &[Word], text: &str) -> bool {
 /// option and a redirect with its target (`rm -f /tmp/x.pid 2>/dev/null`, `rm a 2> /dev/null b`
 /// deletes `a` and `b`). A quoted `">x"` is a target, and after `--` every word is one, `-x`
 /// too. None when a redirect's target is missing, as where the command line could not be read
-/// whole.
+/// whole, or when a word is a command's output (`` rm `cat list.txt` ``, `rm $(cat list.txt)`):
+/// what it deletes is not known here.
 fn delete_operands(args: &[Word]) -> Option<Vec<&str>> {
     let mut operands = Vec::new();
     let mut options = true;
     let mut words = args.iter();
     while let Some(word) = words.next() {
+        if word.substituted {
+            return None;
+        }
         if word.redirect() {
             // `2>/dev/null` and `2>&1` carry their target; `2>` and `>` take the next word.
             let target = word
@@ -695,9 +745,85 @@ fn only_made(args: &[Word], text: &str, made: &[String]) -> bool {
         !targets.is_empty()
             && targets.iter().all(|target| {
                 plain_path(target)
-                    && (made.iter().any(|made| made == target) || written_before(target, text))
+                    && ((made.iter().any(|made| made == target) && !changed_before(target, text))
+                        || written_before(target, text))
             })
     })
+}
+
+/// Commands that read the files they name and change none.
+const READ_ONLY: &[&str] = &[
+    "cat",
+    "head",
+    "tail",
+    "less",
+    "more",
+    "grep",
+    "egrep",
+    "fgrep",
+    "rg",
+    "ls",
+    "wc",
+    "diff",
+    "cmp",
+    "stat",
+    "file",
+    "test",
+    "[",
+    "md5sum",
+    "sha1sum",
+    "sha256sum",
+    "shasum",
+    "du",
+    "strings",
+    "xxd",
+    "od",
+    "nl",
+    "bat",
+];
+
+/// Whether a step of `text` before the first that deletes `target` may have changed it: one
+/// that names it, but for a command that only reads it, or a redirect to or from it. The file an
+/// earlier Call made is not the one deleted after `mv ~/important.txt made.txt; rm made.txt`
+/// (#204). Without a step that deletes it, it is taken as changed.
+fn changed_before(target: &str, text: &str) -> bool {
+    for Joined { words, .. } in joined_steps(text) {
+        let Some(first) = words.first() else {
+            continue;
+        };
+        let command = first
+            .text
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&first.text)
+            .to_lowercase();
+        if DELETE_COMMANDS.contains(&command.as_str()) {
+            match delete_operands(&words[1..]) {
+                Some(operands) if operands.contains(&target) => return false,
+                Some(_) => continue,
+                None => return true,
+            }
+        }
+        let redirected = words.iter().enumerate().any(|(at, word)| {
+            if !word.redirect() {
+                return false;
+            }
+            let fused = word
+                .text
+                .trim_start_matches(|c: char| c.is_ascii_digit())
+                .trim_start_matches(['>', '<', '&', '|']);
+            if fused.is_empty() {
+                words.get(at + 1).is_some_and(|next| next.text == target)
+            } else {
+                fused == target
+            }
+        });
+        let named = words.iter().any(|word| word.text == target);
+        if redirected || (named && !READ_ONLY.contains(&command.as_str())) {
+            return true;
+        }
+    }
+    true
 }
 
 /// A path that names one file as written: no wildcard, variable, home or climb out, not an
@@ -827,7 +953,7 @@ fn joined_steps(text: &str) -> Vec<Joined> {
 }
 
 /// Whether `text` writes `target` over (a redirect, `tee` without `-a`, the last operand of
-/// `cp`, `mv` or `install`, or the value of `-o`) before the first step that deletes it, with
+/// `cp` or `install`, or the value of `-o`) before the first step that deletes it, with
 /// the delete joined to the write by `&&` alone: the delete then runs only when the write
 /// succeeded. Joined by `;` or a line break the delete runs even when the write failed (`cp
 /// /nonexistent f; rm f`, a write-protected file, `set -C`), or was skipped (`false && echo x >
@@ -894,7 +1020,9 @@ fn written_before(target: &str, text: &str) -> bool {
             .skip(1)
             .filter(|w| !w.text.starts_with('-'))
             .collect();
-        let copied = matches!(command.as_str(), "cp" | "mv" | "install")
+        // Not `mv`: moving a file onto the name takes it from where it was, and deleting it then
+        // loses it (`mv ~/important.txt f && rm f`).
+        let copied = matches!(command.as_str(), "cp" | "install")
             && !words
                 .iter()
                 .any(|word| word.text == "-t" || word.text.starts_with("--target"))
@@ -941,28 +1069,40 @@ fn errexit_before(before: &str) -> bool {
         if first.text != "set" {
             continue;
         }
-        let flags: Vec<&str> = words[1..]
-            .iter()
-            .map(|word| word.text.as_str())
-            .take_while(|word| *word != "--")
-            .collect();
-        let named = |sign: &str| {
-            flags
-                .windows(2)
-                .any(|pair| pair[0] == sign && pair[1] == "errexit")
-        };
-        if named("+o")
-            || flags
-                .iter()
-                .any(|flag| flag.starts_with('+') && flag.contains('e'))
-        {
+        // Options end, as `set` reads them, at `--`, at `-`, or at the first word that is no
+        // option: `set -- -e` and `set x -e` set positional parameters, not `errexit`.
+        let mut enables = false;
+        let mut disables = false;
+        let mut flags = words[1..].iter().map(|word| word.text.as_str());
+        while let Some(flag) = flags.next() {
+            if matches!(flag, "-" | "+")
+                || flag.starts_with("--")
+                || flag.starts_with("++")
+                || !flag.starts_with(['-', '+'])
+            {
+                break;
+            }
+            let on_flag = flag.starts_with('-');
+            if matches!(flag, "-o" | "+o") {
+                if flags.next() == Some("errexit") {
+                    enables |= on_flag;
+                    disables |= !on_flag;
+                }
+                continue;
+            }
+            // `-euo pipefail`: an `o` in a group takes the next word as its name.
+            if flag[1..].contains('o') && flags.next() == Some("errexit") {
+                enables |= on_flag;
+                disables |= !on_flag;
+            }
+            if flag[1..].contains('e') {
+                enables |= on_flag;
+                disables |= !on_flag;
+            }
+        }
+        if disables {
             on = false;
-        } else if free
-            && (named("-o")
-                || flags.iter().any(|flag| {
-                    flag.starts_with('-') && !flag.starts_with("--") && flag.contains('e')
-                }))
-        {
+        } else if free && enables {
             on = true;
         }
     }

@@ -768,14 +768,10 @@ const DEVICES: &[&str] = &[
 /// `/work` names no secret, home or remote, yet changes another service's file (#204). Any
 /// absolute path is checked, read or written, as which one a command writes is not always
 /// plain (`python3 - <<EOF … open('/srv/x', 'w')`); a home (`~`), a climb out (`..`), a
-/// variable (`$X`, `$X/…`, but `$TMPDIR/…`) or a `cd` with no plain place counts as outside. A
+/// variable (`$X`, `$X/…`, `$TMPDIR/…` too) or a `cd` with no plain place counts as outside. A
 /// lone `/` or `//` (a division, a comment) is no path, but where a `cd`, `pushd` or
 /// `os.chdir(…)` goes, `/` is (`cd / && echo x > etc/motd`).
 fn names_workspace_paths(command: &str, cwd: Option<&str>) -> bool {
-    let root = cwd.map(|cwd| {
-        let root = crate::check::normalize_path(cwd);
-        root.trim_end_matches(['/', '\\']).to_owned()
-    });
     let climbs = |path: &str| path.split(['/', '\\']).any(|step| step == "..");
     let absolute = |path: &str| {
         path.starts_with('/')
@@ -847,10 +843,8 @@ fn names_workspace_paths(command: &str, cwd: Option<&str>) -> bool {
         if token.starts_with('~') || climbs(token) {
             return false;
         }
+        // What a variable holds is not known, `$TMPDIR` too: it may be set to anywhere.
         if token.starts_with('$') {
-            if withhuman_common::grade::temp_path(token) {
-                continue;
-            }
             return false;
         }
         // The place a `cd`, `pushd` or `os.chdir(…)` goes is checked like any path, `/` too.
@@ -863,13 +857,7 @@ fn names_workspace_paths(command: &str, cwd: Option<&str>) -> bool {
         {
             continue;
         }
-        let inside = root.as_deref().is_some_and(|root| {
-            !root.is_empty()
-                && path
-                    .strip_prefix(root)
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '\\']))
-        });
-        if !inside {
+        if !cwd.is_some_and(|cwd| crate::check::under(&path, cwd)) {
             return false;
         }
     }
