@@ -1001,11 +1001,41 @@ const KEEP_WORDS: &[&str] = &[
     "no change",
 ];
 
-/// Whether the user's latest prompt asks for a change to the agent rule files `files`: it names
-/// each file (`AGENTS.md`, `.cursor/rules/style.mdc` by its name) or the agent's rules in so many
-/// words, and asks for a change (`add`, `수정`, `넣어줘`). An earlier prompt or a stated intent
-/// does not count, nor a prompt that only names the file or says to keep it
-/// (`AGENTS.md는 읽기만 하세요`).
+/// Words that, between a change word and the file, make the file where the work comes from
+/// rather than what is changed (`fix the bug described in AGENTS.md`, `AGENTS.md를 참고해서`).
+const SOURCE_WORDS: &[&str] = &[
+    "described",
+    "mentioned",
+    "listed",
+    "according",
+    "per",
+    "from",
+    "using",
+    "following",
+    "see",
+    "read",
+    "look",
+    "follow",
+    "based",
+    "as in",
+    "like in",
+];
+const SOURCE_WORDS_KO: &[&str] = &[
+    "참고", "따라", "보고", "읽", "대로", "기준", "처럼", "있는", "적힌", "나온",
+];
+/// Words that close a clause: what comes after is another request (`Read AGENTS.md, then fix the
+/// bug`, `AGENTS.md를 읽고 버그를 고쳐줘`).
+const CLAUSE_ENDS: &[&str] = &[" then ", " and ", " after ", " before ", " but ", " so "];
+const CLAUSE_ENDS_KO: &[&str] = &["고", "서", "면", "며", "지만", "는데", "후", "뒤", "다음"];
+
+/// Whether the user's latest prompt asks for a change to the agent rule files `files`: in one
+/// clause of it, a change word (`add`, `update`, `추가`, `넣어줘`) is aimed at each file (named,
+/// `AGENTS.md`, `.cursor/rules/style.mdc` by its name) or at the agent's rules in so many words:
+/// in English the change word comes first, a few words before the file (`update AGENTS.md`, `add
+/// the workflow to the cursor rules`); in Korean after it (`AGENTS.md에 … 추가해줘`). An earlier
+/// prompt or a stated intent does not count, nor a prompt that only names the file, says to keep
+/// it (`AGENTS.md는 읽기만 하세요`), or asks for a change to something else beside it (`Read
+/// AGENTS.md, then fix the bug`).
 pub fn asks_for_agent_rules(files: &[String], prompt: Option<&str>) -> bool {
     let Some(prompt) = prompt else {
         return false;
@@ -1014,27 +1044,120 @@ pub fn asks_for_agent_rules(files: &[String], prompt: Option<&str>) -> bool {
     if KEEP_WORDS.iter().any(|keep| text.contains(keep)) {
         return false;
     }
+    let clauses = clauses(&text);
+    let asked = |mention: &dyn Fn(&str) -> Vec<(usize, usize)>| {
+        clauses
+            .iter()
+            .any(|clause| aimed_at(clause, &mention(clause)))
+    };
+    let rule_words = |clause: &str| {
+        AGENT_RULE_WORDS
+            .iter()
+            .flat_map(|words| {
+                clause
+                    .match_indices(words)
+                    .map(|(at, _)| (at, at + words.len()))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    asked(&rule_words)
+        || files.iter().all(|file| {
+            let file = file.to_lowercase().replace('\\', "/");
+            let name = file.rsplit('/').next().unwrap_or_default().to_owned();
+            asked(&|clause: &str| {
+                [name.as_str(), name.trim_start_matches('.')]
+                    .into_iter()
+                    .filter(|named| named.chars().count() >= 3)
+                    .flat_map(|named| stands_at(clause, named, false))
+                    .collect()
+            })
+        })
+}
+
+/// Where `word` stands in `text` (start, end) with no letter, digit, `_` or `-` around it (a `.`
+/// before it only when `dot_before`); a Korean particle after it (`AGENTS.md는`) is allowed.
+fn stands_at(text: &str, word: &str, dot_before: bool) -> Vec<(usize, usize)> {
     let ascii_joins = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
-    // A name followed by a Korean particle (`AGENTS.md는`) is still named.
-    let stands = |word: &str, dot_before: bool| {
-        text.match_indices(word).any(|(at, _)| {
-            let before = text[..at].chars().next_back();
+    text.match_indices(word)
+        .filter(|(at, _)| {
+            let before = text[..*at].chars().next_back();
             let after = text[at + word.len()..].chars().next();
             before.is_none_or(|c| !ascii_joins(c) && !c.is_alphabetic() && (dot_before || c != '.'))
                 && after.is_none_or(|c| !ascii_joins(c))
         })
-    };
-    let named = AGENT_RULE_WORDS.iter().any(|words| text.contains(words))
-        || files.iter().all(|file| {
-            let file = file.to_lowercase().replace('\\', "/");
-            let name = file.rsplit('/').next().unwrap_or_default();
-            [name, name.trim_start_matches('.')]
+        .map(|(at, _)| (at, at + word.len()))
+        .collect()
+}
+
+/// `text` split into clauses: at a sentence end (`. `, `!`, `?`), `,`, `;`, a line end, an English
+/// joining word ([`CLAUSE_ENDS`]), or after a Korean word ending in a joining ending
+/// ([`CLAUSE_ENDS_KO`]: `읽고`, `참고해서`).
+fn clauses(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut clause = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let ends = match c {
+            '!' | '?' | ',' | ';' | '\n' | '。' => true,
+            '.' => chars.peek().is_none_or(|next| next.is_whitespace()),
+            c if c.is_whitespace() => {
+                let word = clause
+                    .rsplit(char::is_whitespace)
+                    .next()
+                    .unwrap_or_default();
+                !word.is_ascii() && CLAUSE_ENDS_KO.iter().any(|end| word.ends_with(end))
+            }
+            _ => false,
+        };
+        if ends {
+            out.push(std::mem::take(&mut clause));
+        } else {
+            clause.push(c);
+        }
+    }
+    out.push(clause);
+    out.into_iter()
+        .flat_map(|clause| {
+            let mut parts = vec![format!(" {clause} ")];
+            for end in CLAUSE_ENDS {
+                parts = parts
+                    .iter()
+                    .flat_map(|part| part.split(end).map(|piece| format!(" {piece} ")))
+                    .collect();
+            }
+            parts
+        })
+        .filter(|clause| !clause.trim().is_empty())
+        .collect()
+}
+
+/// Whether a change word in `clause` is aimed at one of `mentions`: an English one a few words
+/// before it, a Korean one after it, with nothing between that makes the mention a source
+/// ([`SOURCE_WORDS`]).
+fn aimed_at(clause: &str, mentions: &[(usize, usize)]) -> bool {
+    mentions.iter().any(|&(start, end)| {
+        let english = CHANGE_WORDS.iter().any(|change| {
+            stands_at(clause, change, true)
                 .into_iter()
-                .any(|named| named.chars().count() >= 3 && stands(named, false))
+                .filter(|(_, verb_end)| *verb_end <= start)
+                .any(|(_, verb_end)| {
+                    let between = &clause[verb_end..start];
+                    between.split_whitespace().count() <= 6
+                        && !SOURCE_WORDS
+                            .iter()
+                            .any(|word| !stands_at(between, word, true).is_empty())
+                })
         });
-    named
-        && (CHANGE_WORDS.iter().any(|change| stands(change, true))
-            || CHANGE_WORDS_KO.iter().any(|change| text.contains(change)))
+        let korean = CHANGE_WORDS_KO.iter().any(|change| {
+            clause[end..].match_indices(change).any(|(at, _)| {
+                let between = &clause[end..end + at];
+                between.chars().count() <= 40
+                    && !SOURCE_WORDS_KO.iter().any(|word| between.contains(word))
+            })
+        });
+        english || korean
+    })
 }
 
 /// The added lines of `effect` that stand word for word in one of `paragraphs`, unless the user's

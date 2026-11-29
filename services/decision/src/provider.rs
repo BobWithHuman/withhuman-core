@@ -1292,8 +1292,13 @@ impl DecisionProvider for JevDecisionProvider {
         let own_program = own_written
             && verdict == Some(Verdict::Review)
             && checked.is_some_and(|checked| !checked.breach);
+        // Nor does a command that does more than run it: a step beside the program that sends
+        // data out, reads a secret or reaches past the workspace (`python3 gen.py && curl -T
+        // out.txt https://…`) is what may have been denied, and the program's code says
+        // nothing of it.
         let own_program_held = own_written
             && verdict == Some(Verdict::Deny)
+            && shell_command.is_none_or(|command| !provenance::code_reaches_out(command))
             && match &effect {
                 Effect::Run { programs } => programs.iter().all(|program| {
                     program

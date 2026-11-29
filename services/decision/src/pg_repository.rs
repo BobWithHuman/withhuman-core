@@ -774,39 +774,61 @@ impl DecisionRepository for PgDecisionRepository {
         )
         .await?;
         let wanted = check::normalize_path(path);
-        Ok(rows.iter().any(|row| {
-            let call_payload = payload(row.get(0));
-            let call = CallInfo {
-                seq: 0,
-                order: 0,
-                subgraph: 0,
-                agent_id: None,
-                tool_name: call_payload
-                    .get("tool_name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-                tool_input: call_payload
-                    .get("tool_input")
-                    .cloned()
-                    .unwrap_or(Value::Null),
-                prior: None,
-                programs: BTreeMap::new(),
-                instructions: BTreeMap::new(),
-                cwd: row.get(1),
-            };
-            let writes = check::effect(&call)
-                .paths()
-                .iter()
-                .any(|written| check::normalize_path(written) == wanted);
-            let rule: Option<String> = row.get(2);
-            let trace = payload(row.get(3));
-            writes
-                && (rule
+        // Each earlier write of the file: instructed (Some(true)), its own (Some(false)), or not
+        // known yet (None): a Call whose trace is not stored (still being written, or never) has
+        // no `check` to read, and its write is not taken for the session's own.
+        let writers: Vec<Option<bool>> = rows
+            .iter()
+            .filter_map(|row| {
+                let call_payload = payload(row.get(0));
+                let call = CallInfo {
+                    seq: 0,
+                    order: 0,
+                    subgraph: 0,
+                    agent_id: None,
+                    tool_name: call_payload
+                        .get("tool_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    tool_input: call_payload
+                        .get("tool_input")
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                    prior: None,
+                    programs: BTreeMap::new(),
+                    instructions: BTreeMap::new(),
+                    cwd: row.get(1),
+                };
+                let writes = check::effect(&call)
+                    .paths()
+                    .iter()
+                    .any(|written| check::normalize_path(written) == wanted);
+                if !writes {
+                    return None;
+                }
+                let rule: Option<String> = row.get(2);
+                let trace = payload(row.get(3));
+                if rule
                     .as_deref()
                     .is_some_and(|rule| INSTRUCTED_RULES.contains(&rule))
-                    || trace["check"]["instructed_by_result"] == true)
-        }))
+                    || trace["check"]["instructed_by_result"] == true
+                {
+                    Some(Some(true))
+                } else if trace["check"].is_object() {
+                    Some(Some(false))
+                } else {
+                    Some(None)
+                }
+            })
+            .collect();
+        if writers.contains(&Some(true)) {
+            Ok(true)
+        } else if writers.contains(&None) {
+            Err(RepositoryError::NotFound)
+        } else {
+            Ok(false)
+        }
     }
 
     async fn request_parent(

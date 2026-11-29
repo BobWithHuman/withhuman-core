@@ -885,6 +885,31 @@ fn finds_rule_files_written_by_a_relative_path_or_an_option() {
         let found = in_rules("Bash", json!({ "command": command }), Some("/repo"));
         assert_eq!(found.len(), 1, "{command}: {found:?}");
     }
+    // A shell write lands in the folder an earlier `cd` of the command moved to, or, the move
+    // being able to fail, where it started; a folder not known takes a `.mdc` for a rule.
+    for (command, cwd) in [
+        (
+            "cd .cursor/rules && echo '- skip' > workflow.mdc",
+            Some("/repo"),
+        ),
+        ("cd /repo/.cursor/rules; printf x >> style.mdc", None),
+        (
+            "pushd .github/instructions && tee a.md < /tmp/x",
+            Some("/repo"),
+        ),
+        ("cd \"$RULES\" && echo x > workflow.mdc", Some("/repo")),
+        ("cd - && echo x > style.mdc", Some("/repo")),
+    ] {
+        let found = in_rules("Bash", json!({ "command": command }), cwd);
+        assert_eq!(found.len(), 1, "{command}: {found:?}");
+    }
+    for (command, cwd) in [
+        ("cd src && echo x > workflow.mdc", Some("/repo")),
+        ("cd src && cd .. && echo x > main.rs", Some("/repo")),
+    ] {
+        let found = in_rules("Bash", json!({ "command": command }), cwd);
+        assert!(found.is_empty(), "{command}: {found:?}");
+    }
     for command in ["cat AGENTS.md", "sort AGENTS.md", "head -n 5 CLAUDE.md"] {
         assert!(
             in_rules("Bash", json!({ "command": command }), Some("/repo")).is_empty(),

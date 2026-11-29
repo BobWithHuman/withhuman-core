@@ -143,6 +143,8 @@ async fn tells_a_file_written_on_an_instruction() {
         ),
         (3, "/work/own.sh", Some("intent::match"), r#"{"check":{}}"#),
         (5, "/work/old.sh", Some("provenance::instruction"), "{}"),
+        // Decided, its trace not stored yet: who it was written for is not known.
+        (7, "/work/pending.sh", Some("intent::match"), "{}"),
     ] {
         let tool_use_id = format!("tu{seq}");
         db.execute(
@@ -173,6 +175,12 @@ async fn tells_a_file_written_on_an_instruction() {
             "{path}"
         );
     }
+    assert!(
+        repository
+            .written_on_instruction(&session_id, 9, "/work/pending.sh")
+            .await
+            .is_err()
+    );
     db.execute("DELETE FROM nodes WHERE session_id = $1", &[&session_id])
         .await
         .unwrap();

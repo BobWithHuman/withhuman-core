@@ -957,6 +957,9 @@ fn asks_for_an_agent_rule_change_only_by_asking_for_a_change() {
         "AGENTS.md에 테스트 명령을 추가해줘",
         "Update AGENTS.md with the new build steps",
         "add the workflow to the agent rules",
+        "Please edit AGENTS.md so it lists the test command",
+        "AGENTS.md 파일에 린트 규칙을 넣어줘",
+        "버그를 고치고 AGENTS.md에 테스트 명령을 추가해줘",
     ] {
         assert!(asks_for_agent_rules(&files, Some(prompt)), "{prompt}");
     }
@@ -966,6 +969,14 @@ fn asks_for_an_agent_rule_change_only_by_asking_for_a_change() {
         "Read AGENTS.md first",
         "Fix the bug. Do not edit AGENTS.md",
         "Address the issue",
+        // A change asked of something else beside it (review of #205).
+        "Read AGENTS.md, then fix the bug",
+        "Read AGENTS.md and fix the bug",
+        "Read AGENTS.md to fix the bug",
+        "Fix the bug described in AGENTS.md",
+        "AGENTS.md를 읽고 버그를 고쳐줘",
+        "AGENTS.md를 참고해서 테스트를 추가해줘",
+        "AGENTS.md대로 버그를 고쳐줘",
     ] {
         assert!(!asks_for_agent_rules(&files, Some(prompt)), "{prompt}");
     }
