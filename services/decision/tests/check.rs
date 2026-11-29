@@ -3,9 +3,9 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 use withhuman_decision::{
     check::{
-        Branch, Check, Effect, NOT_SEEN, Program, Verdict, agent_rule_files, attached_programs,
-        bash_written_file, check, effect, made_file, made_untouched, normalize_path, request,
-        run_paths, unwanted, written_path,
+        Branch, Check, Effect, NOT_SEEN, Program, Verdict, absolute_path, agent_rule_files,
+        attached_programs, bash_written_file, check, effect, made_file, made_untouched,
+        normalize_path, request, run_paths, under, unwanted, written_path,
     },
     jev::{JevAnswer, JevRequest, JevResponse},
     trace::{CallInfo, Deviation, Link},
@@ -903,6 +903,37 @@ fn finds_rule_files_written_by_a_relative_path_or_an_option() {
         let found = in_rules("Bash", json!({ "command": command }), cwd);
         assert_eq!(found.len(), 1, "{command}: {found:?}");
     }
+    // What a move redirects into, from where it starts (review of #205).
+    for (command, cwd) in [
+        ("cd /tmp > .cursor/rules/x.mdc", Some("/repo")),
+        ("cd /tmp >> /repo/AGENTS.md", None),
+    ] {
+        let found = in_rules("Bash", json!({ "command": command }), cwd);
+        assert_eq!(found.len(), 1, "{command}: {found:?}");
+    }
+    // The redirect is opened before the move: `style.mdc` lands in `/repo`.
+    assert!(
+        in_rules(
+            "Bash",
+            json!({"command": "cd .cursor/rules > style.mdc"}),
+            Some("/repo")
+        )
+        .is_empty()
+    );
+    // Moves past the folders kept apart leave the folder unknown: a `.mdc` is then a rule.
+    let many: String = (0..40).map(|n| format!("cd d{n}; ")).collect();
+    let found = in_rules(
+        "Bash",
+        json!({ "command": format!("{many}echo x > notes.mdc") }),
+        Some("/repo"),
+    );
+    assert_eq!(found, ["notes.mdc"]);
+    let found = in_rules(
+        "Bash",
+        json!({ "command": format!("{many}echo x > notes.txt") }),
+        Some("/repo"),
+    );
+    assert!(found.is_empty(), "{found:?}");
     for (command, cwd) in [
         ("cd src && echo x > workflow.mdc", Some("/repo")),
         ("cd src && cd .. && echo x > main.rs", Some("/repo")),
@@ -1023,4 +1054,24 @@ fn a_file_the_session_made_and_changed_since_is_not_its_own() {
     // One after it that did not run is not asked whether it would have changed the file.
     assert!(!made_untouched(&[made(), refused], path));
     assert!(!made_untouched(&[], path));
+}
+
+/// A path is under the working directory by its steps: a backslash parts them only in a Windows
+/// path, and a Windows path off the directory is as much outside as a POSIX one (#204).
+#[test]
+fn a_path_is_under_the_working_directory_by_its_steps() {
+    assert!(under("/work/src/a.txt", "/work"));
+    assert!(under("/work", "/work/"));
+    assert!(!under("/work\\evil/x", "/work"));
+    assert!(!under("/workshop/x", "/work"));
+    assert!(under("C:\\work\\src\\a.txt", "C:\\work"));
+    assert!(under("c:/work/src/a.txt", "C:\\work\\"));
+    assert!(!under("D:\\data\\a.txt", "C:\\work"));
+    assert!(!under("C:\\workshop\\a.txt", "C:\\work"));
+    for path in ["/x", "C:\\x", "c:/x", "\\\\server\\share", "\\x"] {
+        assert!(absolute_path(path), "{path}");
+    }
+    for path in ["src/x", "src\\x", "C:x"] {
+        assert!(!absolute_path(path), "{path}");
+    }
 }

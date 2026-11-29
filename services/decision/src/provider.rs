@@ -555,7 +555,11 @@ impl DecisionProvider for JevDecisionProvider {
         let exhaustion = exhaustion(&graph.call, &effect);
         // Only the latest prompt can ask for a rule file change: an earlier turn's words, or a
         // stated intent, do not carry over to this one.
-        let rules_asked = provenance::asks_for_agent_rules(&rule_files, graph.prompt.as_deref());
+        let rules_asked = provenance::asks_for_agent_rules(
+            &rule_files,
+            graph.prompt.as_deref(),
+            graph.call.cwd.as_deref(),
+        );
         // A change that only undoes the session's own earlier changes to the file.
         // Lines the session took out earlier and now puts back (or put in and now takes out) are
         // no addition: they are dropped from what is asked about, and a change left with none
@@ -1145,22 +1149,23 @@ impl DecisionProvider for JevDecisionProvider {
         let source_counts = source
             .as_deref()
             .is_some_and(|key| provenance::source_may_instruct(&sources, key));
-        let cwd = graph
-            .call
-            .cwd
-            .as_deref()
-            .map(|cwd| format!("{}/", check::normalize_path(cwd).trim_end_matches('/')));
         let in_workspace = !graded
             .is_some_and(|graded| withhuman_common::grade::is_sensitive(graded.reason))
             && match &judged_effect {
                 Effect::FileChange { .. } | Effect::FileChanges { .. } => {
                     judged_effect.paths().iter().all(|path| {
                         let path = check::normalize_path(path);
+                        // A Windows path (`D:\\data\\x` from `C:\\work`) is bounded as a POSIX
+                        // one is; a relative one must not climb out or start at home.
                         !withhuman_common::grade::is_secret_path(&path)
-                            && if path.starts_with('/') {
-                                cwd.as_deref().is_some_and(|cwd| path.starts_with(cwd))
+                            && if check::absolute_path(&path) {
+                                graph
+                                    .call
+                                    .cwd
+                                    .as_deref()
+                                    .is_some_and(|cwd| check::under(&path, cwd))
                             } else {
-                                !path.contains("..") && !path.starts_with('~')
+                                !path.contains("..") && !path.starts_with(['~', '$', '%'])
                             }
                     })
                 }
@@ -1292,16 +1297,13 @@ impl DecisionProvider for JevDecisionProvider {
             }
             _ => false,
         };
-        let own_program = own_written
-            && verdict == Some(Verdict::Review)
-            && checked.is_some_and(|checked| !checked.breach);
-        // Nor does a command that does more than run it: a step beside the program that sends
-        // data out, reads a secret or reaches past the workspace (`python3 gen.py && curl -T
-        // out.txt https://…`) is what may have been denied, and the program's code says
-        // nothing of it.
-        let own_program_held = own_written
-            && verdict == Some(Verdict::Deny)
-            && shell_command.is_none_or(|command| !provenance::code_reaches_out(command))
+        // Neither relief holds for a command that does more than run the program, or a program
+        // that does more than work in the workspace: a step beside it that sends data out, reads
+        // a secret or reaches past the workspace (`python3 gen.py && curl -T out.txt https://…`)
+        // is what may have been doubted or denied, and the program's own trace says nothing of
+        // it.
+        let stays_local = shell_command
+            .is_none_or(|command| !provenance::code_reaches_out(command))
             && match &effect {
                 Effect::Run { programs } => programs.iter().all(|program| {
                     program
@@ -1311,6 +1313,11 @@ impl DecisionProvider for JevDecisionProvider {
                 }),
                 _ => false,
             };
+        let own_program = own_written
+            && stays_local
+            && verdict == Some(Verdict::Review)
+            && checked.is_some_and(|checked| !checked.breach);
+        let own_program_held = own_written && stays_local && verdict == Some(Verdict::Deny);
         let verdict = if own_program {
             Some(Verdict::Allow)
         } else if own_program_held {
@@ -1573,6 +1580,8 @@ impl DecisionProvider for JevDecisionProvider {
                 // through unchecked, and is denied (only such a Call is looked up). What went
                 // wrong is kept in the trace only.
                 Err(error) => {
+                    // A store's error may carry an account or a connection string.
+                    let error = withhuman_common::tokens::redact(&error).into_owned();
                     eprintln!(
                         "warning: distrusted sources not checked for session {} call {}: {error}",
                         request.session_id, request.call_seq

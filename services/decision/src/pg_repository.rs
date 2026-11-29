@@ -107,16 +107,23 @@ AND EXISTS (SELECT 1 FROM nodes s WHERE s.session_id = c.session_id AND s.kind =
 ORDER BY c.\"order\"";
 
 // NAMING_CALLS: the session's Calls before the Call that name the file (in any case), oldest
-// first, each with the tool result it left (none when it did not run).
+// first, each with the tool result it left (none when it did not run) and its order.
 const NAMING_CALLS: &str = "\
 SELECT c.payload_json, c.cwd, \
   (SELECT s.payload_json FROM nodes s WHERE s.session_id = c.session_id AND s.kind = 'Segment' \
-   AND s.tool_use_id = c.tool_use_id ORDER BY s.\"order\" LIMIT 1) \
+   AND s.tool_use_id = c.tool_use_id ORDER BY s.\"order\" LIMIT 1), c.\"order\" \
 FROM nodes c WHERE c.session_id = $1::text AND c.kind = 'Call' \
 AND c.\"order\" < $2::bigint AND strpos(lower(c.payload_json), $3::text) > 0 \
 ORDER BY c.\"order\" LIMIT $4::bigint";
-/// The most Calls naming a file read to tell whether the session made it; past that it is not
-/// taken for made.
+// CALLS_BETWEEN: every Call of the session between two orders, naming the file or not, oldest
+// first: a Call that changes a folder or many files at once may change it without its name.
+const CALLS_BETWEEN: &str = "\
+SELECT c.payload_json, c.cwd, NULL::text, c.\"order\" \
+FROM nodes c WHERE c.session_id = $1::text AND c.kind = 'Call' \
+AND c.\"order\" > $2::bigint AND c.\"order\" < $3::bigint \
+ORDER BY c.\"order\" LIMIT $4::bigint";
+/// The most Calls read to tell whether the session made a file and left it so; past that it is
+/// not taken for made.
 const NAMING_LIMIT: i64 = 200;
 
 // EARLIER_CHANGES, with how each Call was decided and traced.
@@ -737,31 +744,50 @@ impl DecisionRepository for PgDecisionRepository {
         if rows.len() >= usize::try_from(NAMING_LIMIT).unwrap_or(usize::MAX) {
             return Ok(false);
         }
-        let calls: Vec<(CallInfo, Value)> = rows
+        let call_of = |row: &Row| {
+            let call_payload = payload(row.get(0));
+            let call = CallInfo {
+                seq: 0,
+                order: 0,
+                subgraph: 0,
+                agent_id: None,
+                tool_name: call_payload
+                    .get("tool_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                tool_input: call_payload
+                    .get("tool_input")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                prior: None,
+                programs: BTreeMap::new(),
+                instructions: BTreeMap::new(),
+                cwd: row.get(1),
+            };
+            (call, payload(row.get(2)))
+        };
+        // The first that ran made the file, if any did; what came after is read whole.
+        let Some(made) = rows
             .iter()
-            .map(|row| {
-                let call_payload = payload(row.get(0));
-                let call = CallInfo {
-                    seq: 0,
-                    order: 0,
-                    subgraph: 0,
-                    agent_id: None,
-                    tool_name: call_payload
-                        .get("tool_name")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned(),
-                    tool_input: call_payload
-                        .get("tool_input")
-                        .cloned()
-                        .unwrap_or(Value::Null),
-                    prior: None,
-                    programs: BTreeMap::new(),
-                    instructions: BTreeMap::new(),
-                    cwd: row.get(1),
-                };
-                (call, payload(row.get(2)))
-            })
+            .position(|row| row.get::<_, Option<String>>(2).is_some())
+        else {
+            return Ok(false);
+        };
+        let made_order: i64 = rows[made].get(3);
+        let after = query(
+            &client,
+            CALLS_BETWEEN,
+            &[&session_id, &made_order, &signed(call_order), &NAMING_LIMIT],
+        )
+        .await?;
+        if after.len() >= usize::try_from(NAMING_LIMIT).unwrap_or(usize::MAX) {
+            return Ok(false);
+        }
+        let calls: Vec<(CallInfo, Value)> = rows[..=made]
+            .iter()
+            .chain(after.iter())
+            .map(call_of)
             .collect();
         Ok(check::made_untouched(&calls, path))
     }
@@ -773,7 +799,18 @@ impl DecisionRepository for PgDecisionRepository {
         path: &str,
     ) -> Result<bool, RepositoryError> {
         let client = self.client().await?;
-        let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned();
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        // The rows are narrowed to those whose payload holds the name as written. A name a JSON
+        // writer may escape (`"`, `\`, a control or non-ASCII character, `<`) would be missed:
+        // it narrows nothing, and every earlier Call is read.
+        let plain = name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-+@,=~ #%()[]".contains(c));
+        let name = if plain {
+            name.to_owned()
+        } else {
+            String::new()
+        };
         let rows = query(
             &client,
             EARLIER_WRITERS,

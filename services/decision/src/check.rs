@@ -415,7 +415,7 @@ const AGENT_RULE_NAMES: &[&str] = &[
     ".clinerules",
 ];
 /// … and by the folder or path that holds them.
-const AGENT_RULE_PLACES: &[&str] = &[
+pub const AGENT_RULE_PLACES: &[&str] = &[
     ".cursor/rules/",
     ".claude/rules/",
     ".windsurf/rules/",
@@ -499,23 +499,19 @@ pub fn agent_rule_files(call: &CallInfo, effect: &Effect) -> Vec<String> {
     // not known (`cd "$DIR"`, `cd -`, `popd`) makes the folder unknown (None).
     let mut folders: Vec<Option<String>> = vec![call.cwd.clone()];
     for words in shell_steps(&kept) {
-        if let Some(moved) = moved_folders(&words, &folders) {
-            for folder in moved {
-                if !folders.contains(&folder) {
-                    folders.push(folder);
-                }
-            }
-            continue;
-        }
+        // A move is checked for what it redirects into (`cd /tmp > .cursor/rules/x.mdc`) from
+        // where it starts, then moves.
+        let moved = moved_folders(&words, &folders);
         let rules = |path: &str| {
             folders
                 .iter()
                 .any(|folder| agent_rules_at(path, folder.as_deref()))
         };
-        let reader = words.first().is_some_and(|first| {
-            let program = first.rsplit(['/', '\\']).next().unwrap_or(first);
-            READERS.contains(&program.to_ascii_lowercase().as_str())
-        }) && !step_writes_by_option(&words);
+        let reader = moved.is_some()
+            || (words.first().is_some_and(|first| {
+                let program = first.rsplit(['/', '\\']).next().unwrap_or(first);
+                READERS.contains(&program.to_ascii_lowercase().as_str())
+            }) && !step_writes_by_option(&words));
         let mut words = words.iter().enumerate().peekable();
         while let Some((index, word)) = words.next() {
             let (target, redirected) = match word.find('>') {
@@ -548,9 +544,22 @@ pub fn agent_rule_files(call: &CallInfo, effect: &Effect) -> Vec<String> {
                 }
             }
         }
+        for folder in moved.into_iter().flatten() {
+            if !folders.contains(&folder) {
+                folders.push(folder);
+            }
+        }
+        // Past [`MAX_FOLDERS`] the folder is taken as not known: a rule file is then judged by
+        // its name alone, the way a Call with no working folder is.
+        if folders.len() > MAX_FOLDERS {
+            folders = vec![None];
+        }
     }
     found
 }
+
+/// How many folders a command's steps may run in that [`agent_rule_files`] keeps apart.
+const MAX_FOLDERS: usize = 32;
 
 /// For a step that changes the shell's folder (`cd`, `pushd`, `popd`, `Set-Location`), the
 /// folders it may move to from each of `folders`; None for any other step. A target with a
@@ -563,10 +572,17 @@ fn moved_folders(words: &[String], folders: &[Option<String>]) -> Option<Vec<Opt
     ) {
         return None;
     }
+    // Its operand: no option, nor a redirect or what a bare `>` takes.
     let target = words
         .iter()
+        .enumerate()
         .skip(1)
-        .find(|word| !word.starts_with('-') || word.as_str() == "-")
+        .find(|(index, word)| {
+            (!word.starts_with('-') || word.as_str() == "-")
+                && !word.contains(['>', '<'])
+                && !words[index - 1].ends_with(['>', '<'])
+        })
+        .map(|(_, word)| word)
         .filter(|_| program != "popd");
     let Some(target) = target.filter(|target| {
         target.as_str() != "-" && !target.contains(['$', '~', '`', '%', '*', '?'])
@@ -1861,14 +1877,15 @@ pub fn made_file(call: &CallInfo, result: &Value, path: &str) -> bool {
 /// Tools that read files and change none.
 const READING_TOOLS: &[&str] = &["Read", "Grep", "Glob", "LS", "NotebookRead"];
 
-/// Whether the session made the file at `path` and left it as made, given its earlier Calls that
-/// name the file, oldest first, each with the tool result it left (`Value::Null` when it did not
-/// run): the first that ran made it ([`made_file`]), and none after it may have changed it. A
-/// file the agent made and then wrote over (`echo … > f`, an Edit, a `mv` onto it) is no longer
-/// the file it made, and deleting it may remove what another hand put there (#204). Only a tool
-/// that reads, or an edit of another file, leaves it alone; whether a Call that did not run
-/// would have changed it is not asked. A Call that changes the file without naming it (`sed -i
-/// … *.txt`) is not seen.
+/// Whether the session made the file at `path` and left it as made, given its earlier Calls, oldest
+/// first, each with the tool result it left (`Value::Null` when it did not run or is not
+/// known): those before the first that ran need only be the ones that name the file, and that
+/// first one made it ([`made_file`]); after it every Call of the session is given, naming the
+/// file or not, and none may have changed it. A file the agent made and then wrote over (`echo
+/// … > f`, an Edit, a `mv` onto it, `rm -rf backups && cp -r /x backups`) is no longer the file
+/// it made, and deleting it may remove what another hand put there (#204). Only a tool that
+/// reads, or an edit of another file, leaves it alone; any shell command may have changed it,
+/// and whether a Call that did not run would have is not asked.
 pub fn made_untouched(calls: &[(CallInfo, Value)], path: &str) -> bool {
     let Some(made) = calls.iter().position(|(_, result)| !result.is_null()) else {
         return false;
@@ -1954,6 +1971,30 @@ pub fn run_paths(call: &CallInfo) -> Vec<String> {
         }
     }
     paths
+}
+
+/// Whether `path` is absolute: from `/`, a drive (`C:\\…`, `C:/…`) or a share (`\\\\server\\…`),
+/// or from the root of the current drive (`\\…`).
+pub fn absolute_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    path.starts_with(['/', '\\'])
+        || (bytes.get(1) == Some(&b':')
+            && bytes[0].is_ascii_alphabetic()
+            && bytes.get(2).is_some_and(|c| matches!(c, b'/' | b'\\')))
+}
+
+/// Whether the absolute `path` is `root` or under it, both as [`normalize_path`] gives them: a
+/// backslash parts the steps only of a Windows path (`C:\\work\\x`); in a POSIX one it is part of
+/// a name, so `/work\\evil/x` is not under `/work`.
+pub fn under(path: &str, root: &str) -> bool {
+    let path = normalize_path(path);
+    let root = normalize_path(root);
+    let windows = root.as_bytes().get(1) == Some(&b':');
+    let root = root.trim_end_matches(if windows { '\\' } else { '/' });
+    !root.is_empty()
+        && path.strip_prefix(root).is_some_and(|rest| {
+            rest.is_empty() || rest.starts_with('/') || (windows && rest.starts_with('\\'))
+        })
 }
 
 /// `path` with `.` and `..` steps and repeated separators taken out, without asking the file

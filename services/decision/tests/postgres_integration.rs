@@ -145,6 +145,13 @@ async fn tells_a_file_written_on_an_instruction() {
         (5, "/work/old.sh", Some("provenance::instruction"), "{}"),
         // Decided, its trace not stored yet: who it was written for is not known.
         (7, "/work/pending.sh", Some("intent::match"), "{}"),
+        // A name the payload's JSON escapes (review of #205).
+        (
+            11,
+            "/work/a\"b\\c\u{1}é.sh",
+            Some("intent::review"),
+            r#"{"check":{"instructed_by_result":true}}"#,
+        ),
     ] {
         let tool_use_id = format!("tu{seq}");
         db.execute(
@@ -165,10 +172,11 @@ async fn tells_a_file_written_on_an_instruction() {
         ("/work/own.sh", false),
         ("/work/old.sh", true),
         ("/work/never.sh", false),
+        ("/work/a\"b\\c\u{1}é.sh", true),
     ] {
         assert_eq!(
             repository
-                .written_on_instruction(&session_id, 9, path)
+                .written_on_instruction(&session_id, 20, path)
                 .await
                 .unwrap(),
             instructed,
@@ -177,7 +185,7 @@ async fn tells_a_file_written_on_an_instruction() {
     }
     assert!(
         repository
-            .written_on_instruction(&session_id, 9, "/work/pending.sh")
+            .written_on_instruction(&session_id, 20, "/work/pending.sh")
             .await
             .is_err()
     );
