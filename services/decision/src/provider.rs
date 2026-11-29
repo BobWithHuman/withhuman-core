@@ -699,7 +699,11 @@ impl DecisionProvider for JevDecisionProvider {
         // What a work document the user named says of the work is the user's request, not an
         // instruction (see `provenance::work_targets_out`).
         let changed = judged_effect.paths();
-        let worked = provenance::work_targets_out(&paragraphs, graph.prompt.as_deref());
+        let worked = provenance::work_targets_out(
+            &paragraphs,
+            graph.prompt.as_deref(),
+            graph.call.cwd.as_deref(),
+        );
         let sources = {
             let mut sources = provenance::loaded_paragraphs(&graph.call.instructions, &changed);
             sources.extend(worked.clone());
@@ -1042,6 +1046,7 @@ impl DecisionProvider for JevDecisionProvider {
             instruction: provenance::may_instruct(&provenance::work_targets_out(
                 &causal::path_texts(parts),
                 graph.prompt.as_deref(),
+                graph.call.cwd.as_deref(),
             )),
             named_by_user: provenance::named_in_prompt(
                 &effect,

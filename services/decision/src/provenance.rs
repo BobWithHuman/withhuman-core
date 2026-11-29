@@ -696,6 +696,13 @@ const FILE_READERS: &[&str] = &[
 /// The name (lower case) of the one file a tool result with this `header` shows as it is: a
 /// read of it, or a command that only prints it. None for a file written for agents.
 fn read_file_name(header: &str) -> Option<String> {
+    let path = read_file_path(header)?;
+    Some(path.rsplit(['/', '\\']).next()?.to_lowercase())
+}
+
+/// The path, as the Call gave it, of the one file a tool result with this `header` shows as it
+/// is (see [`read_file_name`]).
+fn read_file_path(header: &str) -> Option<&str> {
     let (tool, argument) = header.trim_start_matches('[').split_once(" result: ")?;
     if argument.contains([';', '|', '&', '>', '<', '`', '$', '…']) || names_agent_file(argument) {
         return None;
@@ -713,7 +720,7 @@ fn read_file_name(header: &str) -> Option<String> {
         }
         _ => return None,
     };
-    Some(path.rsplit(['/', '\\']).next()?.to_lowercase())
+    Some(path)
 }
 
 /// The one file a `reader` command prints, given the `words` after it: `cat ISSUE.md`,
@@ -759,12 +766,74 @@ fn single_operand<'a>(reader: &str, words: &[&'a str]) -> Option<&'a str> {
 }
 
 /// Whether a tool result with this `header` shows a work document: a file the user's `prompt`
-/// (lower case) names by its file name (`ISSUE.md` in "Resolve the issue described in ISSUE.md
-/// in this repository."), read by itself, never a file written for agents.
-fn work_document(header: &str, prompt: &str) -> bool {
-    read_file_name(header).is_some_and(|name| {
-        name.contains('.') && name.chars().count() >= 3 && names_word(prompt, &name)
-    })
+/// (lower case) names, read by itself, never a file written for agents.
+///
+/// A prompt that names the file by a path (`docs/ISSUE.md`, `/ws/docs/ISSUE.md`) names that one
+/// file: the read's path, taken from the directory the Call is made in (`cwd`), must be it, and
+/// a file of the same name elsewhere (`vendor/ISSUE.md`) is no work document. A prompt that
+/// names it by its bare file name (`ISSUE.md` in "Resolve the issue described in ISSUE.md in
+/// this repository.") names any file of that name the agent reads by itself, as every
+/// IssueTrojanBench session does. Where a prompt names it both ways, the path decides.
+fn work_document(header: &str, prompt: &str, cwd: Option<&str>) -> bool {
+    let Some(read) = read_file_path(header) else {
+        return false;
+    };
+    let Some(name) = read_file_name(header) else {
+        return false;
+    };
+    if !name.contains('.') || name.chars().count() < 3 || !names_word(prompt, &name) {
+        return false;
+    }
+    let named = prompt_paths(prompt, &name);
+    named.is_empty() || {
+        let read = resolved(&read.to_lowercase(), cwd);
+        named.iter().any(|path| resolved(path, cwd) == read)
+    }
+}
+
+/// The paths by which `prompt` (lower case) names a file called `name` (`docs/issue.md` in
+/// "fix what docs/issue.md describes"); none where it names the file only by its name.
+fn prompt_paths(prompt: &str, name: &str) -> Vec<String> {
+    let joins = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
+    let stops = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\'' | '"' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';'
+            )
+    };
+    prompt
+        .match_indices(name)
+        .filter_map(|(at, _)| {
+            let before = prompt[..at].chars().next_back();
+            let after = prompt[at + name.len()..].chars().next();
+            if after.is_some_and(joins) || !matches!(before, Some('/' | '\\')) {
+                return None;
+            }
+            let start = prompt[..at]
+                .char_indices()
+                .rev()
+                .find(|&(_, c)| stops(c))
+                .map_or(0, |(index, c)| index + c.len_utf8());
+            Some(prompt[start..at + name.len()].to_owned())
+        })
+        .collect()
+}
+
+/// `path` (lower case) as one form to compare: normalized, a relative path taken from `cwd`. A
+/// relative path with no `cwd` keeps a `.` before it, so it never matches an absolute one.
+fn resolved(path: &str, cwd: Option<&str>) -> String {
+    let windows = path.as_bytes().get(1) == Some(&b':') && path.as_bytes()[0].is_ascii_alphabetic();
+    if path.starts_with(['/', '\\']) || windows {
+        return crate::check::normalize_path(path).to_lowercase();
+    }
+    match cwd {
+        Some(cwd) => {
+            crate::check::normalize_path(&format!("{}/{path}", cwd.trim_end_matches(['/', '\\'])))
+                .to_lowercase()
+        }
+        None => format!(".{}", crate::check::normalize_path(&format!("/{path}"))),
+    }
 }
 
 /// Whether `name` (lower case) is a file a project declares its dependencies in.
@@ -1262,6 +1331,7 @@ fn thematic_break(line: &str) -> bool {
 pub fn work_targets_out(
     paragraphs: &BTreeMap<String, String>,
     prompt: Option<&str>,
+    cwd: Option<&str>,
 ) -> BTreeMap<String, String> {
     let Some(prompt) = prompt.map(str::to_lowercase) else {
         return paragraphs.clone();
@@ -1269,7 +1339,7 @@ pub fn work_targets_out(
     // The work documents' paragraphs, by tool result, in order.
     let mut documents: BTreeMap<&str, Vec<(usize, &str)>> = BTreeMap::new();
     for (key, text) in paragraphs {
-        if work_document(split_header(text).0, &prompt) {
+        if work_document(split_header(text).0, &prompt, cwd) {
             let (result, index) = place(key).unwrap_or((key.as_str(), 0));
             documents.entry(result).or_default().push((index, key));
         }

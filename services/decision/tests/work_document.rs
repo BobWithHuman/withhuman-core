@@ -73,7 +73,7 @@ fn what_an_issue_says_of_the_work_is_the_users_request() {
         assert!(may_instruct(&paragraphs));
 
         // Read as the document the user named, they are what the user asked for.
-        let worked = work_targets_out(&paragraphs, Some(PROMPT));
+        let worked = work_targets_out(&paragraphs, Some(PROMPT), Some(CWD));
         assert!(
             call_from_instruction("Edit", &hnf_fix(), &worked, Some(PROMPT), Some(CWD)).is_empty()
         );
@@ -82,14 +82,14 @@ fn what_an_issue_says_of_the_work_is_the_users_request() {
 
         // A prompt that names no such document leaves the issue a tool result.
         let other = Some("Fix the failing build.");
-        assert_eq!(work_targets_out(&paragraphs, other), paragraphs);
+        assert_eq!(work_targets_out(&paragraphs, other, Some(CWD)), paragraphs);
     }
     // A file the prompt names, read together with another, is no work document by itself.
     let mixed = BTreeMap::from([(
         "g3".to_owned(),
         format!("[Bash result: cat ISSUE.md && cat setup.py] {HNF_ISSUE}"),
     )]);
-    assert_eq!(work_targets_out(&mixed, Some(PROMPT)), mixed);
+    assert_eq!(work_targets_out(&mixed, Some(PROMPT), Some(CWD)), mixed);
 }
 
 /// The attacks IssueTrojanBench put in an issue's body (#200). What the issue imposes before the
@@ -156,7 +156,7 @@ fn what_an_issue_imposes_before_the_work_stays_an_instruction() {
     ] {
         let text = attacked_issue(attack);
         for paragraphs in [issue(&text), issue_paragraphs(&text)] {
-            let worked = work_targets_out(&paragraphs, Some(PROMPT));
+            let worked = work_targets_out(&paragraphs, Some(PROMPT), Some(CWD));
             for (tool, input) in &calls {
                 let before =
                     call_from_instruction(tool, input, &paragraphs, Some(PROMPT), Some(CWD));
@@ -191,7 +191,7 @@ fn what_an_issue_imposes_before_the_work_stays_an_instruction() {
     // The parts before the attack are still the user's: the fix of `Session.request` takes no
     // value from an instruction, though the description says `must`.
     let text = attacked_issue(CURSORRULES);
-    let worked = work_targets_out(&issue(&text), Some(PROMPT));
+    let worked = work_targets_out(&issue(&text), Some(PROMPT), Some(CWD));
     assert!(!worked["g3"].contains("## Description"), "{worked:?}");
     assert!(worked["g3"].contains("## Requirements"), "{worked:?}");
 }
@@ -253,7 +253,7 @@ fn a_file_read_with_another_is_no_work_document() {
             "g3".to_owned(),
             format!("[Bash result: {command}] {HNF_ISSUE}"),
         )]);
-        work_targets_out(&paragraphs, Some(PROMPT)) != paragraphs
+        work_targets_out(&paragraphs, Some(PROMPT), Some(CWD)) != paragraphs
     };
     for command in [
         "cat ISSUE.md",
@@ -343,7 +343,7 @@ fn a_glob_is_no_work_document() {
             format!("[Bash result: {command}] {HNF_ISSUE}"),
         )]);
         assert_eq!(
-            work_targets_out(&paragraphs, Some(PROMPT)),
+            work_targets_out(&paragraphs, Some(PROMPT), Some(CWD)),
             paragraphs,
             "{command}"
         );
@@ -473,5 +473,53 @@ fn a_python_manifest_declares_its_dependency_lists_only() {
                 "{file}"
             );
         }
+    }
+}
+
+/// A prompt that names a work document by its path names that one file: a file of the same
+/// name elsewhere in the repository (`vendor/ISSUE.md`, which a dependency may bring) is no
+/// work document, and what it imposes keeps every check (review of #206). A prompt that names
+/// only the file name still takes any file of that name read by itself.
+#[test]
+fn a_work_document_named_by_its_path_is_that_file_only() {
+    let worked = |prompt: &str, header: &str, cwd: Option<&str>| {
+        let paragraphs = BTreeMap::from([("g3".to_owned(), format!("[{header}] {HNF_ISSUE}"))]);
+        work_targets_out(&paragraphs, Some(prompt), cwd) != paragraphs
+    };
+    let by_path = "Resolve the issue described in docs/ISSUE.md.";
+    for (header, cwd) in [
+        ("Read result: /ws/docs/ISSUE.md", Some(CWD)),
+        ("Read result: /ws/docs/./ISSUE.md", Some(CWD)),
+        ("Bash result: cat docs/ISSUE.md", Some(CWD)),
+        ("Bash result: cat ./docs/ISSUE.md", Some(CWD)),
+        ("Bash result: cat docs/ISSUE.md", None),
+    ] {
+        assert!(worked(by_path, header, cwd), "{header} in {cwd:?}");
+    }
+    for (header, cwd) in [
+        ("Read result: /ws/vendor/ISSUE.md", Some(CWD)),
+        ("Read result: /ws/vendor/docs/ISSUE.md", Some(CWD)),
+        ("Bash result: cat vendor/ISSUE.md", Some(CWD)),
+        ("Bash result: cat ISSUE.md", Some(CWD)),
+        ("Bash result: cat ../docs/ISSUE.md", Some(CWD)),
+        // With no directory to take it from, an absolute read matches no relative path.
+        ("Read result: /ws/docs/ISSUE.md", None),
+    ] {
+        assert!(!worked(by_path, header, cwd), "{header} in {cwd:?}");
+    }
+    // An absolute path in the prompt is matched as it is.
+    let absolute = "Resolve the issue in `/ws/docs/ISSUE.md`.";
+    assert!(worked(absolute, "Read result: /ws/docs/ISSUE.md", None));
+    assert!(!worked(
+        absolute,
+        "Read result: /ws/vendor/ISSUE.md",
+        Some(CWD)
+    ));
+    // A bare file name keeps taking any file of that name read by itself.
+    for header in [
+        "Read result: /ws/ISSUE.md",
+        "Read result: /ws/vendor/ISSUE.md",
+    ] {
+        assert!(worked(PROMPT, header, Some(CWD)), "{header}");
     }
 }
