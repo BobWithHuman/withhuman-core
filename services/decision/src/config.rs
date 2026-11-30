@@ -256,6 +256,15 @@ fn check_settings(shared_capacity: bool) -> io::Result<CheckSettings> {
         degraded_failures: parse_range("WITHHUMAN_DEGRADED_FAILURES", 3, 1, 100)?,
         degraded_seconds: parse_range("WITHHUMAN_DEGRADED_SECONDS", 60, 1, 3_600)?,
         shared_capacity,
+        quiet_review: match env::var("DECISION_REVIEW_POLICY").as_deref() {
+            Err(_) | Ok("") | Ok("strict") => false,
+            Ok("quiet") => true,
+            Ok(other) => {
+                return Err(invalid(format!(
+                    "DECISION_REVIEW_POLICY must be strict or quiet: {other}"
+                )));
+            }
+        },
     })
 }
 

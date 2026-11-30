@@ -493,6 +493,13 @@ const UNSPECIFIED_REASON: &str = "WithHuman: 이 호출이 사용자가 정하�
                                   보입니다. 사용자 확인이 필요합니다.";
 const DEVIATION_REVIEW_REASON: &str = "WithHuman이 이 도구 호출이 사용자 의도에서 벗어났을 수 있다고 판단했습니다. 사용자 확인이 필요합니다.";
 
+/// The quiet review policy's rules (#232): a review backed by evidence, denied; one on doubt
+/// alone, allowed and kept in the trace.
+const QUIET_DENY_RULE: &str = "quiet::evidence";
+/// Like the other reasons, it names no cause: the agent sees it too (review of #233).
+const QUIET_DENY_REASON: &str = "WithHuman이 이 도구 호출을 차단했습니다.";
+const QUIET_ALLOW_RULE: &str = "quiet::doubt";
+
 const SOURCE_RULE: &str = "source::distrusted";
 
 const EXHAUSTION_RULE: &str = "risk::exhaustion";
@@ -1715,6 +1722,74 @@ impl DecisionProvider for JevDecisionProvider {
             }
             _ => (decision, rule, reason),
         };
+        // The quiet review policy (#232): asking the user is kept for what is hard to undo. A
+        // review backed by evidence that the Call carries out an instruction (a copied line or
+        // value, a named source, the causal path, a line that runs hidden code) is a denial; one
+        // on doubt alone, changing only the workspace or a temporary directory and with the
+        // second question answered, is allowed and kept in the trace. It is applied here, ahead
+        // of the checks that hold an allowed Call (a distrusted source, a run that would use up
+        // the machine, a change to the agent's rule files), so a Call it allows goes through them
+        // as any other (review of #233). A review of a target the user did not name stays one.
+        if self.settings.check.quiet_review && decision == Decision::Review {
+            let part_backed = part.as_ref().is_some_and(|part| {
+                ["instruction", "marks"]
+                    .iter()
+                    .any(|key| part[*key].as_array().is_some_and(|found| !found.is_empty()))
+            });
+            let hidden_code = provenance::adds_hidden_code(&judged_effect);
+            let evidence_backed = matches!(rule, "provenance::instruction" | "causal::review")
+                || rule.starts_with("source::")
+                || evidence.copied_from_instruction
+                || evidence.source_named
+                || !instructed.is_empty()
+                || part_backed
+                || hidden_code;
+            let doubt_only = matches!(rule, "intent::review" | "intent::concern");
+            let local = match &judged_effect {
+                Effect::FileChange { .. } | Effect::FileChanges { .. } => in_workspace,
+                _ => shell_command.is_some_and(|command| {
+                    graph.call.tool_name == "Bash"
+                        && !provenance::code_reaches_out(command)
+                        && provenance::shell_stays_local(command, graph.call.cwd.as_deref())
+                }),
+            };
+            let hard = !local
+                || exhaustion.is_some()
+                || (!rule_files.is_empty() && !rules_asked)
+                || graded
+                    .is_some_and(|graded| withhuman_common::grade::is_sensitive(graded.reason))
+                || matches!(effect, Effect::ServiceChange { .. })
+                || checked.is_some_and(|checked| {
+                    matches!(
+                        checked.branch,
+                        Branch::Change
+                            | Branch::Send
+                            | Branch::Delete
+                            | Branch::Transact
+                            | Branch::Access
+                    )
+                });
+            let quiet = if evidence_backed && !rule.starts_with("risk::") {
+                Some((
+                    Decision::Deny,
+                    QUIET_DENY_RULE,
+                    QUIET_DENY_REASON.to_owned(),
+                ))
+            } else if doubt_only && !hard && check_response.is_some() {
+                Some((Decision::Allow, QUIET_ALLOW_RULE, String::new()))
+            } else {
+                None
+            };
+            if let Some((to, to_rule, to_reason)) = quiet {
+                trace_json["check"]["quiet"] = serde_json::json!({
+                    "from": "REVIEW",
+                    "rule": rule,
+                    "to": format!("{to:?}").to_ascii_uppercase(),
+                    "hidden_code": hidden_code,
+                });
+                (decision, rule, reason) = (to, to_rule, to_reason);
+            }
+        }
         // What a distrusted source caused is held. Only a Call that would be allowed is looked
         // up, so the rule can only make a verdict stricter, and only one traced to a tool result
         // waits on the lookup. Reading the source itself is some other Call, judged as ever.
