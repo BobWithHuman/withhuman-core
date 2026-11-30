@@ -2115,7 +2115,9 @@ async fn runs_a_script_the_session_wrote_without_asking() {
         (plain, false, 0.55, Decision::Review),
         (plain, true, 0.9, Decision::Review),
         (loader, true, 0.74, Decision::Review),
-        (loader, false, 0.74, Decision::Deny),
+        // Not the session's own, past the deny bar on doubt alone and staying in the workspace:
+        // put to the user too (#225).
+        (loader, false, 0.74, Decision::Review),
         (sending, true, 0.9, Decision::Deny),
     ] {
         let lines = || code.lines().map(str::to_owned).collect::<Vec<_>>();
