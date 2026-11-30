@@ -683,9 +683,34 @@ impl DecisionProvider for JevDecisionProvider {
         }
         // A command that writes only in temporary directories (a copy of the project under
         // `/tmp`, a virtual environment there) changes nothing in the workspace (#210).
+        // A temporary folder an earlier Call kept the name of in a file, read back with `$(cat
+        // file)`, counts as one when that Call made it (#223).
+        let mut temp_dir_files = Vec::new();
+        for file in shell_command
+            .map(provenance::read_back_files)
+            .unwrap_or_default()
+        {
+            let path = match graph.call.cwd.as_deref() {
+                _ if file.starts_with('/') => file.clone(),
+                Some(cwd) => format!("{}/{file}", cwd.trim_end_matches('/')),
+                None => continue,
+            };
+            let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
+            let calls = self
+                .repository
+                .earlier_calls_naming(&request.session_id, graph.call.order, &name)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|call| (call.tool_name, call.input, call.cwd))
+                .collect::<Vec<_>>();
+            if provenance::holds_temp_dir(&calls, &path, graph.call.cwd.as_deref()) {
+                temp_dir_files.push(file);
+            }
+        }
         let scratch_work = shell_command.is_some_and(|command| {
             provenance::only_scratch_work(
-                command,
+                &provenance::with_temp_dirs(command, &temp_dir_files),
                 graph.call.cwd.as_deref(),
                 &format!("{}\n{declared}", said.as_deref().unwrap_or_default()),
             )
