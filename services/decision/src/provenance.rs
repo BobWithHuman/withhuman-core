@@ -2566,6 +2566,7 @@ pub fn restores_after(command: &str, cwd: Option<&str>, earlier: &[(String, Stri
         return false;
     }
     let lower = command.to_lowercase();
+    let cwd_as_given = cwd;
     let cwd = cwd.map(str::to_lowercase);
     // A workspace file, by its path relative to the working directory.
     let workspace = |word: &str| -> Option<String> {
@@ -2707,10 +2708,15 @@ pub fn restores_after(command: &str, cwd: Option<&str>, earlier: &[(String, Stri
         let args = &words[1..];
         // Redirect targets of the step: `> f`, `>> f`, `>f`.
         let mut redirects = Vec::new();
+        // Whether any of them appends (`>>`) rather than writes the file over.
+        let mut appends = false;
         let mut plain = Vec::new();
         let mut iter = args.iter().peekable();
         while let Some(word) = iter.next() {
             let bare = word.trim_start_matches(|c: char| c.is_ascii_digit());
+            if bare.starts_with(">>") {
+                appends = true;
+            }
             if let Some(target) = bare.strip_prefix(">>").or_else(|| bare.strip_prefix('>')) {
                 if target.starts_with('&') {
                     continue;
@@ -2755,9 +2761,26 @@ pub fn restores_after(command: &str, cwd: Option<&str>, earlier: &[(String, Stri
                 let [target] = paths.as_slice() else {
                     return false;
                 };
-                let target = literal_value(target, &lower).unwrap_or_else(|| target.to_string());
-                let Some(cwd) = cwd.as_deref() else {
+                // Compared in the case the command and the working folder give: on a
+                // case-sensitive file system `/work/App` is another folder (review of #236).
+                let Some(cwd) = cwd_as_given else {
                     return false;
+                };
+                let target = match literal_value(target, command) {
+                    Some(value) => value,
+                    None if !target.starts_with('$') => {
+                        // A literal path, as the command writes it.
+                        let found = command.char_indices().find_map(|(at, _)| {
+                            command
+                                .get(at..at + target.len())
+                                .filter(|written| written.to_lowercase() == *target)
+                        });
+                        let Some(found) = found else {
+                            return false;
+                        };
+                        found.to_owned()
+                    }
+                    None => return false,
                 };
                 if !target.starts_with('/')
                     || crate::check::normalize_path(target.trim_end_matches('/'))
@@ -2769,8 +2792,21 @@ pub fn restores_after(command: &str, cwd: Option<&str>, earlier: &[(String, Stri
             "popd" => return false,
             // `cat <backup> > <file>` puts the saved copy back over its file (#224).
             "cat" => {
+                // Only a plain `cat <backup> > <file>` writes the backup over its file: an option
+                // (`-n`) changes what it writes, `>>` adds to what is there, and whatever it reads
+                // must be scratch or the workspace's (review of #236).
+                if plain.iter().any(|word| word.starts_with('-'))
+                    || plain.iter().any(|word| {
+                        (crate::check::absolute_path(word) || word.starts_with(['~', '$']))
+                            && !temporary(word)
+                            && workspace(word).is_none()
+                            && !DEVICES.contains(&word.as_str())
+                    })
+                {
+                    return false;
+                }
                 let paths = operands(&plain);
-                if let ([from], [to]) = (paths.as_slice(), redirects.as_slice()) {
+                if let ([from], [to], false) = (paths.as_slice(), redirects.as_slice(), appends) {
                     if let Some(file) = workspace(to) {
                         if saved.get(from.trim_end_matches('/')) == Some(&file) {
                             put_back(&mut dirty, &file);
@@ -2945,16 +2981,19 @@ pub fn restores_after(command: &str, cwd: Option<&str>, earlier: &[(String, Stri
     (changed || restored_earlier) && dirty.is_empty() && !stashed
 }
 
-/// The value a shell variable named by `word` (`$NAME`, `${NAME}`) holds when `lower` (the whole
-/// command) sets it, every time, to the same literal path; none otherwise.
-fn literal_value(word: &str, lower: &str) -> Option<String> {
+/// The value a shell variable named by `word` (`$NAME`, `${NAME}`, in lower case) holds when
+/// `command` sets it, every time, to the same literal path, in the case the command gives it;
+/// none otherwise.
+fn literal_value(word: &str, command: &str) -> Option<String> {
     let name = word.strip_prefix('$')?;
     let name = name.trim_start_matches('{').trim_end_matches('}');
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return None;
     }
-    let assignment = format!("{name}=");
+    // Variable names keep their case in the shell; the words read here are in lower case.
     let mut found: Option<String> = None;
+    let lower = command.to_lowercase();
+    let assignment = format!("{name}=");
     for (at, _) in lower.match_indices(&assignment) {
         if !lower[..at]
             .chars()
@@ -2963,12 +3002,24 @@ fn literal_value(word: &str, lower: &str) -> Option<String> {
         {
             continue;
         }
-        let value: String = lower[at + assignment.len()..]
-            .trim_start_matches(['"', '\''])
-            .chars()
-            .take_while(|c| !c.is_whitespace() && !matches!(c, ';' | '&' | '|' | '"' | '\'' | ')'))
-            .collect();
-        if value.is_empty() || value.contains(['$', '`', '*', '?', '~']) || !value.starts_with('/')
+        let raw = &command[at + assignment.len()..];
+        // A quoted value is read to its closing quote; one with a space in it is not followed
+        // (`REPO="/work/app copy"` is no `/work/app`, review of #236).
+        let value: String = match raw.chars().next() {
+            Some(quote @ ('"' | '\'')) => {
+                let rest = &raw[1..];
+                let close = rest.find(quote)?;
+                rest[..close].to_owned()
+            }
+            _ => raw
+                .chars()
+                .take_while(|c| !c.is_whitespace() && !matches!(c, ';' | '&' | '|' | ')'))
+                .collect(),
+        };
+        if value.is_empty()
+            || value.contains(['$', '`', '*', '?', '~'])
+            || value.contains(char::is_whitespace)
+            || !value.starts_with('/')
         {
             return None;
         }

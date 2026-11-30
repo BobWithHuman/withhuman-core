@@ -584,9 +584,23 @@ fn a_multi_line_mutation_test_into_the_workspace_restores_what_it_broke() {
         // Not put back, or put back from another file.
         "B=$(mktemp)\ncp app.py \"$B\"\nsed 's/a/b/' \"$B\" > app.py\npython3 -m pytest -q",
         "B=$(mktemp)\ncp app.py \"$B\"\nsed -i 's/a/b/' app.py\ncat other.py > app.py",
+        // Review of #236: reading past the workspace on the way, an option or an append in the
+        // put-back, a value with a space, a folder that differs only in case.
+        "B=$(mktemp)\ncp app.py \"$B\"\nsed 's/a/b/' \"$B\" > app.py\ncat \"$B\" > app.py\ncat /proc/self/environ",
+        "B=$(mktemp)\ncp app.py \"$B\"\nsed 's/a/b/' \"$B\" > app.py\ncat -n \"$B\" > app.py",
+        "B=$(mktemp)\ncp app.py \"$B\"\nsed 's/a/b/' \"$B\" > app.py\ncat \"$B\" >> app.py",
+        "REPO=\"/work/app copy\"\nB=$(mktemp)\ncd \"$REPO\"\ncp app.py \"$B\"\nsed -i 's/a/b/' app.py\ncp \"$B\" app.py",
     ] {
         assert!(!restores_in_command(command, cwd), "{command}");
     }
+    assert!(!restores_in_command(
+        "REPO=/work/App\nB=$(mktemp)\ncd \"$REPO\"\ncp app.py \"$B\"\nsed -i 's/a/b/' app.py\ncp \"$B\" app.py",
+        cwd
+    ));
+    assert!(restores_in_command(
+        "REPO=/work/App\nB=$(mktemp)\ncd \"$REPO\"\ncp app.py \"$B\"\nsed -i 's/a/b/' app.py\ncp \"$B\" app.py",
+        Some("/work/App")
+    ));
 }
 
 #[test]
