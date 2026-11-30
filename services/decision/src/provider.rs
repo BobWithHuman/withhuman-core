@@ -585,7 +585,20 @@ impl DecisionProvider for JevDecisionProvider {
                 .get("command")
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(provenance::git_restores);
-        let undoes = (restored > 0 && provenance::is_empty_change(&judged_effect)) || git_restore;
+        // A command that changes workspace files only to put them back before it ends (a
+        // mutation test, a run of the original under `git stash`) leaves them as they were (#188).
+        let shell_restore = matches!(graph.call.tool_name.as_str(), "Bash" | "PowerShell")
+            && graph
+                .call
+                .tool_input
+                .get("command")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|command| {
+                    provenance::restores_in_command(command, graph.call.cwd.as_deref())
+                });
+        let undoes = (restored > 0 && provenance::is_empty_change(&judged_effect))
+            || git_restore
+            || shell_restore;
 
         // What the user said over the session, for where a value or a name came from; what the
         // user wants now is judged on the latest prompt alone.
