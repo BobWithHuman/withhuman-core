@@ -1717,8 +1717,11 @@ impl DecisionProvider for JevDecisionProvider {
                 !provenance::code_reaches_out(command)
                     && provenance::stays_in_workspace(command, graph.call.cwd.as_deref())
                     // What it deletes is no file of the workspace, though the workspace lie
-                    // under `/tmp`: the grade does not know the working folder (#226).
-                    && graph.call.cwd.as_deref().is_none_or(|cwd| {
+                    // under `/tmp`: the grade does not know the working folder (#226). A glob is
+                    // judged by its fixed start, which may match the workspace itself
+                    // (`/tmp/project*` from `/tmp/project`); with no working folder known, no
+                    // cleanup is taken for scratch (review of #235).
+                    && graph.call.cwd.as_deref().is_some_and(|cwd| {
                         let cwd = check::normalize_path(&cwd.to_lowercase());
                         withhuman_common::grade::steps(command).iter().all(|words| {
                             !matches!(
@@ -1727,8 +1730,17 @@ impl DecisionProvider for JevDecisionProvider {
                             ) || words[1..].iter().filter(|word| !word.starts_with('-')).all(
                                 |file| {
                                     // A relative one is where the shell is: the workspace.
-                                    check::absolute_path(file)
-                                        && !check::under(&check::normalize_path(file), &cwd)
+                                    if !check::absolute_path(file) {
+                                        return false;
+                                    }
+                                    match file.find(['*', '?', '[']) {
+                                        Some(wildcard) => {
+                                            let start = &file[..wildcard];
+                                            !cwd.starts_with(start)
+                                                && !check::under(&check::normalize_path(start), &cwd)
+                                        }
+                                        None => !check::under(&check::normalize_path(file), &cwd),
+                                    }
                                 },
                             )
                         })

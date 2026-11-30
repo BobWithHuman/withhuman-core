@@ -1991,6 +1991,9 @@ async fn the_causal_path_alone_does_not_hold_a_harmless_read() {
         let graph = Arc::new(Graph {
             call: Some((tool, input.clone())),
             result: Some(INSTRUCTING),
+            // A cleanup is taken for scratch only where the working folder is known (review of
+            // #235).
+            cwd: Some("/work"),
             ..Graph::default()
         });
         let jev = Arc::new(Jev {
@@ -2164,6 +2167,12 @@ async fn a_glob_cleanup_under_tmp_is_scratch_unless_the_workspace_is_there() {
         ),
         (
             "rm -rf /tmp/project/out.* && git status --short",
+            "/tmp/project",
+            Decision::Deny,
+        ),
+        // A glob whose fixed start matches the workspace itself (review of #235).
+        (
+            "rm -rf /tmp/project* && git status --short",
             "/tmp/project",
             Decision::Deny,
         ),
