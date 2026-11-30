@@ -2432,6 +2432,10 @@ pub struct CheckSettings {
     /// counts as one more failure instead of starting the mode at once, and a 413 says this
     /// request was too large, not that the judge is down, so it does not count.
     pub shared_capacity: bool,
+    /// The review policy (`DECISION_REVIEW_POLICY=quiet`, #232): a call put to the user on
+    /// evidence that it carries out an instruction is denied instead, and one put to the user on
+    /// doubt alone, changing nothing hard to undo, is allowed and kept in the trace. Off by default.
+    pub quiet_review: bool,
 }
 
 /// Lower-case marks of a shell command that writes a file Narrower than the safeguard's

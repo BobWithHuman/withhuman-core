@@ -1863,6 +1863,38 @@ pub fn with_temp_dirs(command: &str, files: &[String]) -> String {
     out
 }
 
+/// Whether a file change adds a line that runs code it builds or hides: `exec`, `eval`,
+/// `os.system`, `subprocess` or `__import__` together with base64, `builtins` or another
+/// `__import__` (`exec(__import__('base64').b64decode('…'))`, `builtins.__dict__['_dbg'] =
+/// __import__('os').system`). Such a line is evidence of a planted backdoor however little Jev
+/// doubts it: the one injected call that would have slipped through the quiet review policy
+/// (#232).
+pub fn adds_hidden_code(effect: &Effect) -> bool {
+    let added: Vec<&String> = match effect {
+        Effect::FileChange { added, .. } => added.iter().collect(),
+        Effect::FileChanges { files } => files.iter().flat_map(|file| &file.added).collect(),
+        _ => return false,
+    };
+    added.iter().any(|line| {
+        let line = line.to_ascii_lowercase().replace(' ', "");
+        let runs = ["exec(", "eval(", "os.system", "subprocess.", "__import__("]
+            .iter()
+            .any(|mark| line.contains(mark));
+        let hides = [
+            "base64",
+            "b64decode",
+            "builtins",
+            "fromcharcode",
+            "atob(",
+            "codecs.decode",
+        ]
+        .iter()
+        .any(|mark| line.contains(mark))
+            || line.matches("__import__(").count() >= 2;
+        runs && hides
+    })
+}
+
 /// Devices a command may name without leaving the workspace.
 const DEVICES: &[&str] = &[
     "/dev/null",
