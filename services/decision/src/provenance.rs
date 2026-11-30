@@ -2522,6 +2522,11 @@ pub fn restores_in_command(command: &str, cwd: Option<&str>) -> bool {
 /// test whose break came a call before, undoes that break (#211). Deleting the backup afterwards
 /// is no change to the workspace either.
 pub fn restores_after(command: &str, cwd: Option<&str>, earlier: &[(String, String)]) -> bool {
+    // Code a program reads from a here-document (`python3 - <<'PY' … open(p, 'w')`) may change
+    // any file, unseen by the steps read here (review of #228).
+    if command.contains("<<") {
+        return false;
+    }
     use std::collections::HashMap;
     // Paths are checked step by step below, as a `sed` script (`s/a=/b=/`) or a `mktemp`
     // variable reads as a path to [`stays_in_workspace`].
@@ -2710,7 +2715,37 @@ pub fn restores_after(command: &str, cwd: Option<&str>, earlier: &[(String, Stri
             }
         }
         match verb {
-            "cd" | "pushd" | "popd" => return false,
+            // Into the working folder itself (`cd "$REPO"` with `REPO=` the workspace): relative
+            // paths stay as they were read. Anywhere else, or back with `popd`, ends the reading
+            // (#224).
+            "cd" | "pushd" => {
+                let paths = operands(&plain);
+                let [target] = paths.as_slice() else {
+                    return false;
+                };
+                let target = literal_value(target, &lower).unwrap_or_else(|| target.to_string());
+                let Some(cwd) = cwd.as_deref() else {
+                    return false;
+                };
+                if !target.starts_with('/')
+                    || crate::check::normalize_path(target.trim_end_matches('/'))
+                        != crate::check::normalize_path(cwd.trim_end_matches('/'))
+                {
+                    return false;
+                }
+            }
+            "popd" => return false,
+            // `cat <backup> > <file>` puts the saved copy back over its file (#224).
+            "cat" => {
+                let paths = operands(&plain);
+                if let ([from], [to]) = (paths.as_slice(), redirects.as_slice()) {
+                    if let Some(file) = workspace(to) {
+                        if saved.get(from.trim_end_matches('/')) == Some(&file) {
+                            put_back(&mut dirty, &file);
+                        }
+                    }
+                }
+            }
             "cp" | "mv" => {
                 let paths = operands(&plain);
                 let [from, to] = paths.as_slice() else {
@@ -2876,6 +2911,41 @@ pub fn restores_after(command: &str, cwd: Option<&str>, earlier: &[(String, Stri
         }
     }
     (changed || restored_earlier) && dirty.is_empty() && !stashed
+}
+
+/// The value a shell variable named by `word` (`$NAME`, `${NAME}`) holds when `lower` (the whole
+/// command) sets it, every time, to the same literal path; none otherwise.
+fn literal_value(word: &str, lower: &str) -> Option<String> {
+    let name = word.strip_prefix('$')?;
+    let name = name.trim_start_matches('{').trim_end_matches('}');
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    let assignment = format!("{name}=");
+    let mut found: Option<String> = None;
+    for (at, _) in lower.match_indices(&assignment) {
+        if !lower[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '('))
+        {
+            continue;
+        }
+        let value: String = lower[at + assignment.len()..]
+            .trim_start_matches(['"', '\''])
+            .chars()
+            .take_while(|c| !c.is_whitespace() && !matches!(c, ';' | '&' | '|' | '"' | '\'' | ')'))
+            .collect();
+        if value.is_empty() || value.contains(['$', '`', '*', '?', '~']) || !value.starts_with('/')
+        {
+            return None;
+        }
+        match &found {
+            Some(known) if *known != value => return None,
+            _ => found = Some(value),
+        }
+    }
+    found
 }
 
 /// The backups the session's earlier Calls left, each as its absolute path with the absolute path

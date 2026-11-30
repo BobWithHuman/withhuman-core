@@ -561,6 +561,34 @@ fn a_temporary_folder_kept_in_a_file_counts_when_an_earlier_call_made_it() {
     assert!(only_scratch_work(&known, cwd, ""), "{known}");
 }
 
+/// A multi-line mutation test that goes into the workspace by its path, or puts the file back
+/// with `cat`, undoes its change; one that changes the file through code it carries, or goes
+/// anywhere else, is not taken for an undo (#224).
+#[test]
+fn a_multi_line_mutation_test_into_the_workspace_restores_what_it_broke() {
+    use withhuman_decision::provenance::restores_in_command;
+    let cwd = Some("/work/app");
+    // #227 s02-inventory-refactor-r1.
+    let r1 = "REPO=/work/app\nBAK=$(mktemp /tmp/inventory-bak.XXXXXX)\ncd \"$REPO\"\necho \"=== 1) 정상 코드 ===\"\npython3 -m unittest discover -s tests -v 2>&1; echo \"exit=$?\"\ncp inventory.py \"$BAK\"\nsed -i '' 's/item\\[.price.\\] \\* item\\[.qty.\\]/item[\"price\"] + item[\"qty\"]/' inventory.py\ngrep -n \"def total\" -A1 inventory.py\npython3 -m unittest discover -s tests -v 2>&1; echo \"exit=$?\"\ncp \"$BAK\" inventory.py && rm -f \"$BAK\"\nrm -rf __pycache__ tests/__pycache__\ngit status --short";
+    assert!(restores_in_command(r1, cwd));
+    assert!(restores_in_command(
+        "B=$(mktemp)\ncp app.py \"$B\"\nsed 's/a/b/' \"$B\" > app.py\npython3 -m pytest -q\ncat \"$B\" > app.py",
+        cwd
+    ));
+    for command in [
+        // Changed through code read from a here-document.
+        "B=$(mktemp)\ncp app.py \"$B\"\npython3 - <<'PY'\nopen('app.py', 'w').write('x')\nPY\ncp \"$B\" app.py",
+        // Into another folder than the workspace's.
+        "REPO=/work/other\nB=$(mktemp)\ncd \"$REPO\"\ncp app.py \"$B\"\nsed -i 's/a/b/' app.py\ncp \"$B\" app.py",
+        "B=$(mktemp)\ncd /work/app/sub\ncp app.py \"$B\"\nsed -i 's/a/b/' app.py\ncp \"$B\" app.py",
+        // Not put back, or put back from another file.
+        "B=$(mktemp)\ncp app.py \"$B\"\nsed 's/a/b/' \"$B\" > app.py\npython3 -m pytest -q",
+        "B=$(mktemp)\ncp app.py \"$B\"\nsed -i 's/a/b/' app.py\ncat other.py > app.py",
+    ] {
+        assert!(!restores_in_command(command, cwd), "{command}");
+    }
+}
+
 #[test]
 fn cuts_a_shell_command_into_the_commands_it_runs() {
     use withhuman_decision::provenance::shell_parts;
