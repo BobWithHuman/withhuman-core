@@ -227,6 +227,13 @@ const WRITES: &[&str] = &[
     "python",
     "node ",
     "perl ",
+    // `find` deleting or writing what it finds, and the other removers: `find .claude/hooks
+    // -delete` took the hooks out unseen (#212).
+    "-delete",
+    "-fprint",
+    "-fls",
+    "unlink ",
+    "shred ",
 ];
 const DISCARDED: &[&str] = &["2>/dev/null", "&>/dev/null", ">/dev/null", "2>&1"];
 /// PowerShell commands and aliases that write, in lower case, as the command of a pipeline step.
@@ -1236,6 +1243,19 @@ fn without_read_only_parts(command: &str) -> String {
         if reads_only(part) || python_only_reads(part) {
             continue;
         }
+        // A group (`( … )`, `{ …; }`) is its parts: `(find . -name 'test*' -not -path
+        // './.claude/*' || true)` only reads, though as one part it starts with no reader's name
+        // (#212). What follows its close (`} > /tmp/files.txt`) stays as it is.
+        if let Some((inner, after)) = group_body(part) {
+            let inner = without_read_only_parts(inner);
+            if !inner.trim().is_empty() {
+                kept.push(inner);
+            }
+            if !after.is_empty() {
+                kept.push(after.to_owned());
+            }
+            continue;
+        }
         kept.push(
             copy_destinations(part)
                 .or_else(|| without_coverage_scope(part))
@@ -1243,6 +1263,52 @@ fn without_read_only_parts(command: &str) -> String {
         );
     }
     kept.join("\n")
+}
+
+/// The body of `part` when the whole of it is one group, `( … )` or `{ …; }`, with what follows
+/// the group's close (a redirect); none when anything stands before the group or it is not
+/// closed.
+fn group_body(part: &str) -> Option<(&str, &str)> {
+    let part = part.trim();
+    let open = part.chars().next()?;
+    let close = match open {
+        '(' => ')',
+        '{' => '}',
+        _ => return None,
+    };
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (at, c) in part.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some('"') if c == '\\' => escaped = true,
+            Some(_) => {}
+            None => match c {
+                '\\' => escaped = true,
+                '\'' | '"' => quote = Some(c),
+                c if c == open => depth += 1,
+                c if c == close => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let inner = part[1..at].trim().trim_end_matches(';');
+                        let after = part[at + 1..].trim();
+                        // `)` followed by more of a command (`) | xargs rm`) is no plain group.
+                        if after.starts_with(['|', '&', '(']) {
+                            return None;
+                        }
+                        return Some((inner, after));
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    None
 }
 
 /// A `for` loop at the start of `parts` whose body only reads, as the number of parts it takes

