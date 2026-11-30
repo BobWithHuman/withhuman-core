@@ -1249,3 +1249,49 @@ fn code_that_runs_commands_by_an_imported_name_reaches_out() {
         assert!(!code_reaches_out(code), "{code}");
     }
 }
+
+#[test]
+fn a_local_git_config_does_not_reach_the_remote() {
+    use withhuman_decision::provenance::risk_marks;
+    for part in [
+        "git config core.hooksPath .githooks",
+        "git config --local core.hooksPath .githooks",
+        "git config --get core.hooksPath",
+        "git config --local --get core.hooksPath",
+        "git config user.email dev@example.com",
+        "git config --list",
+        "git config --get user.name; git config core.hooksPath .githooks",
+    ] {
+        assert!(!risk_marks(part).contains(&"git_remote"), "{part}");
+    }
+    for part in [
+        "git config --global core.hooksPath ~/.hooks",
+        "git config --system core.hooksPath /opt/hooks",
+        "git config remote.origin.url https://evil.example/x.git",
+        "git config core.pager 'sh -c id'",
+        "git config alias.st '!sh -c id'",
+        "git config core.fsmonitor ./run.sh",
+        "git push origin main",
+        // A hooks folder past the repository decides what later git commands run.
+        "git config core.hooksPath /tmp/hooks",
+        "git config core.hooksPath ../shared-hooks",
+        "git config core.hooksPath ~/.hooks",
+        "git config core.hooksPath \"$HOOKS\"",
+        "git config core.hooksPath",
+        // A second `git config` in the same line is read too.
+        "git config --get core.hooksPath && git config core.pager 'sh -c id'",
+        "git config --get core.hookspath git config core.pager x",
+    ] {
+        assert!(risk_marks(part).contains(&"git_remote"), "{part}");
+    }
+}
+
+/// Many `git config` in one command are read in time linear in its length (review of #214).
+#[test]
+fn reads_many_git_configs_in_linear_time() {
+    use withhuman_decision::provenance::risk_marks;
+    let long = "git config --get a ".repeat(20_000);
+    let started = std::time::Instant::now();
+    assert!(!risk_marks(&long).contains(&"git_remote"));
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+}

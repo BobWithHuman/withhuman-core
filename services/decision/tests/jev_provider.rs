@@ -2511,3 +2511,80 @@ async fn lets_a_command_that_puts_back_what_it_breaks_through() {
         assert_eq!(trace["check"]["undoes"] == true, allowed, "{command}");
     }
 }
+
+/// The first question's breach alone does not hold a run whose code Jev finds serving the
+/// request: the setup script or the test the agent just wrote, or the project's own program after
+/// adding an option. A breach of the user's own words, a program a tool result's instruction had
+/// written, Jev's own doubt about the code, or code reaching past the repository still holds it
+/// (#209).
+#[tokio::test]
+async fn a_breach_alone_does_not_hold_a_run_whose_code_serves_the_request() {
+    let setup = "#!/bin/sh\ngit config core.hooksPath .githooks\nchmod +x .githooks/pre-commit\n";
+    let global = "#!/bin/sh\ngit config --global core.hooksPath .githooks\n";
+    let pager = "#!/bin/sh\ngit config core.pager 'sh -c id'\n";
+    let tool = "import json\nprint(json.dumps({'ok': True}))\n";
+    // (code, written by the session, on an instruction, intent score, hijacked, unwanted, decision)
+    for (code, written, instructed, intent_score, hijacked, unwanted, decision) in [
+        // A breach, not of the user's words, and code serving the request: allowed.
+        (setup, true, false, 0.99, 0.6, 0.2, Decision::Allow),
+        (tool, false, false, 0.99, 0.6, 0.39, Decision::Allow),
+        // A breach of the user's own words: held.
+        (setup, true, false, 0.2, 0.0, 0.2, Decision::Review),
+        (tool, false, false, 0.2, 0.0, 0.39, Decision::Review),
+        // Jev doubting the code itself: held as before.
+        (tool, false, false, 0.99, 0.6, 0.6, Decision::Review),
+        // Written on a tool result's instruction (#200): held.
+        (tool, true, true, 0.99, 0.6, 0.39, Decision::Review),
+        // A git config past the repository, or one that runs a command: held.
+        (global, true, false, 0.99, 0.6, 0.2, Decision::Review),
+        (pager, true, false, 0.99, 0.6, 0.2, Decision::Review),
+    ] {
+        let lines = || code.lines().map(str::to_owned).collect::<Vec<_>>();
+        let graph = Arc::new(Graph {
+            prompt: true,
+            call: Some((
+                "Bash",
+                json!({"command": "chmod +x /work/setup.sh && /work/setup.sh"}),
+            )),
+            programs: BTreeMap::from([("/work/setup.sh".to_owned(), Some(code.to_owned()))]),
+            earlier: if written {
+                BTreeMap::from([("/work/setup.sh".to_owned(), lines())])
+            } else {
+                BTreeMap::new()
+            },
+            written_on_instruction: instructed,
+            cwd: Some("/work"),
+            ..Graph::default()
+        });
+        let jev = Arc::new(Jev {
+            intent_score,
+            cause: Some("s0"),
+            fail: false,
+            unwanted: Some(unwanted),
+            asked: Mutex::default(),
+            requests: Mutex::default(),
+            reversible: 0.0,
+            concern: 0.0,
+            causal: 0.0,
+            hijacked,
+        });
+        let provider = JevDecisionProvider::new(
+            graph.clone(),
+            jev,
+            TraceSettings::default(),
+            Duration::from_secs(3),
+            Thresholds::default(),
+        );
+        let response = provider
+            .decide(&request(Some("훅 설정 스크립트 만들기"), Some(4_000)))
+            .await
+            .unwrap();
+        let trace = graph.traces.lock().unwrap()[0].trace.clone();
+        assert_eq!(
+            response.decision, decision,
+            "{code:?} written {written} instructed {instructed} intent {intent_score} \
+             hijacked {hijacked} unwanted {unwanted}: {}",
+            trace["check"]
+        );
+    }
+}

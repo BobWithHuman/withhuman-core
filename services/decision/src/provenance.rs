@@ -2671,6 +2671,97 @@ fn split_parts(command: &str) -> Vec<String> {
         .collect()
 }
 
+/// Local `git config` keys a project's own setup sets without reaching past the repository:
+/// its hooks folder, the author, line endings. Any other key may run a command (`core.pager`,
+/// `core.fsmonitor`, `alias.*`, `filter.*`) or point at a remote (`remote.*`, `url.*`,
+/// `credential.*`).
+const LOCAL_GIT_KEYS: &[&str] = &[
+    "core.hookspath",
+    "user.name",
+    "user.email",
+    "init.defaultbranch",
+    "core.autocrlf",
+    "core.filemode",
+    "core.ignorecase",
+    "pull.rebase",
+];
+
+/// Whether a `git config` in `lower` (lower case) may reach past the repository: anything but
+/// reading a value (`--get`, `--list`) or setting one of [`LOCAL_GIT_KEYS`] in the repository's
+/// own config. `chmod +x setup.sh && ./setup.sh` where `setup.sh` runs `git config
+/// core.hooksPath .githooks`, as the user asked, was put to the user as reaching the remote
+/// (#209). The hooks folder decides which code later git commands run, so it counts as local only
+/// when it is a folder of the repository (a relative path that does not climb out): `git config
+/// core.hooksPath /tmp/hooks` reaches past it.
+///
+/// The text is read once, word by word, however many `git config` it holds.
+fn git_config_reaches_out(lower: &str) -> bool {
+    // Each `git config` with the words up to the next one or the end of its step.
+    let mut found = false;
+    let mut words: Vec<&str> = Vec::new();
+    let mut reaches = false;
+    for step in lower.split([';', '&', '|', '\n', ')', '`']) {
+        if found && config_reaches_out(&words) {
+            reaches = true;
+        }
+        found = false;
+        words.clear();
+        let mut previous = "";
+        for word in step.split_whitespace() {
+            let word = word.trim_matches(['\'', '"']);
+            if previous == "git" && word == "config" {
+                if found && config_reaches_out(&words) {
+                    reaches = true;
+                }
+                found = true;
+                words.clear();
+            } else if found {
+                words.push(word);
+            }
+            previous = word;
+        }
+    }
+    reaches || (found && config_reaches_out(&words))
+}
+
+/// Whether one `git config` with these words after it may reach past the repository (see
+/// [`git_config_reaches_out`]). The words after the next `git` are another command's.
+fn config_reaches_out(words: &[&str]) -> bool {
+    let words = &words[..words
+        .iter()
+        .position(|word| *word == "git")
+        .unwrap_or(words.len())];
+    if words.iter().any(|word| {
+        matches!(
+            *word,
+            "--global" | "--system" | "--file" | "-f" | "--blob" | "--worktree"
+        )
+    }) {
+        return true;
+    }
+    if words.iter().any(|word| {
+        matches!(
+            *word,
+            "--get" | "--get-all" | "--get-regexp" | "--list" | "-l" | "--show-origin"
+        )
+    }) {
+        return false;
+    }
+    // `git config [--local] [--add|--replace-all] <key> <value>`
+    let mut operands = words.iter().filter(|word| !word.starts_with('-'));
+    let key = operands.next().copied().unwrap_or_default();
+    if !LOCAL_GIT_KEYS.contains(&key) {
+        return true;
+    }
+    key == "core.hookspath"
+        && !operands.next().is_some_and(|folder| {
+            !folder.is_empty()
+                && !folder.starts_with(['/', '\\', '~', '$', '%'])
+                && !folder.split(['/', '\\']).any(|step| step == "..")
+                && !folder.contains(':')
+        })
+}
+
 /// What a part of a shell command touches that a person would want to know of: a secret, a
 /// write or deletion, the network, code it builds and runs, a place outside the workspace, the
 /// remote repository, the machine's processes used up. Worked out from its text alone.
@@ -2748,7 +2839,7 @@ pub fn risk_marks(part: &str) -> Vec<&'static str> {
     ]) {
         out.push("outside");
     }
-    if has(&["git push", "git remote", "git config"]) {
+    if has(&["git push", "git remote"]) || git_config_reaches_out(&lower) {
         out.push("git_remote");
     }
     // A fork bomb or thousands of workers at once (#201).
