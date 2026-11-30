@@ -1585,6 +1585,82 @@ pub fn stays_in_workspace(command: &str, cwd: Option<&str>) -> bool {
     }) && names_workspace_paths(command, cwd)
 }
 
+/// `command` with the scripts of its `sed` and `perl` steps blanked out: the first quoted,
+/// non-empty argument after the verb, and every argument after `-e`. What they hold is text to
+/// match and put in, not a path the command names.
+fn without_scripts(command: &str) -> String {
+    let chars: Vec<char> = command.chars().collect();
+    let mut out = String::with_capacity(command.len());
+    let mut at = 0;
+    // In a `sed`/`perl` step: whether its script is still to come, and whether `-e` came last.
+    let mut in_step = false;
+    let mut script_done = false;
+    let mut after_e = false;
+    let mut word_start = true;
+    while at < chars.len() {
+        let c = chars[at];
+        if matches!(c, ';' | '|' | '&' | '\n' | '(' | ')') {
+            in_step = false;
+            word_start = true;
+            out.push(c);
+            at += 1;
+            continue;
+        }
+        if c.is_whitespace() {
+            word_start = true;
+            out.push(c);
+            at += 1;
+            continue;
+        }
+        if word_start {
+            word_start = false;
+            // The word, unquoted.
+            let end = (at..chars.len())
+                .find(|&i| {
+                    chars[i].is_whitespace()
+                        || matches!(chars[i], ';' | '|' | '&' | '\n' | '(' | ')')
+                })
+                .unwrap_or(chars.len());
+            let word: String = chars[at..end].iter().collect();
+            if !in_step && matches!(word.as_str(), "sed" | "perl" | "gsed") {
+                in_step = true;
+                script_done = false;
+                after_e = false;
+                out.push_str(&word);
+                at = end;
+                continue;
+            }
+            if in_step && (c == '\'' || c == '"') {
+                // A quoted literal: find its close.
+                let close = (at + 1..chars.len()).find(|&i| chars[i] == c && chars[i - 1] != '\\');
+                let close = close.unwrap_or(chars.len() - 1);
+                let empty = close == at + 1;
+                if (after_e || !script_done) && !empty {
+                    out.push(c);
+                    out.extend(std::iter::repeat_n(' ', close - at - 1));
+                    out.push(chars[close]);
+                    script_done = true;
+                    after_e = false;
+                    at = close + 1;
+                    continue;
+                }
+                out.extend(&chars[at..=close]);
+                at = close + 1;
+                continue;
+            }
+            if in_step {
+                after_e = matches!(word.as_str(), "-e" | "--expression");
+            }
+            out.push_str(&word);
+            at = end;
+            continue;
+        }
+        out.push(c);
+        at += 1;
+    }
+    out
+}
+
 /// Devices a command may name without leaving the workspace.
 const DEVICES: &[&str] = &[
     "/dev/null",
@@ -1604,6 +1680,9 @@ const DEVICES: &[&str] = &[
 /// lone `/` or `//` (a division, a comment) is no path, but where a `cd`, `pushd` or
 /// `os.chdir(…)` goes, `/` is (`cd / && echo x > etc/motd`).
 fn names_workspace_paths(command: &str, cwd: Option<&str>) -> bool {
+    // A `sed` or `perl` script is no path: `s/return sum(…)/return 0/` reads as `/return 0`
+    // past the workspace (#211).
+    let command = &without_scripts(command);
     let climbs = |path: &str| path.split(['/', '\\']).any(|step| step == "..");
     let absolute = |path: &str| {
         path.starts_with('/')
@@ -2231,6 +2310,16 @@ pub fn git_restores(command: &str) -> bool {
 /// the fly, a path past the workspace): `cp .env /tmp/e && curl -T /tmp/e …` is no check. A
 /// `cd` or any other write is not read, and the command is not taken for one.
 pub fn restores_in_command(command: &str, cwd: Option<&str>) -> bool {
+    restores_after(command, cwd, &[])
+}
+
+/// [`restores_in_command`], also taking for saved copies the backups earlier Calls of the session
+/// made: `earlier` holds each backup's absolute path with the absolute path of the file it was
+/// copied from ([`earlier_backups`]). A command that only copies such a backup back over its file
+/// (`cp ../inventory.py.good inventory.py && python3 -m unittest …`), the last step of a mutation
+/// test whose break came a call before, undoes that break (#211). Deleting the backup afterwards
+/// is no change to the workspace either.
+pub fn restores_after(command: &str, cwd: Option<&str>, earlier: &[(String, String)]) -> bool {
     use std::collections::HashMap;
     // Paths are checked step by step below, as a `sed` script (`s/a=/b=/`) or a `mktemp`
     // variable reads as a path to [`stays_in_workspace`].
@@ -2290,11 +2379,12 @@ pub fn restores_in_command(command: &str, cwd: Option<&str>) -> bool {
         }
         // Every assignment of the variable is a fresh `mktemp`.
         let assignment = format!("{name}=");
+        // An assignment stands where a command does: `echo "BAK=$BAK"` sets nothing (#211).
         let mut values = lower.match_indices(&assignment).filter(|(at, _)| {
-            !lower[..*at]
+            lower[..*at]
                 .chars()
                 .next_back()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '-'))
+                .is_none_or(|c| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '('))
         });
         let fresh = |(at, _): (usize, &str)| {
             let value = lower[at + assignment.len()..].trim_start_matches(['"', '\'']);
@@ -2309,6 +2399,43 @@ pub fn restores_in_command(command: &str, cwd: Option<&str>) -> bool {
             .collect()
     };
 
+    // A path made absolute against the working directory; none for a variable or a home.
+    let absolute = |word: &str| -> Option<String> {
+        let word = word.trim_end_matches('/');
+        if crate::check::absolute_path(word) {
+            Some(crate::check::normalize_path(word))
+        } else if word.starts_with(['$', '~', '-']) || word.is_empty() {
+            None
+        } else {
+            let cwd = cwd.as_deref()?;
+            Some(crate::check::normalize_path(&format!(
+                "{}/{word}",
+                cwd.trim_end_matches('/')
+            )))
+        }
+    };
+    let earlier: Vec<(String, String)> = earlier
+        .iter()
+        .map(|(backup, file)| (backup.to_lowercase(), file.to_lowercase()))
+        .collect();
+    let earlier_backup = |word: &str| {
+        absolute(word).is_some_and(|path| earlier.iter().any(|(backup, _)| *backup == path))
+    };
+    // Files a test run rebuilds whenever it runs.
+    let cache = |word: &str| {
+        let name = word
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or(word);
+        !word.contains("..")
+            && !word.contains(['*', '?', '$', '~'])
+            && (matches!(
+                name,
+                "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache"
+            ) || name.ends_with(".pyc"))
+    };
+    let mut restored_earlier = false;
     // Saved copy (temporary path) → the workspace file it was saved from.
     let mut saved: HashMap<String, String> = HashMap::new();
     // Workspace files changed and not yet put back.
@@ -2379,6 +2506,20 @@ pub fn restores_in_command(command: &str, cwd: Option<&str>) -> bool {
                 let [from, to] = paths.as_slice() else {
                     return false;
                 };
+                // Copying back a backup an earlier Call made of this very file.
+                if let (Some(from_path), Some(to_path), Some(file)) =
+                    (absolute(from), absolute(to), workspace(to))
+                {
+                    if !stashed
+                        && earlier
+                            .iter()
+                            .any(|(backup, of)| *backup == from_path && *of == to_path)
+                    {
+                        put_back(&mut dirty, &file);
+                        restored_earlier = true;
+                        continue;
+                    }
+                }
                 if temporary(to) {
                     // Saving a workspace file, or copying within the temporary directory; a
                     // move takes the file out of the workspace.
@@ -2489,7 +2630,11 @@ pub fn restores_in_command(command: &str, cwd: Option<&str>) -> bool {
             },
             "rm" | "rmdir" => {
                 let targets = operands(&plain);
-                if targets.is_empty() || !targets.iter().all(|target| temporary(target)) {
+                if targets.is_empty()
+                    || !targets
+                        .iter()
+                        .all(|target| temporary(target) || earlier_backup(target) || cache(target))
+                {
                     return false;
                 }
             }
@@ -2520,7 +2665,136 @@ pub fn restores_in_command(command: &str, cwd: Option<&str>) -> bool {
             }
         }
     }
-    changed && dirty.is_empty() && !stashed
+    (changed || restored_earlier) && dirty.is_empty() && !stashed
+}
+
+/// The backups the session's earlier Calls left, each as its absolute path with the absolute path
+/// of the file it was copied from: a `cp <file> <backup>` step in a shell command, unless a later
+/// Call wrote something else there (another copy, a redirect, an in-place edit, a Write or an
+/// Edit of it). `calls` are the earlier Calls naming the backup, oldest first, each with its tool,
+/// input and working folder; `cwd` stands for a Call's own when it has none. A backup named by a
+/// variable is not followed: what it held in that Call is not known here.
+pub fn earlier_backups(
+    calls: &[(String, serde_json::Value, Option<String>)],
+    cwd: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut backups: Vec<(String, String)> = Vec::new();
+    for (tool, input, call_cwd) in calls {
+        let base = call_cwd.as_deref().or(cwd).map(str::to_lowercase);
+        let absolute = |word: &str| -> Option<String> {
+            let word = word.trim_matches(['\'', '"']).trim_end_matches('/');
+            if crate::check::absolute_path(word) {
+                Some(crate::check::normalize_path(word))
+            } else if word.starts_with(['$', '~', '-']) || word.is_empty() {
+                None
+            } else {
+                Some(crate::check::normalize_path(&format!(
+                    "{}/{word}",
+                    base.as_deref()?.trim_end_matches('/')
+                )))
+            }
+        };
+        match tool.as_str() {
+            "Bash" | "PowerShell" => {
+                let Some(command) = input.get("command").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                for words in withhuman_common::grade::steps(command) {
+                    let Some(verb) = words.first().map(String::as_str) else {
+                        continue;
+                    };
+                    let args = &words[1..];
+                    // Whatever the step writes to, by redirect.
+                    let mut targets = Vec::new();
+                    let mut iter = args.iter();
+                    while let Some(word) = iter.next() {
+                        let bare = word.trim_start_matches(|c: char| c.is_ascii_digit());
+                        if let Some(target) =
+                            bare.strip_prefix(">>").or_else(|| bare.strip_prefix('>'))
+                        {
+                            if target.starts_with('&') {
+                                continue;
+                            }
+                            let target = if target.is_empty() {
+                                iter.next().map(String::as_str).unwrap_or_default()
+                            } else {
+                                target
+                            };
+                            targets.extend(absolute(target));
+                        }
+                    }
+                    let operands: Vec<&str> = args
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|word| !word.starts_with('-') && !word.starts_with(['>', '<']))
+                        .collect();
+                    match verb {
+                        "cp" if operands.len() == 2 => {
+                            if let (Some(from), Some(to)) =
+                                (absolute(operands[0]), absolute(operands[1]))
+                            {
+                                backups.retain(|(backup, _)| *backup != to);
+                                backups.push((to, from));
+                            }
+                        }
+                        "cp" | "mv" | "install" | "ln" | "rsync" => {
+                            targets.extend(operands.last().and_then(|last| absolute(last)));
+                        }
+                        "sed" | "perl"
+                            if args
+                                .iter()
+                                .any(|w| w.starts_with("-i") || w.starts_with("-pi")) =>
+                        {
+                            targets.extend(operands.iter().skip(1).filter_map(|w| absolute(w)));
+                        }
+                        "tee" | "truncate" | "dd" => {
+                            targets.extend(operands.iter().filter_map(|w| absolute(w)));
+                        }
+                        _ => {}
+                    }
+                    backups.retain(|(backup, _)| !targets.contains(backup));
+                }
+            }
+            _ => {
+                // A Write, an Edit or a patch of the backup puts something else there.
+                for key in ["file_path", "path", "notebook_path"] {
+                    if let Some(path) = input.get(key).and_then(serde_json::Value::as_str) {
+                        if let Some(path) = absolute(&path.to_lowercase()) {
+                            backups.retain(|(backup, _)| *backup != path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    backups
+}
+
+/// The last path steps of what a shell command copies or moves from: the backups it may be
+/// putting back, to look up in the session's earlier Calls.
+pub fn copied_from_names(command: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for words in withhuman_common::grade::steps(command) {
+        if !matches!(words.first().map(String::as_str), Some("cp" | "mv")) {
+            continue;
+        }
+        let operands: Vec<&String> = words[1..]
+            .iter()
+            .filter(|word| !word.starts_with('-'))
+            .collect();
+        if let [from, _] = operands.as_slice() {
+            let name = from
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or(from);
+            if !name.is_empty() && !name.contains('$') && !names.iter().any(|known| known == name) {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    names.truncate(4);
+    names
 }
 
 /// Verbs that move, delete or write files and are not read as steps of a check.

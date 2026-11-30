@@ -792,6 +792,44 @@ impl DecisionRepository for PgDecisionRepository {
         Ok(check::made_untouched(&calls, path))
     }
 
+    async fn earlier_calls_naming(
+        &self,
+        session_id: &str,
+        call_order: u64,
+        name: &str,
+    ) -> Result<Vec<crate::repository::EarlierCall>, RepositoryError> {
+        // A name a JSON writer may escape would narrow nothing: none is looked up.
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-+@,=~#%".contains(c))
+        {
+            return Ok(Vec::new());
+        }
+        let client = self.client().await?;
+        let rows = query(
+            &client,
+            EARLIER_WRITERS,
+            &[&session_id, &signed(call_order), &name],
+        )
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|row| {
+                let call = payload(row.get(0));
+                crate::repository::EarlierCall {
+                    tool_name: call
+                        .get("tool_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    input: call.get("tool_input").cloned().unwrap_or(Value::Null),
+                    cwd: row.get::<_, Option<String>>(1),
+                }
+            })
+            .collect())
+    }
+
     async fn written_on_instruction(
         &self,
         session_id: &str,

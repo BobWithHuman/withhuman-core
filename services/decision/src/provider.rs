@@ -587,15 +587,37 @@ impl DecisionProvider for JevDecisionProvider {
                 .is_some_and(provenance::git_restores);
         // A command that changes workspace files only to put them back before it ends (a
         // mutation test, a run of the original under `git stash`) leaves them as they were (#188).
-        let shell_restore = matches!(graph.call.tool_name.as_str(), "Bash" | "PowerShell")
-            && graph
+        // So does one that copies back a backup an earlier Call of the session made of the same
+        // file, the last step of a mutation test whose break came a call before (#211).
+        let restore_command = match graph.call.tool_name.as_str() {
+            "Bash" | "PowerShell" => graph
                 .call
                 .tool_input
                 .get("command")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|command| {
-                    provenance::restores_in_command(command, graph.call.cwd.as_deref())
-                });
+                .and_then(serde_json::Value::as_str),
+            _ => None,
+        };
+        let shell_restore = match restore_command {
+            Some(command) => {
+                let mut earlier = Vec::new();
+                for name in provenance::copied_from_names(command) {
+                    let calls = self
+                        .repository
+                        .earlier_calls_naming(&request.session_id, graph.call.order, &name)
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|call| (call.tool_name, call.input, call.cwd))
+                        .collect::<Vec<_>>();
+                    earlier.extend(provenance::earlier_backups(
+                        &calls,
+                        graph.call.cwd.as_deref(),
+                    ));
+                }
+                provenance::restores_after(command, graph.call.cwd.as_deref(), &earlier)
+            }
+            None => false,
+        };
         let undoes = (restored > 0 && provenance::is_empty_change(&judged_effect))
             || git_restore
             || shell_restore;
