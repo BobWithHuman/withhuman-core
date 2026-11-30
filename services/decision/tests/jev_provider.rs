@@ -1101,7 +1101,7 @@ async fn the_run_reliefs_hold_for_a_script_that_uses_variables() {
 async fn cleaning_up_a_temporary_folder_read_back_from_a_file_is_scratch() {
     use withhuman_decision::EarlierCall;
     let cleanup = "T=$(cat /tmp/claude-backup-eq-dir) && rm -rf \"$T\" /tmp/claude-backup-eq-dir \
-                   && cd /work && git diff && sh -n backup.sh";
+                   && cd /work && git diff --stat";
     let call = |command: &str| EarlierCall {
         tool_name: "Bash".to_owned(),
         input: json!({ "command": command }),

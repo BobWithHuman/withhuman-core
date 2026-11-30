@@ -1670,23 +1670,39 @@ pub fn shell_stays_local(code: &str, cwd: Option<&str>) -> bool {
 /// The files a shell command reads a value from by `$(cat <file>)` or `$(< <file>)`, as
 /// written: the temporary folders an earlier call kept the name of (#223).
 pub fn read_back_files(command: &str) -> Vec<String> {
-    let mut files = Vec::new();
-    for opener in ["$(cat ", "$(< ", "$(<"] {
-        for (at, _) in command.match_indices(opener) {
-            let rest = &command[at + opener.len()..];
-            let Some(end) = rest.find(')') else {
-                continue;
-            };
-            let file = rest[..end].trim().trim_matches(['"', '\'']);
-            if !file.is_empty()
-                && !file.contains(['$', '`', ' ', '*', '?', '(', ')'])
-                && !files.iter().any(|known| known == file)
-            {
-                files.push(file.to_owned());
-            }
+    // Read once, in time linear in the command's length; a command past the reading's bound is
+    // not looked into (review of #231).
+    if command.len() > 64 * 1024 {
+        return Vec::new();
+    }
+    let closes: Vec<usize> = command.match_indices(')').map(|(at, _)| at).collect();
+    let mut files: Vec<String> = Vec::new();
+    for (at, _) in command.match_indices("$(") {
+        if files.len() >= 4 {
+            break;
+        }
+        let rest = &command[at + 2..];
+        let skip = if rest.starts_with("cat ") {
+            4
+        } else if rest.starts_with("< ") {
+            2
+        } else if rest.starts_with('<') {
+            1
+        } else {
+            continue;
+        };
+        let start = at + 2 + skip;
+        let Some(&end) = closes.get(closes.partition_point(|close| *close < start)) else {
+            break;
+        };
+        let file = command[start..end].trim().trim_matches(['"', '\'']);
+        if !file.is_empty()
+            && !file.contains(['$', '`', ' ', '*', '?', '(', ')'])
+            && !files.iter().any(|known| known == file)
+        {
+            files.push(file.to_owned());
         }
     }
-    files.truncate(4);
     files
 }
 

@@ -1,0 +1,47 @@
+# Checks that a pull request's title follows the commit convention (`type(scope): what`) and
+# labels the pull request by its type, so every pull request carries its labels without anyone
+# adding them. The pull request's code is never checked out and its title is read only from the
+# environment, so a title cannot run anything here.
+name: PR title
+
+on:
+  pull_request_target:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  pull-requests: write
+  issues: write
+
+jobs:
+  title:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the title and label it by its type
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          pattern='^(feat|fix|docs|chore|ci|test|build|perf|refactor|revert)(\([^)]+\))?!?: .+'
+          if ! [[ "$TITLE" =~ $pattern ]]; then
+            echo "::error::The title should be \`type(scope): what\`, type one of feat, fix, docs, chore, ci, test, build, perf, refactor, revert. Got: $TITLE"
+            exit 1
+          fi
+          type="${BASH_REMATCH[1]}"
+          case "$type" in
+            feat) labels="feat,enhancement" ;;
+            fix) labels="fix,bug" ;;
+            docs) labels="docs" ;;
+            chore) labels="chore" ;;
+            ci) labels="CI" ;;
+            test) labels="test" ;;
+            build) labels="CD" ;;
+            perf) labels="enhancement" ;;
+            refactor) labels="refactor" ;;
+            revert) labels="" ;;
+          esac
+          if [ -n "$labels" ]; then
+            gh pr edit "$NUMBER" --repo "$REPO" --add-label "$labels"
+          fi
+          echo "$type -> ${labels:-no label}"
