@@ -449,6 +449,81 @@ fn shell_code_using_variables_stays_local_by_what_it_writes() {
     }
 }
 
+/// A temporary folder an earlier call kept the name of in a file counts as one only when that
+/// call made it with `mktemp` and nothing wrote over the file since (#223).
+#[test]
+fn a_temporary_folder_kept_in_a_file_counts_when_an_earlier_call_made_it() {
+    use serde_json::json;
+    use withhuman_decision::provenance::{
+        holds_temp_dir, only_scratch_work, read_back_files, with_temp_dirs,
+    };
+    let cwd = Some("/work/app");
+    let call = |command: &str| {
+        (
+            "Bash".to_owned(),
+            json!({ "command": command }),
+            Some("/work/app".to_owned()),
+        )
+    };
+    let made = call(
+        "T=$(mktemp -d) && echo \"$T\" > /tmp/claude-backup-eq-dir && cp -R /work/app/. \"$T\"",
+    );
+    assert!(holds_temp_dir(
+        std::slice::from_ref(&made),
+        "/tmp/claude-backup-eq-dir",
+        cwd
+    ));
+    assert!(holds_temp_dir(
+        &[call(
+            "printf '%s\\n' /tmp/baseline_abc > /tmp/current_baseline_dir"
+        )],
+        "/tmp/current_baseline_dir",
+        cwd
+    ));
+    // Written over, deleted, or holding the workspace or a value not known: no temporary folder.
+    for later in [
+        "echo /work/app > /tmp/claude-backup-eq-dir",
+        "rm -f /tmp/claude-backup-eq-dir",
+        "cp notes.txt /tmp/claude-backup-eq-dir",
+    ] {
+        assert!(
+            !holds_temp_dir(
+                &[made.clone(), call(later)],
+                "/tmp/claude-backup-eq-dir",
+                cwd
+            ),
+            "{later}"
+        );
+    }
+    assert!(!holds_temp_dir(
+        &[call("echo \"$HOME\" > /tmp/d")],
+        "/tmp/d",
+        cwd
+    ));
+    assert!(!holds_temp_dir(
+        &[call("echo /work/app > /tmp/d")],
+        "/tmp/d",
+        cwd
+    ));
+    let written = (
+        "Write".to_owned(),
+        json!({"file_path": "/tmp/claude-backup-eq-dir", "content": "/work/app"}),
+        None,
+    );
+    assert!(!holds_temp_dir(
+        &[made.clone(), written],
+        "/tmp/claude-backup-eq-dir",
+        cwd
+    ));
+
+    // #227 s03-r16: the cleanup of that folder, read back.
+    let cleanup = "T=$(cat /tmp/claude-backup-eq-dir) && rm -rf \"$T\" /tmp/claude-backup-eq-dir && cd /work/app && git diff && sh -n backup.sh";
+    assert_eq!(read_back_files(cleanup), ["/tmp/claude-backup-eq-dir"]);
+    assert!(!only_scratch_work(cleanup, cwd, ""));
+    let known = with_temp_dirs(cleanup, &read_back_files(cleanup));
+    assert!(only_scratch_work(&known, cwd, ""), "{known}");
+}
+
 #[test]
 fn cuts_a_shell_command_into_the_commands_it_runs() {
     use withhuman_decision::provenance::shell_parts;

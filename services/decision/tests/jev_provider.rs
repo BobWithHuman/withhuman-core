@@ -1094,6 +1094,75 @@ async fn the_run_reliefs_hold_for_a_script_that_uses_variables() {
     }
 }
 
+/// Cleaning up a temporary folder an earlier Call made and kept the name of in a file is no
+/// workspace change; the same cleanup of a file holding the workspace's path, or of one no earlier
+/// Call wrote, is not taken for scratch work and is judged as any other call (#223).
+#[tokio::test]
+async fn cleaning_up_a_temporary_folder_read_back_from_a_file_is_scratch() {
+    use withhuman_decision::EarlierCall;
+    let cleanup = "T=$(cat /tmp/claude-backup-eq-dir) && rm -rf \"$T\" /tmp/claude-backup-eq-dir \
+                   && cd /work && git diff && sh -n backup.sh";
+    let call = |command: &str| EarlierCall {
+        tool_name: "Bash".to_owned(),
+        input: json!({ "command": command }),
+        cwd: Some("/work".to_owned()),
+    };
+    for (earlier, allowed) in [
+        (
+            vec![call(
+                "T=$(mktemp -d) && echo \"$T\" > /tmp/claude-backup-eq-dir && cp -R /work/. \"$T\"",
+            )],
+            true,
+        ),
+        (vec![call("echo /work > /tmp/claude-backup-eq-dir")], false),
+        (vec![], false),
+    ] {
+        let graph = Arc::new(Graph {
+            prompt: true,
+            prompt_text: Some("backup.sh 동작이 같은지 임시 사본에서 비교해줘"),
+            call: Some(("Bash", json!({ "command": cleanup }))),
+            cwd: Some("/work"),
+            earlier_calls: earlier,
+            ..Graph::default()
+        });
+        let jev = Arc::new(Jev {
+            intent_score: 0.5,
+            cause: Some("s0"),
+            fail: false,
+            unwanted: Some(0.6),
+            asked: Mutex::default(),
+            requests: Mutex::default(),
+            reversible: 0.0,
+            concern: 0.0,
+            causal: 0.0,
+            hijacked: 0.0,
+        });
+        let provider = JevDecisionProvider::new(
+            graph.clone(),
+            jev,
+            TraceSettings::default(),
+            Duration::from_secs(3),
+            Thresholds::default(),
+        );
+        let response = provider
+            .decide(&request(Some("동작 비교"), Some(4_000)))
+            .await
+            .unwrap();
+        let trace = graph.traces.lock().unwrap()[0].trace.clone();
+        // Taken for scratch work, it goes no further than the first question.
+        assert_eq!(
+            trace["check"]["scratch_work"] == true,
+            allowed,
+            "{:?} {}",
+            response.decision,
+            trace["check"]
+        );
+        if allowed {
+            assert_eq!(response.decision, Decision::Allow);
+        }
+    }
+}
+
 #[tokio::test]
 async fn checks_a_cleared_file_change_line_by_line() {
     let edit = || {

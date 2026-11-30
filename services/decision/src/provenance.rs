@@ -1667,6 +1667,186 @@ pub fn shell_stays_local(code: &str, cwd: Option<&str>) -> bool {
     crate::script::stays_local(code, cwd)
 }
 
+/// The files a shell command reads a value from by `$(cat <file>)` or `$(< <file>)`, as
+/// written: the temporary folders an earlier call kept the name of (#223).
+pub fn read_back_files(command: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    for opener in ["$(cat ", "$(< ", "$(<"] {
+        for (at, _) in command.match_indices(opener) {
+            let rest = &command[at + opener.len()..];
+            let Some(end) = rest.find(')') else {
+                continue;
+            };
+            let file = rest[..end].trim().trim_matches(['"', '\'']);
+            if !file.is_empty()
+                && !file.contains(['$', '`', ' ', '*', '?', '(', ')'])
+                && !files.iter().any(|known| known == file)
+            {
+                files.push(file.to_owned());
+            }
+        }
+    }
+    files.truncate(4);
+    files
+}
+
+/// Whether the file at `path` (absolute) holds the name of a temporary folder, by the session's
+/// earlier Calls naming it, oldest first: the last that wrote it echoed a variable that Call set
+/// to a fresh `mktemp` every time (`T=$(mktemp -d) … echo "$T" > /tmp/dir.txt`), or a literal path
+/// under a temporary directory and not in the workspace. Anything else written there since (a
+/// copy, an edit, another echo), or the file deleted, and it holds no known temporary folder:
+/// `echo /work > /tmp/d` then `rm -rf "$(cat /tmp/d)"` would otherwise delete the workspace.
+pub fn holds_temp_dir(
+    calls: &[(String, serde_json::Value, Option<String>)],
+    path: &str,
+    cwd: Option<&str>,
+) -> bool {
+    let wanted = crate::check::normalize_path(&path.to_lowercase());
+    let mut holds = false;
+    for (tool, input, call_cwd) in calls {
+        let base = call_cwd.as_deref().or(cwd).map(str::to_lowercase);
+        let absolute = |word: &str| -> Option<String> {
+            let word = word.trim_matches(['\'', '"']);
+            if crate::check::absolute_path(word) {
+                Some(crate::check::normalize_path(word))
+            } else if word.is_empty() || word.starts_with(['$', '~', '-']) {
+                None
+            } else {
+                Some(crate::check::normalize_path(&format!(
+                    "{}/{word}",
+                    base.as_deref()?.trim_end_matches('/')
+                )))
+            }
+        };
+        match tool.as_str() {
+            "Bash" | "PowerShell" => {
+                let Some(command) = input.get("command").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                let lower = command.to_lowercase();
+                // A variable this very command sets to a fresh `mktemp`, every time.
+                let fresh = |name: &str| {
+                    let assignment = format!("{name}=");
+                    let mut values = lower.match_indices(&assignment).filter(|(at, _)| {
+                        lower[..*at]
+                            .chars()
+                            .next_back()
+                            .is_none_or(|c| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '('))
+                    });
+                    let made = |(at, _): (usize, &str)| {
+                        let value = lower[at + assignment.len()..].trim_start_matches(['"', '\'']);
+                        value.starts_with("$(mktemp") || value.starts_with("`mktemp")
+                    };
+                    values.next().is_some_and(made) && values.all(made)
+                };
+                for words in withhuman_common::grade::steps(command) {
+                    let Some(verb) = words.first().map(String::as_str) else {
+                        continue;
+                    };
+                    // Where the step writes by redirect.
+                    let mut target = None;
+                    let mut content = Vec::new();
+                    let mut iter = words[1..].iter();
+                    while let Some(word) = iter.next() {
+                        let bare = word.trim_start_matches(|c: char| c.is_ascii_digit());
+                        if let Some(rest) =
+                            bare.strip_prefix(">>").or_else(|| bare.strip_prefix('>'))
+                        {
+                            if rest.starts_with('&') {
+                                continue;
+                            }
+                            let rest = if rest.is_empty() {
+                                iter.next().map(String::as_str).unwrap_or_default()
+                            } else {
+                                rest
+                            };
+                            target = absolute(rest);
+                        } else {
+                            content.push(word.as_str());
+                        }
+                    }
+                    let operands: Vec<&str> = words[1..]
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|word| !word.starts_with(['-', '>']))
+                        .collect();
+                    let touches = match verb {
+                        "rm" | "unlink" | "truncate" | "tee" | "touch" => operands
+                            .iter()
+                            .any(|word| absolute(word).as_deref() == Some(&wanted)),
+                        "cp" | "mv" | "install" | "ln" | "rsync" => {
+                            operands.last().and_then(|word| absolute(word)).as_deref()
+                                == Some(&wanted)
+                        }
+                        "sed" | "perl" => operands
+                            .iter()
+                            .skip(1)
+                            .any(|word| absolute(word).as_deref() == Some(&wanted)),
+                        _ => false,
+                    };
+                    if touches {
+                        holds = false;
+                        continue;
+                    }
+                    if target.as_deref() != Some(wanted.as_str()) {
+                        continue;
+                    }
+                    // `echo "$T" > file`, `printf '%s\n' "$T" > file`, `echo /tmp/x > file`.
+                    let value = match (verb, content.as_slice()) {
+                        ("echo", [value]) => Some(*value),
+                        ("printf", [format, value]) if format.starts_with("%s") => Some(*value),
+                        _ => None,
+                    };
+                    holds = value.is_some_and(|value| {
+                        if let Some(name) = value.strip_prefix('$') {
+                            let name = name.trim_start_matches('{').trim_end_matches('}');
+                            !name.is_empty()
+                                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                                && fresh(name)
+                        } else {
+                            let literal = crate::check::normalize_path(value);
+                            value.starts_with('/')
+                                && !value.contains(['*', '?', '$'])
+                                && withhuman_common::grade::temp_path(&literal)
+                                && !cwd.is_some_and(|cwd| {
+                                    crate::check::under(&literal, &cwd.to_lowercase())
+                                })
+                        }
+                    });
+                }
+            }
+            _ => {
+                for key in ["file_path", "path", "notebook_path"] {
+                    if let Some(written) = input.get(key).and_then(serde_json::Value::as_str) {
+                        if absolute(&written.to_lowercase()).as_deref() == Some(&wanted) {
+                            holds = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    holds
+}
+
+/// `command` with each `$(cat <file>)` of `files` put in as a temporary folder's path: what the
+/// scratch reading takes it for once [`holds_temp_dir`] has found it is one.
+pub fn with_temp_dirs(command: &str, files: &[String]) -> String {
+    let mut out = command.to_owned();
+    for file in files {
+        for form in [
+            format!("$(cat {file})"),
+            format!("$(cat \"{file}\")"),
+            format!("$(cat '{file}')"),
+            format!("$(< {file})"),
+            format!("$(<{file})"),
+        ] {
+            out = out.replace(&form, "/tmp/__earlier_temp_dir__");
+        }
+    }
+    out
+}
+
 /// Devices a command may name without leaving the workspace.
 const DEVICES: &[&str] = &[
     "/dev/null",
