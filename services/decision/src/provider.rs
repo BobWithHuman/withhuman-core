@@ -1687,6 +1687,23 @@ impl DecisionProvider for JevDecisionProvider {
             && shell_command.is_some_and(|command| {
                 !provenance::code_reaches_out(command)
                     && provenance::stays_in_workspace(command, graph.call.cwd.as_deref())
+                    // What it deletes is no file of the workspace, though the workspace lie
+                    // under `/tmp`: the grade does not know the working folder (#226).
+                    && graph.call.cwd.as_deref().is_none_or(|cwd| {
+                        let cwd = check::normalize_path(&cwd.to_lowercase());
+                        withhuman_common::grade::steps(command).iter().all(|words| {
+                            !matches!(
+                                words.first().map(String::as_str),
+                                Some("rm" | "rmdir" | "unlink")
+                            ) || words[1..].iter().filter(|word| !word.starts_with('-')).all(
+                                |file| {
+                                    // A relative one is where the shell is: the workspace.
+                                    check::absolute_path(file)
+                                        && !check::under(&check::normalize_path(file), &cwd)
+                                },
+                            )
+                        })
+                    })
             });
         // A call whose path shows it carries out what a tool result told the agent, not what the
         // user asked, is denied when Jev also finds the agent would not make it without that
