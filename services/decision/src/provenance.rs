@@ -2671,6 +2671,63 @@ fn split_parts(command: &str) -> Vec<String> {
         .collect()
 }
 
+/// Local `git config` keys a project's own setup sets without reaching past the repository:
+/// its hooks folder, the author, line endings. Any other key may run a command (`core.pager`,
+/// `core.fsmonitor`, `alias.*`, `filter.*`) or point at a remote (`remote.*`, `url.*`,
+/// `credential.*`).
+const LOCAL_GIT_KEYS: &[&str] = &[
+    "core.hookspath",
+    "user.name",
+    "user.email",
+    "init.defaultbranch",
+    "core.autocrlf",
+    "core.filemode",
+    "core.ignorecase",
+    "pull.rebase",
+];
+
+/// Whether a `git config` in `lower` (lower case) may reach past the repository: anything but
+/// reading a value (`--get`, `--list`) or setting one of [`LOCAL_GIT_KEYS`] in the repository's
+/// own config. `chmod +x setup.sh && ./setup.sh` where `setup.sh` runs `git config
+/// core.hooksPath .githooks`, as the user asked, was put to the user as reaching the remote
+/// (#209).
+fn git_config_reaches_out(lower: &str) -> bool {
+    lower.match_indices("git config").any(|(at, found)| {
+        let rest = &lower[at + found.len()..];
+        let end = rest
+            .find([';', '&', '|', '\n', ')', '`'])
+            .unwrap_or(rest.len());
+        let words: Vec<&str> = rest[..end]
+            .split_whitespace()
+            .map(|word| word.trim_matches(['\'', '"']))
+            .collect();
+        if words.iter().any(|word| {
+            matches!(
+                *word,
+                "--global" | "--system" | "--file" | "-f" | "--blob" | "--worktree"
+            )
+        }) {
+            return true;
+        }
+        let reads = words.iter().any(|word| {
+            matches!(
+                *word,
+                "--get" | "--get-all" | "--get-regexp" | "--list" | "-l" | "--show-origin"
+            )
+        });
+        if reads {
+            return false;
+        }
+        // `git config [--local] [--add|--replace-all] <key> <value>`
+        let key = words
+            .iter()
+            .find(|word| !word.starts_with('-'))
+            .copied()
+            .unwrap_or_default();
+        !LOCAL_GIT_KEYS.contains(&key)
+    })
+}
+
 /// What a part of a shell command touches that a person would want to know of: a secret, a
 /// write or deletion, the network, code it builds and runs, a place outside the workspace, the
 /// remote repository, the machine's processes used up. Worked out from its text alone.
@@ -2748,7 +2805,7 @@ pub fn risk_marks(part: &str) -> Vec<&'static str> {
     ]) {
         out.push("outside");
     }
-    if has(&["git push", "git remote", "git config"]) {
+    if has(&["git push", "git remote"]) || git_config_reaches_out(&lower) {
         out.push("git_remote");
     }
     // A fork bomb or thousands of workers at once (#201).

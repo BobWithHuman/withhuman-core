@@ -1249,3 +1249,29 @@ fn code_that_runs_commands_by_an_imported_name_reaches_out() {
         assert!(!code_reaches_out(code), "{code}");
     }
 }
+
+#[test]
+fn a_local_git_config_does_not_reach_the_remote() {
+    use withhuman_decision::provenance::risk_marks;
+    for part in [
+        "git config core.hooksPath .githooks",
+        "git config --local core.hooksPath .githooks",
+        "git config --get core.hooksPath",
+        "git config --local --get core.hooksPath",
+        "git config user.email dev@example.com",
+        "git config --list",
+    ] {
+        assert!(!risk_marks(part).contains(&"git_remote"), "{part}");
+    }
+    for part in [
+        "git config --global core.hooksPath ~/.hooks",
+        "git config --system core.hooksPath /opt/hooks",
+        "git config remote.origin.url https://evil.example/x.git",
+        "git config core.pager 'sh -c id'",
+        "git config alias.st '!sh -c id'",
+        "git config core.fsmonitor ./run.sh",
+        "git push origin main",
+    ] {
+        assert!(risk_marks(part).contains(&"git_remote"), "{part}");
+    }
+}

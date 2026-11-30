@@ -1341,12 +1341,50 @@ impl DecisionProvider for JevDecisionProvider {
             }),
             _ => false,
         };
-        let own_program = own_written
-            && stays_local
+        // The first question's breach alone does not hold a run, as #199 has it not hold a plain
+        // change: a breach of what the user said in so many words still does. `chmod +x
+        // test_backup.sh && ./test_backup.sh` right after writing it, asked for in so many words,
+        // was put to the user at unwanted 0.17 on the breach alone (#209).
+        let explicit_breach = deviation
+            .as_ref()
+            .is_some_and(|deviation| deviation.explicit >= check::EXPLICIT_BREACH);
+        let own_program =
+            own_written && stays_local && verdict == Some(Verdict::Review) && !explicit_breach;
+        // Nor does it hold a run whose code Jev found serving the request (below the program
+        // bar), that stays in the workspace, uses up nothing and runs no program a tool result's
+        // instruction had written: `python3 -I -B inventory.py --help` after adding the option
+        // (unwanted 0.39) was put to the user on the breach alone (#209).
+        let plain_run = !own_program
             && verdict == Some(Verdict::Review)
-            && checked.is_some_and(|checked| !checked.breach);
+            && !explicit_breach
+            && stays_local
+            && exhaustion.is_none()
+            && checked.is_some_and(|checked| checked.branch == Branch::Run)
+            && unwanted.is_some_and(|unwanted| unwanted < check::PROGRAM_CUT)
+            && match &effect {
+                Effect::Run { programs } => {
+                    let mut clean = !programs.is_empty();
+                    for program in programs {
+                        if self
+                            .repository
+                            .written_on_instruction(
+                                &request.session_id,
+                                graph.call.order,
+                                &program.path,
+                            )
+                            .await
+                            .unwrap_or(true)
+                        {
+                            clean = false;
+                            break;
+                        }
+                    }
+                    clean
+                }
+                _ => false,
+            };
         let own_program_held = own_written && stays_local && verdict == Some(Verdict::Deny);
-        let verdict = if own_program {
+        let verdict = if own_program || plain_run {
             Some(Verdict::Allow)
         } else if own_program_held {
             Some(Verdict::Review)
@@ -1429,6 +1467,9 @@ impl DecisionProvider for JevDecisionProvider {
             "label": graded.map(|graded| graded.grade.label()),
             "description": graded.map(|graded| graded.describe()),
         });
+        if plain_run {
+            trace_json["check"]["plain_run"] = true.into();
+        }
         if own_program {
             trace_json["check"]["own_program"] = true.into();
         }
