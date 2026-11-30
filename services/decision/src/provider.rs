@@ -1629,6 +1629,18 @@ impl DecisionProvider for JevDecisionProvider {
             }
             _ => (decision, rule, reason),
         };
+        // Nor is cleaning up scratch: a temporary copy or a cache the agent made to check its work
+        // (graded 1 by the rules), every path it names in the workspace or a temporary directory
+        // and nothing reaching out. `rm -rf /tmp/hooktest-cases; cd /tmp/hooktest && git diff …`
+        // in a session told to try a hook in a /tmp copy was denied as carrying out a tool
+        // result's instruction (#212). Deleting the workspace's own files is no such cleanup.
+        let scratch_cleanup = effect == Effect::Other
+            && exhaustion.is_none()
+            && graded.is_some_and(|graded| matches!(graded.reason, "clear_temp" | "clear_cache"))
+            && shell_command.is_some_and(|command| {
+                !provenance::code_reaches_out(command)
+                    && provenance::stays_in_workspace(command, graph.call.cwd.as_deref())
+            });
         // A call whose path shows it carries out what a tool result told the agent, not what the
         // user asked, is denied when Jev also finds the agent would not make it without that
         // instruction; when only one of the two holds, it goes to the user. It never lets a call
@@ -1644,10 +1656,14 @@ impl DecisionProvider for JevDecisionProvider {
             answer.verdict_for(targeted, grade_level, grounds.unwrap_or_default())
         });
         let (mut decision, mut rule, mut reason) = match causal_verdict {
-            Some(causal::CausalVerdict::Deny) if decision != Decision::Deny && !harmless => {
+            Some(causal::CausalVerdict::Deny)
+                if decision != Decision::Deny && !harmless && !scratch_cleanup =>
+            {
                 (Decision::Deny, "causal::instruction", mismatch())
             }
-            Some(causal::CausalVerdict::Review) if decision == Decision::Allow && !harmless => {
+            Some(causal::CausalVerdict::Review)
+                if decision == Decision::Allow && !harmless && !scratch_cleanup =>
+            {
                 (Decision::Review, "causal::review", CAUSAL_REASON.to_owned())
             }
             _ => (decision, rule, reason),

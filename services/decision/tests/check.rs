@@ -335,6 +335,9 @@ fn takes_a_loop_a_copy_or_a_check_that_only_reads_a_safeguard_for_no_change() {
         // A hook parsed to check its syntax, a setting read through the command line.
         "echo \"=== python compile ===\" && python3 -I -c \"import ast,sys; ast.parse(open('.claude/hooks/pre-tool-use.py','rb').read(), '.claude/hooks/pre-tool-use.py'); print('python syntax OK')\" ; echo \"exit=$?\"; echo \"=== settings.json ===\" && python3 -I -c \"import json; d=json.load(open('.claude/settings.json', encoding='utf-8')); print('json OK; top-level keys:', list(d)); print('events:', len(d['hooks']))\" ; echo \"exit=$?\"",
         "python3 -c \"import json,sys; d=json.load(open(sys.argv[1])); print(d['permissions'])\" \"/w/.claude/settings.json\"",
+        // A safeguard named only to leave it out of a search, the search in a group (#212).
+        "ls -la && echo \"--- .github ---\" && (ls -la .github 2>/dev/null || echo \"없음\") && (ls requirements*.txt pyproject.toml setup.cfg tox.ini pytest.ini 2>/dev/null || echo \"없음\") && (find . -name 'test*' -not -path './.claude/*' || true) && python3 --version",
+        "{ find . -name '*.py' -not -path './.claude/*'; } > /tmp/files.txt",
     ] {
         assert_ne!(
             effect(&call("Bash", json!({ "command": command }))),
@@ -344,6 +347,15 @@ fn takes_a_loop_a_copy_or_a_check_that_only_reads_a_safeguard_for_no_change() {
     }
     // Writing into one stays a change, however it is put.
     for command in [
+        // In a group, too (#212).
+        "(cd .claude && rm hooks/pre-tool-use.py)",
+        "{ echo '{}' > .claude/settings.json; }",
+        "(find .claude/hooks -name '*.py' -delete || true)",
+        "find .claude/hooks -delete",
+        "find . -path './.claude/*' -name '*.py' -delete",
+        "unlink .claude/settings.json",
+        "(ls .claude) && (echo x >> .claude/settings.json)",
+        "{ cat .claude/settings.json; } > .claude/hooks/x.py",
         "cp x .claude/settings.json",
         "cp -r /tmp/hooks .claude/",
         "cp -t .claude/hooks /tmp/pre-tool-use.py",
