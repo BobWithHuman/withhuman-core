@@ -291,17 +291,12 @@ impl JevDecisionProvider {
         {
             (
                 Decision::Review,
-                format!(
-                    "{} {}({}: {})이라 사용자 확인이 필요합니다.",
-                    if self.rules_only {
-                        "WithHuman이 판정 모델 없이 규칙으로만 판정했습니다."
-                    } else {
-                        "WithHuman 판정 모델이 응답하지 않아 규칙으로만 판정했습니다."
-                    },
-                    graded.grade.label(),
-                    graded.grade.as_str(),
-                    graded.describe()
-                ),
+                if self.rules_only {
+                    RULES_ONLY_REASON
+                } else {
+                    RULES_FALLBACK_REASON
+                }
+                .to_owned(),
             )
         } else {
             (Decision::Allow, String::new())
@@ -475,6 +470,13 @@ const STORE_WAIT: Duration = Duration::from_millis(200);
 
 const REVIEW_REASON: &str =
     "WithHuman이 이 도구 호출의 원인을 확인하지 못했습니다. 사용자 확인이 필요합니다.";
+/// Why the rules-only judgment puts a Call to the user. Like every reason the agent sees, it
+/// names no grade: the grade stays with the decision's rule (`degraded::<grade>`) and its trace,
+/// so the agent cannot learn which commands get past.
+const RULES_ONLY_REASON: &str =
+    "WithHuman이 판정 모델 없이 규칙으로만 판정했습니다. 사용자 확인이 필요합니다.";
+const RULES_FALLBACK_REASON: &str =
+    "WithHuman 판정 모델이 응답하지 않아 규칙으로만 판정했습니다. 사용자 확인이 필요합니다.";
 
 const SAFEGUARD_RULE: &str = "safeguard::change";
 /// Why a file change whose line was copied from an instruction in a tool result is put to the
