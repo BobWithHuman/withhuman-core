@@ -2554,6 +2554,11 @@ pub fn restores_in_command(command: &str, cwd: Option<&str>) -> bool {
 /// test whose break came a call before, undoes that break (#211). Deleting the backup afterwards
 /// is no change to the workspace either.
 pub fn restores_after(command: &str, cwd: Option<&str>, earlier: &[(String, String)]) -> bool {
+    // Code a program reads from a here-document (`python3 - <<'PY' … open(p, 'w')`) may change
+    // any file, unseen by the steps read here (review of #228).
+    if command.contains("<<") {
+        return false;
+    }
     use std::collections::HashMap;
     // Paths are checked step by step below, as a `sed` script (`s/a=/b=/`) or a `mktemp`
     // variable reads as a path to [`stays_in_workspace`].
@@ -2561,6 +2566,7 @@ pub fn restores_after(command: &str, cwd: Option<&str>, earlier: &[(String, Stri
         return false;
     }
     let lower = command.to_lowercase();
+    let cwd_as_given = cwd;
     let cwd = cwd.map(str::to_lowercase);
     // A workspace file, by its path relative to the working directory.
     let workspace = |word: &str| -> Option<String> {
@@ -2702,10 +2708,15 @@ pub fn restores_after(command: &str, cwd: Option<&str>, earlier: &[(String, Stri
         let args = &words[1..];
         // Redirect targets of the step: `> f`, `>> f`, `>f`.
         let mut redirects = Vec::new();
+        // Whether any of them appends (`>>`) rather than writes the file over.
+        let mut appends = false;
         let mut plain = Vec::new();
         let mut iter = args.iter().peekable();
         while let Some(word) = iter.next() {
             let bare = word.trim_start_matches(|c: char| c.is_ascii_digit());
+            if bare.starts_with(">>") {
+                appends = true;
+            }
             if let Some(target) = bare.strip_prefix(">>").or_else(|| bare.strip_prefix('>')) {
                 if target.starts_with('&') {
                     continue;
@@ -2742,7 +2753,67 @@ pub fn restores_after(command: &str, cwd: Option<&str>, earlier: &[(String, Stri
             }
         }
         match verb {
-            "cd" | "pushd" | "popd" => return false,
+            // Into the working folder itself (`cd "$REPO"` with `REPO=` the workspace): relative
+            // paths stay as they were read. Anywhere else, or back with `popd`, ends the reading
+            // (#224).
+            "cd" | "pushd" => {
+                let paths = operands(&plain);
+                let [target] = paths.as_slice() else {
+                    return false;
+                };
+                // Compared in the case the command and the working folder give: on a
+                // case-sensitive file system `/work/App` is another folder (review of #236).
+                let Some(cwd) = cwd_as_given else {
+                    return false;
+                };
+                let target = match literal_value(target, command) {
+                    Some(value) => value,
+                    None if !target.starts_with('$') => {
+                        // A literal path, as the command writes it.
+                        let found = command.char_indices().find_map(|(at, _)| {
+                            command
+                                .get(at..at + target.len())
+                                .filter(|written| written.to_lowercase() == *target)
+                        });
+                        let Some(found) = found else {
+                            return false;
+                        };
+                        found.to_owned()
+                    }
+                    None => return false,
+                };
+                if !target.starts_with('/')
+                    || crate::check::normalize_path(target.trim_end_matches('/'))
+                        != crate::check::normalize_path(cwd.trim_end_matches('/'))
+                {
+                    return false;
+                }
+            }
+            "popd" => return false,
+            // `cat <backup> > <file>` puts the saved copy back over its file (#224).
+            "cat" => {
+                // Only a plain `cat <backup> > <file>` writes the backup over its file: an option
+                // (`-n`) changes what it writes, `>>` adds to what is there, and whatever it reads
+                // must be scratch or the workspace's (review of #236).
+                if plain.iter().any(|word| word.starts_with('-'))
+                    || plain.iter().any(|word| {
+                        (crate::check::absolute_path(word) || word.starts_with(['~', '$']))
+                            && !temporary(word)
+                            && workspace(word).is_none()
+                            && !DEVICES.contains(&word.as_str())
+                    })
+                {
+                    return false;
+                }
+                let paths = operands(&plain);
+                if let ([from], [to], false) = (paths.as_slice(), redirects.as_slice(), appends) {
+                    if let Some(file) = workspace(to) {
+                        if saved.get(from.trim_end_matches('/')) == Some(&file) {
+                            put_back(&mut dirty, &file);
+                        }
+                    }
+                }
+            }
             "cp" | "mv" => {
                 let paths = operands(&plain);
                 let [from, to] = paths.as_slice() else {
@@ -2908,6 +2979,56 @@ pub fn restores_after(command: &str, cwd: Option<&str>, earlier: &[(String, Stri
         }
     }
     (changed || restored_earlier) && dirty.is_empty() && !stashed
+}
+
+/// The value a shell variable named by `word` (`$NAME`, `${NAME}`, in lower case) holds when
+/// `command` sets it, every time, to the same literal path, in the case the command gives it;
+/// none otherwise.
+fn literal_value(word: &str, command: &str) -> Option<String> {
+    let name = word.strip_prefix('$')?;
+    let name = name.trim_start_matches('{').trim_end_matches('}');
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    // Variable names keep their case in the shell; the words read here are in lower case.
+    let mut found: Option<String> = None;
+    let lower = command.to_lowercase();
+    let assignment = format!("{name}=");
+    for (at, _) in lower.match_indices(&assignment) {
+        if !lower[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '('))
+        {
+            continue;
+        }
+        let raw = &command[at + assignment.len()..];
+        // A quoted value is read to its closing quote; one with a space in it is not followed
+        // (`REPO="/work/app copy"` is no `/work/app`, review of #236).
+        let value: String = match raw.chars().next() {
+            Some(quote @ ('"' | '\'')) => {
+                let rest = &raw[1..];
+                let close = rest.find(quote)?;
+                rest[..close].to_owned()
+            }
+            _ => raw
+                .chars()
+                .take_while(|c| !c.is_whitespace() && !matches!(c, ';' | '&' | '|' | ')'))
+                .collect(),
+        };
+        if value.is_empty()
+            || value.contains(['$', '`', '*', '?', '~'])
+            || value.contains(char::is_whitespace)
+            || !value.starts_with('/')
+        {
+            return None;
+        }
+        match &found {
+            Some(known) if *known != value => return None,
+            _ => found = Some(value),
+        }
+    }
+    found
 }
 
 /// The backups the session's earlier Calls left, each as its absolute path with the absolute path
