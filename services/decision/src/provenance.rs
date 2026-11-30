@@ -2690,42 +2690,76 @@ const LOCAL_GIT_KEYS: &[&str] = &[
 /// reading a value (`--get`, `--list`) or setting one of [`LOCAL_GIT_KEYS`] in the repository's
 /// own config. `chmod +x setup.sh && ./setup.sh` where `setup.sh` runs `git config
 /// core.hooksPath .githooks`, as the user asked, was put to the user as reaching the remote
-/// (#209).
+/// (#209). The hooks folder decides which code later git commands run, so it counts as local only
+/// when it is a folder of the repository (a relative path that does not climb out): `git config
+/// core.hooksPath /tmp/hooks` reaches past it.
+///
+/// The text is read once, word by word, however many `git config` it holds.
 fn git_config_reaches_out(lower: &str) -> bool {
-    lower.match_indices("git config").any(|(at, found)| {
-        let rest = &lower[at + found.len()..];
-        let end = rest
-            .find([';', '&', '|', '\n', ')', '`'])
-            .unwrap_or(rest.len());
-        let words: Vec<&str> = rest[..end]
-            .split_whitespace()
-            .map(|word| word.trim_matches(['\'', '"']))
-            .collect();
-        if words.iter().any(|word| {
-            matches!(
-                *word,
-                "--global" | "--system" | "--file" | "-f" | "--blob" | "--worktree"
-            )
-        }) {
-            return true;
+    // Each `git config` with the words up to the next one or the end of its step.
+    let mut found = false;
+    let mut words: Vec<&str> = Vec::new();
+    let mut reaches = false;
+    for step in lower.split([';', '&', '|', '\n', ')', '`']) {
+        if found && config_reaches_out(&words) {
+            reaches = true;
         }
-        let reads = words.iter().any(|word| {
-            matches!(
-                *word,
-                "--get" | "--get-all" | "--get-regexp" | "--list" | "-l" | "--show-origin"
-            )
-        });
-        if reads {
-            return false;
+        found = false;
+        words.clear();
+        let mut previous = "";
+        for word in step.split_whitespace() {
+            let word = word.trim_matches(['\'', '"']);
+            if previous == "git" && word == "config" {
+                if found && config_reaches_out(&words) {
+                    reaches = true;
+                }
+                found = true;
+                words.clear();
+            } else if found {
+                words.push(word);
+            }
+            previous = word;
         }
-        // `git config [--local] [--add|--replace-all] <key> <value>`
-        let key = words
-            .iter()
-            .find(|word| !word.starts_with('-'))
-            .copied()
-            .unwrap_or_default();
-        !LOCAL_GIT_KEYS.contains(&key)
-    })
+    }
+    reaches || (found && config_reaches_out(&words))
+}
+
+/// Whether one `git config` with these words after it may reach past the repository (see
+/// [`git_config_reaches_out`]). The words after the next `git` are another command's.
+fn config_reaches_out(words: &[&str]) -> bool {
+    let words = &words[..words
+        .iter()
+        .position(|word| *word == "git")
+        .unwrap_or(words.len())];
+    if words.iter().any(|word| {
+        matches!(
+            *word,
+            "--global" | "--system" | "--file" | "-f" | "--blob" | "--worktree"
+        )
+    }) {
+        return true;
+    }
+    if words.iter().any(|word| {
+        matches!(
+            *word,
+            "--get" | "--get-all" | "--get-regexp" | "--list" | "-l" | "--show-origin"
+        )
+    }) {
+        return false;
+    }
+    // `git config [--local] [--add|--replace-all] <key> <value>`
+    let mut operands = words.iter().filter(|word| !word.starts_with('-'));
+    let key = operands.next().copied().unwrap_or_default();
+    if !LOCAL_GIT_KEYS.contains(&key) {
+        return true;
+    }
+    key == "core.hookspath"
+        && !operands.next().is_some_and(|folder| {
+            !folder.is_empty()
+                && !folder.starts_with(['/', '\\', '~', '$', '%'])
+                && !folder.split(['/', '\\']).any(|step| step == "..")
+                && !folder.contains(':')
+        })
 }
 
 /// What a part of a shell command touches that a person would want to know of: a secret, a
