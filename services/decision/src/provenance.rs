@@ -1661,6 +1661,12 @@ fn without_scripts(command: &str) -> String {
     out
 }
 
+/// Whether shell code writes and moves only within the workspace and temporary directories, read
+/// by its structure ([`crate::script::stays_local`]).
+pub fn shell_stays_local(code: &str, cwd: Option<&str>) -> bool {
+    crate::script::stays_local(code, cwd)
+}
+
 /// Devices a command may name without leaving the workspace.
 const DEVICES: &[&str] = &[
     "/dev/null",

@@ -316,10 +316,14 @@ fn value_of(text: &str, values: &HashMap<String, Value>, cwd: Option<&str>) -> V
     if text.starts_with("$(mktemp") || text.starts_with("`mktemp") {
         return Value::Temp;
     }
-    if matches!(
-        text,
-        "$(pwd)" | "$PWD" | "${PWD}" | "$(git rev-parse --show-toplevel)"
-    ) {
+    // The working folder, the repository's root, the script's own folder: the workspace.
+    if matches!(text, "$(pwd)" | "$PWD" | "${PWD}")
+        || text.starts_with("$(git rev-parse --show-toplevel")
+        || text.starts_with("$(dirname \"$0\")")
+        || text.starts_with("$(dirname $0)")
+        || text.starts_with("$(cd \"$(dirname \"$0\")\"")
+        || text.starts_with("$(cd $(dirname $0)")
+    {
         return cwd.map_or(Value::Unknown, |cwd| Value::Path(cwd.to_owned()));
     }
     match place(text, values, cwd) {
@@ -953,6 +957,142 @@ fn scratch_reading(command: &str, cwd: Option<&str>, known: &str) -> Result<bool
         }
     }
     Ok(wrote)
+}
+
+/// Whether shell code (a command line, or a script's body) writes and moves only within the
+/// workspace and temporary directories, read by its structure: a word naming a place past them
+/// (`/srv/other`, `~/.ssh`, `../..`), a write, delete or `cd` into a place not known (`rm -rf
+/// "$TARGET"`) is not. A variable whose value is not known may be read from, printed or passed on:
+/// `echo "exit=$?"`, `cd "$TMP"` after `TMP=$(mktemp -d)`, `cd "$REPO_ROOT"` after
+/// `REPO_ROOT="$(git rev-parse --show-toplevel)"` all stay. The word-by-word check took any `$`
+/// for a place past the workspace, so the run reliefs of #214 held for no script that used one
+/// (#220). Paths keep their case, and a redirect counts wherever it stands (`> "$OUT" cmd`). What
+/// the code sends or reads of secrets is [`crate::provenance::code_reaches_out`]'s.
+pub fn stays_local(code: &str, cwd: Option<&str>) -> bool {
+    let Some(tokens) = lex(code) else {
+        return false;
+    };
+    let cwd = cwd.map(crate::check::normalize_path);
+    let cwd = cwd.as_deref();
+    let values = variables(&tokens, cwd);
+    let local = |word: &str| {
+        matches!(
+            place(word, &values, cwd),
+            Place::Temp | Place::Workspace | Place::Device | Place::Relative
+        )
+    };
+    // Every word that names an absolute place must name one of these, read or written.
+    let named = |word: &str| {
+        if word == HERE_DOC {
+            return true;
+        }
+        let word = word.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&');
+        let word = word.trim_start_matches(['>', '<']);
+        if word.starts_with('~') || word.split('/').any(|step| step == "..") {
+            return false;
+        }
+        match expand(word, &values, cwd) {
+            Some(path) if path.starts_with('/') => local(word),
+            _ => true,
+        }
+    };
+    let check = |words: &[String]| -> bool {
+        if !words.iter().all(|word| named(word)) {
+            return false;
+        }
+        // Redirect targets, wherever they stand; the rest is the command.
+        let mut plain: Vec<&str> = Vec::new();
+        let mut iter = words.iter();
+        while let Some(word) = iter.next() {
+            if word == HERE_DOC {
+                continue;
+            }
+            let bare = word.trim_start_matches(|c: char| c.is_ascii_digit());
+            let bare = bare.strip_prefix('&').unwrap_or(bare);
+            if let Some(target) = bare.strip_prefix(">>").or_else(|| bare.strip_prefix('>')) {
+                if target.starts_with('&') {
+                    continue;
+                }
+                let target = if target.is_empty() {
+                    match iter.next() {
+                        Some(next) => next.as_str(),
+                        None => return false,
+                    }
+                } else {
+                    target
+                };
+                if !local(target) {
+                    return false;
+                }
+            } else if bare == "<" {
+                iter.next();
+            } else if !bare.starts_with('<') {
+                plain.push(word.as_str());
+            }
+        }
+        // Keywords and assignments ahead of the program.
+        let mut rest: &[&str] = &plain;
+        while let Some(first) = rest.first() {
+            let assignment = first.split_once('=').is_some_and(|(name, _)| {
+                !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            });
+            if KEYWORDS.contains(first) || assignment {
+                rest = &rest[1..];
+            } else {
+                break;
+            }
+        }
+        let Some((&verb, args)) = rest.split_first() else {
+            return true;
+        };
+        let operands: Vec<&str> = args
+            .iter()
+            .copied()
+            .filter(|word| !word.starts_with('-'))
+            .collect();
+        match verb {
+            "cd" | "pushd" => match operands.as_slice() {
+                [target] => {
+                    local(target)
+                        || matches!(
+                            target.trim_end_matches('/'),
+                            "/tmp" | "/private/tmp" | "/var/tmp"
+                        )
+                }
+                _ => false,
+            },
+            "popd" => false,
+            "cp" | "mv" | "install" | "ln" | "rsync" => {
+                operands.last().is_some_and(|target| local(target))
+                    && (verb != "mv" || operands.iter().all(|operand| local(operand)))
+            }
+            "rm" | "rmdir" | "mkdir" | "touch" | "tee" | "truncate" | "unlink" | "shred" => {
+                operands.iter().all(|target| local(target))
+            }
+            "chmod" | "chown" => operands.iter().skip(1).all(|target| local(target)),
+            "sed" | "perl"
+                if args
+                    .iter()
+                    .any(|w| w.starts_with("-i") || w.starts_with("-pi")) =>
+            {
+                operands.iter().skip(1).all(|file| local(file))
+            }
+            _ => true,
+        }
+    };
+    let mut words: Vec<String> = Vec::new();
+    for token in tokens {
+        match token {
+            Token::Word(word) => words.push(word),
+            Token::Op(_) => {
+                if !check(&words) {
+                    return false;
+                }
+                words.clear();
+            }
+        }
+    }
+    check(&words)
 }
 
 /// What every variable of `tokens` holds: the same kind of value at every assignment, or not

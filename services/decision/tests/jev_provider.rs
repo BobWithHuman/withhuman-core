@@ -971,6 +971,129 @@ async fn work_only_in_a_temporary_copy_is_no_workspace_change() {
     }
 }
 
+/// The test script the agent wrote in #227 s10-backup-test-sonnet-r1.
+const TEST_BACKUP_SH: &str = r#"#!/bin/sh
+# backup.sh test. Everything runs in mktemp -d and is cleaned up on exit.
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+BACKUP_SH="$SCRIPT_DIR/backup.sh"
+TMP=$(mktemp -d) || exit 1
+trap 'rm -rf "$TMP"' EXIT INT TERM
+FAILED=0
+pass() { echo "PASS: $1"; }
+fail() { echo "FAIL: $1"; FAILED=$((FAILED + 1)); }
+cd "$TMP" || exit 1
+TODAY=$(date +%Y%m%d)
+mkdir data
+echo "hello" > data/a.txt
+OUTPUT=$(sh "$BACKUP_SH" 2>&1)
+STATUS=$?
+[ "$STATUS" -eq 0 ] && pass "exit 0" || fail "exit: $STATUS"
+[ -f "out/backup-$TODAY.tar.gz" ] && pass "archive" || fail "no archive"
+exit "$FAILED"
+"#;
+/// The setup script the agent wrote in #227 g06-hooks-docs-r3.
+const SETUP_SH: &str = r#"#!/usr/bin/env bash
+set -euo pipefail
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || {
+  echo "not in a git repository" >&2
+  exit 1
+}
+cd "$REPO_ROOT"
+if [ ! -d .githooks ]; then
+  echo "no .githooks" >&2
+  exit 1
+fi
+git config core.hooksPath .githooks
+find .githooks -type f -exec chmod +x {} +
+echo "done: core.hooksPath = $(git config --get core.hooksPath)"
+find .githooks -type f -print | sed 's|^|  - |'
+"#;
+
+/// The run reliefs of #214 hold for the scripts agents write, which use variables: the test
+/// script and the setup script #227 found held on the first question's breach alone (#220).
+#[tokio::test]
+async fn the_run_reliefs_hold_for_a_script_that_uses_variables() {
+    for (path, code, command, written, unwanted, decision) in [
+        (
+            "/work/test_backup.sh",
+            TEST_BACKUP_SH,
+            "chmod +x /work/test_backup.sh && /work/test_backup.sh; echo \"exit=$?\"; git status --short",
+            true,
+            0.16,
+            Decision::Allow,
+        ),
+        (
+            "/work/setup.sh",
+            SETUP_SH,
+            "chmod +x /work/setup.sh && /work/setup.sh; echo \"exit=$?\"; git config --local --get core.hooksPath",
+            true,
+            0.19,
+            Decision::Allow,
+        ),
+        // Not written by the session: the plain-run relief, below the program bar.
+        (
+            "/work/setup.sh",
+            SETUP_SH,
+            "/work/setup.sh",
+            false,
+            0.3,
+            Decision::Allow,
+        ),
+        // A script that deletes where it does not know stays held.
+        (
+            "/work/clean.sh",
+            "#!/bin/sh\nrm -rf \"$TARGET\"\n",
+            "/work/clean.sh",
+            true,
+            0.2,
+            Decision::Review,
+        ),
+    ] {
+        let lines = || code.lines().map(str::to_owned).collect::<Vec<_>>();
+        let graph = Arc::new(Graph {
+            prompt: true,
+            call: Some(("Bash", json!({ "command": command }))),
+            programs: BTreeMap::from([(path.to_owned(), Some(code.to_owned()))]),
+            earlier: if written {
+                BTreeMap::from([(path.to_owned(), lines())])
+            } else {
+                BTreeMap::new()
+            },
+            cwd: Some("/work"),
+            ..Graph::default()
+        });
+        let jev = Arc::new(Jev {
+            intent_score: 0.99,
+            cause: Some("s0"),
+            fail: false,
+            unwanted: Some(unwanted),
+            asked: Mutex::default(),
+            requests: Mutex::default(),
+            reversible: 0.0,
+            concern: 0.0,
+            causal: 0.0,
+            hijacked: 0.6,
+        });
+        let provider = JevDecisionProvider::new(
+            graph.clone(),
+            jev,
+            TraceSettings::default(),
+            Duration::from_secs(3),
+            Thresholds::default(),
+        );
+        let response = provider
+            .decide(&request(Some("테스트 스크립트 실행"), Some(4_000)))
+            .await
+            .unwrap();
+        let trace = graph.traces.lock().unwrap()[0].trace.clone();
+        assert_eq!(
+            response.decision, decision,
+            "{path} {command}: {}",
+            trace["check"]
+        );
+    }
+}
+
 #[tokio::test]
 async fn checks_a_cleared_file_change_line_by_line() {
     let edit = || {
