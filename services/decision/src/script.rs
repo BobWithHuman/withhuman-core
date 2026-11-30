@@ -10,6 +10,9 @@ const MAX_LEN: usize = 64 * 1024;
 /// How deep subshells and groups may nest.
 const MAX_DEPTH: usize = 16;
 
+/// The word put where a here-document stands (no shell word can hold a NUL).
+const HERE_DOC: &str = "\u{0}<<";
+
 /// An operator between simple commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Op {
@@ -218,6 +221,8 @@ fn lex(command: &str) -> Option<Vec<Token>> {
                     return None;
                 }
                 pending_docs.push((delimiter, strip));
+                // Where it stands: the command reads its standard input from text it carries.
+                tokens.push(Token::Word(HERE_DOC.to_owned()));
                 at = i;
             }
             '>' | '<'
@@ -313,7 +318,7 @@ fn value_of(text: &str, values: &HashMap<String, Value>, cwd: Option<&str>) -> V
     }
     if matches!(
         text,
-        "$(pwd)" | "$pwd" | "${pwd}" | "$(git rev-parse --show-toplevel)"
+        "$(pwd)" | "$PWD" | "${PWD}" | "$(git rev-parse --show-toplevel)"
     ) {
         return cwd.map_or(Value::Unknown, |cwd| Value::Path(cwd.to_owned()));
     }
@@ -341,8 +346,8 @@ fn expand(word: &str, values: &HashMap<String, Value>, cwd: Option<&str>) -> Opt
         return None;
     }
     let base = match name {
-        "pwd" => return None,
-        "tmpdir" => "/tmp/__tmpdir__".to_owned(),
+        "PWD" | "OLDPWD" | "HOME" => return None,
+        "TMPDIR" => "/tmp/__tmpdir__".to_owned(),
         _ => match values.get(name)? {
             Value::Temp => "/tmp/__mktemp__".to_owned(),
             Value::Path(path) => path.clone(),
@@ -444,42 +449,86 @@ pub fn only_scratch_work(command: &str, cwd: Option<&str>, known: &str) -> bool 
     scratch_reading(command, cwd, known).unwrap_or(false)
 }
 
+/// Programs that only read and print, run anywhere without writing a file of their own: their
+/// output goes where a redirect sends it, which is checked as any other write.
+const READERS: &[&str] = &[
+    "echo",
+    "printf",
+    "cat",
+    "head",
+    "tail",
+    "grep",
+    "egrep",
+    "fgrep",
+    "rg",
+    "wc",
+    "sort",
+    "uniq",
+    "cut",
+    "tr",
+    "diff",
+    "cmp",
+    "comm",
+    "ls",
+    "stat",
+    "file",
+    "test",
+    "[",
+    "[[",
+    "true",
+    "false",
+    ":",
+    "sleep",
+    "date",
+    "pwd",
+    "basename",
+    "dirname",
+    "realpath",
+    "readlink",
+    "which",
+    "type",
+    "printenv",
+    "id",
+    "whoami",
+    "hostname",
+    "uname",
+    "exit",
+    "return",
+    "export",
+    "local",
+    "readonly",
+    "unset",
+    "shift",
+    "wait",
+    "jq",
+    "column",
+    "tac",
+    "nl",
+    "md5sum",
+    "sha256sum",
+    "shasum",
+    "od",
+    "xxd",
+    "hexdump",
+];
+/// `find` options that write or run something.
+const FIND_ACTIONS: &[&str] = &[
+    "-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls",
+];
+/// Keywords after which a command is a condition: its failure stops no `set -e`.
+const CONDITIONS: &[&str] = &["if", "elif", "while", "until", "!"];
+
 /// [`only_scratch_work`], or the line of this file where the reading gave up (for tracing a
 /// command that was not taken for scratch work).
 fn scratch_reading(command: &str, cwd: Option<&str>, known: &str) -> Result<bool, u32> {
-    let lower = command.to_lowercase();
-    let Some(tokens) = lex(&lower) else {
+    let Some(tokens) = lex(command) else {
         return Err(line!());
     };
-    let cwd = cwd.map(|cwd| crate::check::normalize_path(&cwd.to_lowercase()));
+    let cwd = cwd.map(crate::check::normalize_path);
     let cwd = cwd.as_deref();
     let known = known.to_lowercase();
+    let values = variables(&tokens, cwd);
 
-    // What every variable holds: the same kind of value at every assignment, or not known.
-    let mut values: HashMap<String, Value> = HashMap::new();
-    let mut at_start = true;
-    for token in &tokens {
-        match token {
-            Token::Op(_) => at_start = true,
-            Token::Word(word) => {
-                let assignment = word.split_once('=').filter(|(name, _)| {
-                    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                });
-                match assignment {
-                    Some((name, value)) if at_start => {
-                        let value = value_of(value, &values, cwd);
-                        let merged = match values.get(name) {
-                            Some(old) if *old != value => Value::Unknown,
-                            _ => value,
-                        };
-                        values.insert(name.to_owned(), merged);
-                    }
-                    _ if matches!(word.as_str(), "export" | "local" | "readonly" | "declare") => {}
-                    _ => at_start = false,
-                }
-            }
-        }
-    }
     // Variables every assignment of which is a fresh `mktemp`: a folder this very command made,
     // which a `cd` into cannot miss (short of `mktemp` itself failing).
     let mut fresh: Vec<String> = Vec::new();
@@ -495,19 +544,11 @@ fn scratch_reading(command: &str, cwd: Option<&str>, known: &str) -> Result<bool
             }
         }
     }
-    // A variable read by `read` or set in a loop header may hold anything.
-    for window in tokens.windows(2) {
-        if let [Token::Word(verb), Token::Word(name)] = window {
-            if matches!(verb.as_str(), "read" | "for") {
-                values.insert(name.clone(), Value::Unknown);
-            }
-        }
-    }
 
-    // The simple commands, each with the operator after it.
-    // Each with the operator after it, those before it, and whether it stands in a function's
-    // body, which runs where it is called.
+    // The simple commands, each with the operator after it, those before it, and whether it
+    // stands in a function's body, which runs where it is called.
     let mut commands: Vec<Simple> = Vec::new();
+    let mut functions: Vec<String> = Vec::new();
     let mut words: Vec<String> = Vec::new();
     let mut before: Vec<Op> = Vec::new();
     let mut braces: Vec<bool> = Vec::new();
@@ -521,11 +562,15 @@ fn scratch_reading(command: &str, cwd: Option<&str>, known: &str) -> Result<bool
                     && matches!(tokens.get(index + 1), Some(Token::Op(Op::OpenParen)))
                     && matches!(tokens.get(index + 2), Some(Token::Op(Op::CloseParen)))
                 {
+                    functions.push(word.clone());
                     index += 3;
                     function_next = true;
                     continue;
                 }
                 if words.is_empty() && word == "function" {
+                    if let Some(Token::Word(name)) = tokens.get(index + 1) {
+                        functions.push(name.clone());
+                    }
                     index += 2;
                     function_next = true;
                     continue;
@@ -560,10 +605,12 @@ fn scratch_reading(command: &str, cwd: Option<&str>, known: &str) -> Result<bool
     }
 
     let mut in_temp = false;
-    // A `cd` joined by `&&` only: past the chain, a failed `cd` leaves the shell where it was.
+    // A `cd` that may have failed with the shell going on: past its `&&` chain, the shell may be
+    // where it started.
     let mut fragile = false;
     let mut errexit = false;
-    let mut stack: Vec<bool> = Vec::new();
+    // What a subshell changes ends with it.
+    let mut stack: Vec<(bool, bool, bool)> = Vec::new();
     let mut wrote = false;
     for (position, (words, after, before, in_function)) in commands.iter().enumerate() {
         // The operator before the one being read, to tell a line continued after `&&`; only an
@@ -581,9 +628,11 @@ fn scratch_reading(command: &str, cwd: Option<&str>, known: &str) -> Result<bool
                     if stack.len() >= MAX_DEPTH {
                         return Err(line!());
                     }
-                    stack.push(in_temp);
+                    stack.push((in_temp, fragile, errexit));
                 }
-                Op::CloseParen => in_temp = stack.pop().unwrap_or(false),
+                Op::CloseParen => {
+                    (in_temp, fragile, errexit) = stack.pop().unwrap_or((false, false, false));
+                }
                 Op::Semi | Op::Newline | Op::Or if fragile => {
                     in_temp = false;
                     fragile = false;
@@ -593,23 +642,20 @@ fn scratch_reading(command: &str, cwd: Option<&str>, known: &str) -> Result<bool
         }
         // Keywords and assignments ahead of the program.
         let mut words: &[String] = words;
+        let mut condition = false;
         while let Some(first) = words.first() {
             let assignment = first.split_once('=').is_some_and(|(name, _)| {
                 !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
             });
+            if CONDITIONS.contains(&first.as_str()) {
+                condition = true;
+            }
             if KEYWORDS.contains(&first.as_str()) || assignment {
                 words = &words[1..];
             } else {
                 break;
             }
         }
-        let Some(verb) = words.first().map(String::as_str) else {
-            continue;
-        };
-        if verb == "for" {
-            continue;
-        }
-        let args = &words[1..];
         // A function's body runs where it is called: in the temporary directory only when the
         // `cd` there cannot have failed unnoticed.
         let here = in_temp && !(*in_function && fragile);
@@ -618,10 +664,15 @@ fn scratch_reading(command: &str, cwd: Option<&str>, known: &str) -> Result<bool
             Place::Relative => in_temp,
             Place::Workspace | Place::Other => false,
         };
-        // Redirects.
+        // Redirects, wherever they stand (`> out cmd` too), and a here-document.
         let mut plain: Vec<&str> = Vec::new();
-        let mut iter = args.iter();
+        let mut here_doc = false;
+        let mut iter = words.iter();
         while let Some(word) = iter.next() {
+            if word == HERE_DOC {
+                here_doc = true;
+                continue;
+            }
             let bare = word.trim_start_matches(|c: char| c.is_ascii_digit());
             let bare = bare.strip_prefix('&').unwrap_or(bare);
             if let Some(target) = bare.strip_prefix(">>").or_else(|| bare.strip_prefix('>')) {
@@ -646,10 +697,13 @@ fn scratch_reading(command: &str, cwd: Option<&str>, known: &str) -> Result<bool
                 plain.push(word.as_str());
             }
         }
-        if CLOSERS.contains(&verb) {
+        let Some((&verb, args)) = plain.split_first() else {
+            continue;
+        };
+        if verb == "for" || CLOSERS.contains(&verb) {
             continue;
         }
-        let operands: Vec<&str> = plain
+        let operands: Vec<&str> = args
             .iter()
             .copied()
             .filter(|word| !word.starts_with('-'))
@@ -659,6 +713,15 @@ fn scratch_reading(command: &str, cwd: Option<&str>, known: &str) -> Result<bool
                 matches!(next.first().map(String::as_str), Some("exit" | "return"))
             })
         };
+        // A function defined here runs where it is called: only where the shell surely is in
+        // the temporary directory.
+        // Within the `&&` chain of a `cd`, the `cd` has succeeded; past it, `in_temp` is off.
+        if functions.iter().any(|name| name == verb) {
+            if !here {
+                return Err(line!());
+            }
+            continue;
+        }
         match verb {
             "cd" | "pushd" => {
                 let [target] = operands.as_slice() else {
@@ -666,7 +729,7 @@ fn scratch_reading(command: &str, cwd: Option<&str>, known: &str) -> Result<bool
                 };
                 let root = matches!(
                     target.trim_end_matches('/'),
-                    "/tmp" | "/private/tmp" | "/var/tmp" | "$tmpdir" | "${tmpdir}"
+                    "/tmp" | "/private/tmp" | "/var/tmp" | "$TMPDIR" | "${TMPDIR}"
                 );
                 match place(target, &values, cwd) {
                     Place::Temp => {}
@@ -690,8 +753,12 @@ fn scratch_reading(command: &str, cwd: Option<&str>, known: &str) -> Result<bool
                 match after {
                     _ if made => fragile = false,
                     Some(Op::Or) if next_is_exit() => fragile = false,
-                    Some(Op::And) => fragile = !errexit,
-                    _ if errexit => fragile = false,
+                    // A failed `cd` in an `&&` list stops the list, not the shell, `set -e` or
+                    // not: what follows the list may run where the shell started.
+                    Some(Op::And) => fragile = true,
+                    Some(Op::Semi | Op::Newline) | None if errexit && !condition => {
+                        fragile = false;
+                    }
                     // `cd /tmp/x; rm -rf *`: a failed `cd` runs the rest here.
                     _ => return Err(line!()),
                 }
@@ -699,16 +766,24 @@ fn scratch_reading(command: &str, cwd: Option<&str>, known: &str) -> Result<bool
             }
             "popd" => return Err(line!()),
             "set" => {
-                if args.iter().any(|arg| {
-                    (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('e'))
-                        || arg == "errexit"
-                }) {
-                    errexit = true;
+                let mut words = args.iter().peekable();
+                while let Some(arg) = words.next() {
+                    let on = arg.starts_with('-');
+                    if !(on || arg.starts_with('+')) || arg.starts_with("--") {
+                        continue;
+                    }
+                    if arg[1..] == *"o" {
+                        if words.peek().is_some_and(|name| **name == "errexit") {
+                            errexit = on;
+                        }
+                    } else if arg[1..].contains('e') {
+                        errexit = on;
+                    }
                 }
             }
             "trap" => {
                 // Its command runs at exit: whatever it deletes must be scratch.
-                let Some(handler) = plain.first() else {
+                let Some(handler) = args.first() else {
                     continue;
                 };
                 let Some(inner) = lex(handler) else {
@@ -756,11 +831,12 @@ fn scratch_reading(command: &str, cwd: Option<&str>, known: &str) -> Result<bool
                 wrote = true;
             }
             "tar" => {
-                // Creating or extracting writes where the shell is, or to its `-f` file.
-                let mode = args.first().map(String::as_str).unwrap_or_default();
+                // Creating or extracting writes where the shell is, to its `-f` file and into its
+                // `-C` folder: every path it names must be scratch.
+                let mode = args.first().copied().unwrap_or_default();
                 let writes = mode.trim_start_matches('-').contains(['c', 'x', 'r', 'u']);
                 if writes {
-                    if !here && !operands.iter().all(|operand| scratch(operand, false)) {
+                    if !here || !operands.iter().all(|operand| scratch(operand, here)) {
                         return Err(line!());
                     }
                     wrote = true;
@@ -776,13 +852,21 @@ fn scratch_reading(command: &str, cwd: Option<&str>, known: &str) -> Result<bool
                         return Err(line!());
                     }
                     wrote = true;
+                } else if verb == "perl" {
+                    // Any other perl runs code.
+                    return Err(line!());
+                }
+            }
+            "find" => {
+                if args.iter().any(|word| FIND_ACTIONS.contains(word)) {
+                    return Err(line!());
                 }
             }
             "git" => {
-                let mut rest: &[String] = args;
+                let mut rest: &[&str] = args;
                 let mut dir_scratch = here;
                 loop {
-                    match rest.first().map(String::as_str) {
+                    match rest.first().copied() {
                         Some("-c") => rest = rest.get(2..).unwrap_or(&[]),
                         Some("-C") => {
                             let Some(dir) = rest.get(1) else {
@@ -798,7 +882,7 @@ fn scratch_reading(command: &str, cwd: Option<&str>, known: &str) -> Result<bool
                         _ => break,
                     }
                 }
-                let sub = rest.first().map(String::as_str).unwrap_or_default();
+                let sub = rest.first().copied().unwrap_or_default();
                 if matches!(
                     sub,
                     "push" | "fetch" | "pull" | "clone" | "submodule" | "remote"
@@ -817,50 +901,113 @@ fn scratch_reading(command: &str, cwd: Option<&str>, known: &str) -> Result<bool
                 || verb == "pip"
                 || verb == "pip3" =>
             {
-                if !pip_into_scratch(verb, args, &values, cwd, &known) {
+                let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+                if !pip_into_scratch(verb, &args, &values, cwd, &known) {
                     return Err(line!());
                 }
                 wrote = true;
             }
-            _ if verb.starts_with("python")
+            _ if (verb.starts_with("python")
                 || verb.ends_with("/python")
-                || verb.ends_with("/python3") =>
+                || verb.ends_with("/python3"))
+                && args.first() == Some(&"-m")
+                && matches!(args.get(1), Some(&("venv" | "virtualenv" | "pip"))) =>
             {
-                if args.first().map(String::as_str) == Some("-m") {
-                    match args.get(1).map(String::as_str) {
-                        Some("venv" | "virtualenv") => {
-                            let Some(dir) = args.iter().skip(2).find(|word| !word.starts_with('-'))
-                            else {
-                                return Err(line!());
-                            };
-                            if !scratch(dir, here) {
-                                return Err(line!());
-                            }
-                            wrote = true;
-                        }
-                        Some("pip") => {
-                            if !pip_into_scratch(verb, &args[1..], &values, cwd, &known) {
-                                return Err(line!());
-                            }
-                            wrote = true;
-                        }
-                        _ => {}
+                if args.get(1) == Some(&"pip") {
+                    let args: Vec<String> = args[1..].iter().map(|arg| (*arg).to_owned()).collect();
+                    if !pip_into_scratch(verb, &args, &values, cwd, &known) {
+                        return Err(line!());
+                    }
+                } else {
+                    let Some(dir) = args.iter().skip(2).find(|word| !word.starts_with('-')) else {
+                        return Err(line!());
+                    };
+                    if !scratch(dir, here) {
+                        return Err(line!());
                     }
                 }
+                wrote = true;
             }
+            _ if READERS.contains(&verb) => {}
             _ => {
-                // Anything else must write nothing of its own words: a test run, a read, a print.
-                let joined = std::iter::once(verb)
-                    .chain(plain.iter().copied())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                if crate::check::writes_file(&joined) {
+                // A program run (a script, an interpreter, a build or test tool): it may write
+                // anything, so only where the shell surely is in the temporary directory, on
+                // files there, and never on code it reads from a here-document (`python3 - <<EOF`)
+                // or a path it is handed past the temporary directory.
+                if !here || here_doc {
                     return Err(line!());
+                }
+                let paths = std::iter::once(verb).chain(args.iter().map(|arg| {
+                    // `--output=/work/x`: the value of an option is a path too.
+                    arg.split_once('=').map_or(*arg, |(_, value)| value)
+                }));
+                for path in paths {
+                    if path.starts_with('-') {
+                        continue;
+                    }
+                    if path.contains('/') && !scratch(path, here) {
+                        return Err(line!());
+                    }
                 }
             }
         }
     }
     Ok(wrote)
+}
+
+/// What every variable of `tokens` holds: the same kind of value at every assignment, or not
+/// known. An assignment after a keyword (`then OUT=out`) counts; a variable `read` sets or a loop
+/// header names may hold anything (review of #228).
+fn variables(tokens: &[Token], cwd: Option<&str>) -> HashMap<String, Value> {
+    let mut values: HashMap<String, Value> = HashMap::new();
+    let mut at_start = true;
+    for token in tokens {
+        match token {
+            Token::Op(_) => at_start = true,
+            Token::Word(word) => {
+                let assignment = word.split_once('=').filter(|(name, _)| {
+                    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                });
+                match assignment {
+                    Some((name, value)) if at_start => {
+                        let value = value_of(value, &values, cwd);
+                        let merged = match values.get(name) {
+                            Some(old) if *old != value => Value::Unknown,
+                            _ => value,
+                        };
+                        values.insert(name.to_owned(), merged);
+                    }
+                    _ if matches!(word.as_str(), "export" | "local" | "readonly" | "declare")
+                        || KEYWORDS.contains(&word.as_str()) => {}
+                    _ => at_start = false,
+                }
+            }
+        }
+    }
+    for (index, token) in tokens.iter().enumerate() {
+        let Token::Word(verb) = token else {
+            continue;
+        };
+        match verb.as_str() {
+            "read" | "mapfile" | "readarray" => {
+                for next in &tokens[index + 1..] {
+                    let Token::Word(name) = next else {
+                        break;
+                    };
+                    if !name.starts_with('-') {
+                        values.insert(name.clone(), Value::Unknown);
+                    }
+                }
+            }
+            "for" | "select" => {
+                if let Some(Token::Word(name)) = tokens.get(index + 1) {
+                    values.insert(name.clone(), Value::Unknown);
+                }
+            }
+            _ => {}
+        }
+    }
+    values
 }
 
 /// Whether one command of a `trap` handler writes only scratch: a delete of temporary paths, or
