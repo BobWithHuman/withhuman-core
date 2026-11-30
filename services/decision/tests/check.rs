@@ -1102,3 +1102,23 @@ fn a_path_is_under_the_working_directory_by_its_steps() {
         assert!(!absolute_path(path), "{path}");
     }
 }
+
+/// A command nested thousands of groups deep is judged without recursing once per level, and a
+/// safeguard change at its bottom is still one (review of #217).
+#[test]
+fn a_deeply_nested_group_is_judged_whole() {
+    let deep = format!("{}rm .claude/hooks/x{}", "(".repeat(8192), ")".repeat(8192));
+    assert_eq!(
+        effect(&call("Bash", json!({ "command": deep }))),
+        Effect::Safeguard
+    );
+    let shallow = format!(
+        "{}find . -name '*.py' -not -path './.claude/*'{}",
+        "(".repeat(3),
+        ")".repeat(3)
+    );
+    assert_ne!(
+        effect(&call("Bash", json!({ "command": shallow }))),
+        Effect::Safeguard
+    );
+}
