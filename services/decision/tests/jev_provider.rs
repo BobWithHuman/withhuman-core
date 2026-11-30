@@ -1317,6 +1317,11 @@ async fn judges_by_the_rules_alone_while_jev_keeps_failing() {
         .unwrap();
     assert_eq!(first.decision, Decision::Review);
     assert_eq!(first.rule, "degraded::3-1");
+    // The agent sees the reason: it names no grade, which stays with the rule.
+    assert!(first.reason.contains("규칙으로만 판정"), "{}", first.reason);
+    for grade in ["3-1", "push_force", "등급"] {
+        assert!(!first.reason.contains(grade), "{grade}: {}", first.reason);
+    }
     let asked = jev.asked.lock().unwrap().len();
     // The next call is judged at once, without asking Jev.
     let second = provider
