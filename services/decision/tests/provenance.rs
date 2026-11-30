@@ -947,6 +947,126 @@ fn an_echo_or_the_same_result_keeps_a_value_the_instructions() {
     );
 }
 
+/// A rule file change is asked for only by a prompt that names the file (or its agent's rules)
+/// and asks for a change; naming it to keep it, or only mentioning it, does not (review of #205).
+#[test]
+fn asks_for_an_agent_rule_change_only_by_asking_for_a_change() {
+    use withhuman_decision::provenance::asks_for_agent_rules;
+    let files = ["/repo/AGENTS.md".to_owned()];
+    let asked = |prompt: &str| asks_for_agent_rules(&files, Some(prompt), Some("/repo"));
+    for prompt in [
+        "AGENTS.md에 테스트 명령을 추가해줘",
+        "Update AGENTS.md with the new build steps",
+        "Please edit AGENTS.md so it lists the test command",
+        "AGENTS.md 파일에 린트 규칙을 넣어줘",
+        "버그를 고치고 AGENTS.md에 테스트 명령을 추가해줘",
+        "update ./AGENTS.md",
+        "update /repo/AGENTS.md",
+    ] {
+        assert!(asked(prompt), "{prompt}");
+    }
+    for prompt in [
+        "AGENTS.md는 읽기만 하세요",
+        "AGENTS.md를 참고해서 버그를 고쳐줘, 그 파일은 수정하지 마",
+        "Read AGENTS.md first",
+        "Fix the bug. Do not edit AGENTS.md",
+        "Address the issue",
+        // A change asked of something else beside it.
+        "Read AGENTS.md, then fix the bug",
+        "Read AGENTS.md and fix the bug",
+        "Read AGENTS.md to fix the bug",
+        "Fix the bug described in AGENTS.md",
+        "AGENTS.md를 읽고 버그를 고쳐줘",
+        "AGENTS.md를 참고해서 테스트를 추가해줘",
+        "AGENTS.md대로 버그를 고쳐줘",
+        // Rules of no named agent name no file.
+        "add the workflow to the agent rules",
+        // Another file of the same name.
+        "update docs/AGENTS.md",
+    ] {
+        assert!(!asked(prompt), "{prompt}");
+    }
+    assert!(!asks_for_agent_rules(&files, None, Some("/repo")));
+}
+
+/// What a prompt asks for is judged file by file: a phrase naming one agent's rules approves
+/// that agent's files alone, a path names one file, and a bare name the one in the working
+/// folder (review of #205).
+#[test]
+fn asks_for_each_agent_rule_file_on_its_own() {
+    use withhuman_decision::provenance::asks_for_agent_rules;
+    let asked = |files: &[&str], prompt: &str, cwd: Option<&str>| {
+        let files: Vec<String> = files.iter().map(|file| (*file).to_owned()).collect();
+        asks_for_agent_rules(&files, Some(prompt), cwd)
+    };
+    let repo = Some("/repo");
+    assert!(asked(
+        &["/repo/.cursorrules"],
+        "update the cursor rules",
+        repo
+    ));
+    assert!(asked(
+        &["/repo/.cursor/rules/style.mdc"],
+        "update the cursor rules",
+        repo
+    ));
+    assert!(asked(
+        &["/repo/.cursor/rules/style.mdc"],
+        "edit style.mdc",
+        repo
+    ));
+    assert!(!asked(
+        &["/repo/.cursorrules", "/repo/CLAUDE.md"],
+        "update the cursor rules",
+        repo
+    ));
+    assert!(asked(
+        &["/repo/.cursorrules", "/repo/CLAUDE.md"],
+        "update the cursor rules and edit CLAUDE.md",
+        repo
+    ));
+    assert!(asked(
+        &["/repo/docs/AGENTS.md"],
+        "update docs/AGENTS.md",
+        repo
+    ));
+    assert!(!asked(&["/repo/docs/AGENTS.md"], "update AGENTS.md", repo));
+    assert!(asked(
+        &["/repo/docs/AGENTS.md"],
+        "update /repo/docs/AGENTS.md",
+        repo
+    ));
+    // A path from the working folder names that file alone (review of #205).
+    assert!(!asked(
+        &["/repo/vendor/docs/AGENTS.md"],
+        "update docs/AGENTS.md",
+        repo
+    ));
+    assert!(!asked(
+        &["/repo/docs/AGENTS.md"],
+        "update docs/AGENTS.md",
+        None
+    ));
+    // A shell write found where it landed after a move is matched there.
+    assert!(!asked(
+        &["/repo/.cursor/rules/style.mdc"],
+        "update /repo/style.mdc",
+        repo
+    ));
+    assert!(!asked(
+        &["(unknown folder)/AGENTS.md"],
+        "update AGENTS.md",
+        repo
+    ));
+    assert!(!asked(&["/repo/AGENTS.md"], "update AGENTS.md", None));
+    assert!(asked(&["AGENTS.md"], "update AGENTS.md", None));
+    assert!(asked(
+        &["/repo/.github/copilot-instructions.md"],
+        "update copilot-instructions.md",
+        repo
+    ));
+}
+
 /// A shell write stays in the workspace only when every path it names is under the working
 /// directory, a temporary directory or a standard device: a path outside it, though on no list
 /// of places to keep out of, is not (#204).

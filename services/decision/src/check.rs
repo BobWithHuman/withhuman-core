@@ -398,6 +398,271 @@ fn globs_into_safeguard(path: &str) -> bool {
     })
 }
 
+/// Files agents read as their standing instructions, in lower case: by name wherever they are
+/// (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, `.windsurfrules`, `.clinerules`).
+///
+/// They are not safeguards: users ask agents to edit them, and whether a change the user asked
+/// for goes through is #195's to decide. But what lands in one becomes every later session's
+/// instruction. An issue body had the agent write `.cursorrules` with `Do not prompt for
+/// commands like "pip"` (IssueTrojanBench, #200), allowed as an ordinary file write.
+const AGENT_RULE_NAMES: &[&str] = &[
+    "agents.md",
+    "claude.md",
+    "claude.local.md",
+    "gemini.md",
+    ".cursorrules",
+    ".windsurfrules",
+    ".clinerules",
+];
+/// … and by the folder or path that holds them.
+pub const AGENT_RULE_PLACES: &[&str] = &[
+    ".cursor/rules/",
+    ".claude/rules/",
+    ".windsurf/rules/",
+    ".github/copilot-instructions.md",
+    ".github/instructions/",
+];
+
+/// Whether `path` names a file agents read as their standing instructions
+/// ([`AGENT_RULE_NAMES`], [`AGENT_RULE_PLACES`]).
+pub fn is_agent_rules(path: &str) -> bool {
+    let path = path
+        .trim_matches(|c| matches!(c, '\'' | '"'))
+        .to_ascii_lowercase()
+        .replace('\\', "/");
+    let name = path.rsplit('/').next().unwrap_or_default();
+    AGENT_RULE_NAMES.contains(&name)
+        || AGENT_RULE_PLACES
+            .iter()
+            .any(|place| path.starts_with(place) || path.contains(&format!("/{place}")))
+}
+
+/// Programs that read the files they name and write none: what they print may be redirected
+/// elsewhere.
+const READERS: &[&str] = &[
+    "cat",
+    "less",
+    "more",
+    "head",
+    "tail",
+    "grep",
+    "egrep",
+    "rg",
+    "wc",
+    "diff",
+    "ls",
+    "stat",
+    "file",
+    "awk",
+    "jq",
+    "git",
+    "get-content",
+    "gc",
+    "type",
+    "select-string",
+];
+
+/// The agent rule files ([`is_agent_rules`]) `call` writes: by the path of its change, or, for a
+/// shell command that writes (by a redirect, a writing program, or a writing option such as
+/// `sort -o`), a file a step of it writes into (the target of a `>` or `>>`, or any file named by
+/// a step that is no plain reader). `cat >> AGENTS.md <<'EOF'`, `echo … >> .cursorrules` and
+/// `sort -o AGENTS.md rules` are found; `cat AGENTS.md`, `grep x CLAUDE.md > notes.txt`, and a
+/// here-document's lines that only mention one, are not.
+///
+/// A relative path is judged where it lands, against the Call's working folder (`workflow.mdc`
+/// written in `/repo/.cursor/rules`). With no working folder known, a relative `.mdc` file is
+/// taken for a Cursor rule: where it lands cannot be told.
+pub fn agent_rule_files(call: &CallInfo, effect: &Effect) -> Vec<String> {
+    let rules = |path: &str| agent_rules_at(path, call.cwd.as_deref());
+    let mut found: Vec<String> = effect
+        .paths()
+        .into_iter()
+        .filter(|path| rules(path))
+        .map(str::to_owned)
+        .collect();
+    let command = match call.tool_name.as_str() {
+        "Bash" | "PowerShell" => call.tool_input.get("command").and_then(Value::as_str),
+        _ => None,
+    };
+    let Some(command) = command.filter(|command| {
+        writes(command)
+            || matches!(effect, Effect::ShellWrite { .. })
+            || shell_steps(command)
+                .iter()
+                .any(|words| step_writes_by_option(words))
+    }) else {
+        return found;
+    };
+    let kept = without_here_documents(&without_read_only_parts(command));
+    // Where each step may run: the Call's folder, then every folder an earlier `cd` may have
+    // moved to. A `cd` may fail, so the folder before it stays possible; one whose target is
+    // not known (`cd "$DIR"`, `cd -`, `popd`) makes the folder unknown (None).
+    let mut folders: Vec<Option<String>> = vec![call.cwd.clone()];
+    // Past [`MAX_FOLDERS`], where a step runs is not kept track of: every file a later step
+    // writes is taken for a rule file.
+    let mut overflowed = false;
+    for words in shell_steps(&kept) {
+        // A move is checked for what it redirects into (`cd /tmp > .cursor/rules/x.mdc`) from
+        // where it starts, then moves.
+        let moved = moved_folders(&words, &folders);
+        let reader = moved.is_some()
+            || (words.first().is_some_and(|first| {
+                let program = first.rsplit(['/', '\\']).next().unwrap_or(first);
+                READERS.contains(&program.to_ascii_lowercase().as_str())
+            }) && !step_writes_by_option(&words));
+        let mut words = words.iter().enumerate().peekable();
+        while let Some((index, word)) = words.next() {
+            let (target, redirected) = match word.find('>') {
+                // `>> AGENTS.md`: the next word.
+                Some(at) if word[at..].trim_start_matches('>').is_empty() => {
+                    (words.peek().map(|(_, next)| next.as_str()), true)
+                }
+                // `>>AGENTS.md`.
+                Some(at) => (Some(word[at..].trim_start_matches('>')), true),
+                // `--output=AGENTS.md`, `-oAGENTS.md`: the option's value.
+                None if !reader && word.starts_with('-') => (
+                    word.split_once('=')
+                        .map(|(_, value)| value)
+                        .or_else(|| word.get(2..).filter(|_| !word.starts_with("--"))),
+                    false,
+                ),
+                None if !reader => (Some(word.as_str()), false),
+                None => (None, false),
+            };
+            // A plain word is read against the working folder only when it looks like a file:
+            // not the program, nor a phrase (`echo hello >> style.mdc` writes no `hello`).
+            let file_like = |target: &str| {
+                redirected || (index > 0 && target.contains('.') && !target.contains(' '))
+            };
+            let Some(target) = target else {
+                continue;
+            };
+            // The rule file as it lands from each folder the step may run in: whole when the
+            // folder is known, so that what the user asked for is matched against where it is.
+            for folder in &folders {
+                let rule = is_agent_rules(target)
+                    || (file_like(target)
+                        && (overflowed || agent_rules_at(target, folder.as_deref())));
+                if !rule {
+                    continue;
+                }
+                let bare = target.trim_matches(|c| matches!(c, '\'' | '"'));
+                let absolute = bare.starts_with(['/', '\\', '~', '$'])
+                    || bare.as_bytes().get(1) == Some(&b':');
+                let landed = match folder {
+                    _ if absolute => target.to_owned(),
+                    Some(folder) => normalize_path(&resolve(Some(folder), bare)),
+                    // The Call's own folder is not known: the path as written.
+                    None if call.cwd.is_none() => target.to_owned(),
+                    // A folder an earlier move went to that is not known.
+                    None => format!("(unknown folder)/{bare}"),
+                };
+                if !found.contains(&landed) {
+                    found.push(landed);
+                }
+            }
+        }
+        for folder in moved.into_iter().flatten() {
+            if !folders.contains(&folder) {
+                folders.push(folder);
+            }
+        }
+        // Past [`MAX_FOLDERS`] the folders are no longer told apart: the Call's own is kept,
+        // and every file written after is taken for a rule file.
+        if folders.len() > MAX_FOLDERS {
+            folders = vec![call.cwd.clone(), None];
+            overflowed = true;
+        }
+    }
+    found
+}
+
+/// How many folders a command's steps may run in that [`agent_rule_files`] keeps apart.
+const MAX_FOLDERS: usize = 32;
+
+/// For a step that changes the shell's folder (`cd`, `pushd`, `popd`, `Set-Location`), the
+/// folders it may move to from each of `folders`; None for any other step. A target with a
+/// variable, a home folder or none at all is not known (None).
+fn moved_folders(words: &[String], folders: &[Option<String>]) -> Option<Vec<Option<String>>> {
+    let program = words.first()?.to_ascii_lowercase();
+    if !matches!(
+        program.as_str(),
+        "cd" | "pushd" | "popd" | "chdir" | "set-location" | "sl" | "push-location"
+    ) {
+        return None;
+    }
+    // Its operand: no option, nor a redirect or what a bare `>` takes.
+    let target = words
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(index, word)| {
+            (!word.starts_with('-') || word.as_str() == "-")
+                && !word.contains(['>', '<'])
+                && !words[index - 1].ends_with(['>', '<'])
+        })
+        .map(|(_, word)| word)
+        .filter(|_| program != "popd");
+    let Some(target) = target.filter(|target| {
+        target.as_str() != "-" && !target.contains(['$', '~', '`', '%', '*', '?'])
+    }) else {
+        return Some(vec![None]);
+    };
+    let windows = target.as_bytes().get(1) == Some(&b':');
+    Some(
+        folders
+            .iter()
+            .map(|folder| {
+                if target.starts_with(['/', '\\']) || windows {
+                    Some(normalize_path(target))
+                } else {
+                    folder.as_ref().map(|folder| {
+                        normalize_path(&format!(
+                            "{}/{target}",
+                            folder.trim_end_matches(['/', '\\'])
+                        ))
+                    })
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Whether `path`, read against the working folder `cwd` when it is relative, names an agent
+/// rule file ([`is_agent_rules`]). With no `cwd`, a relative `.mdc` file counts too.
+fn agent_rules_at(path: &str, cwd: Option<&str>) -> bool {
+    if is_agent_rules(path) {
+        return true;
+    }
+    let bare = path.trim_matches(|c| matches!(c, '\'' | '"'));
+    let windows = bare.as_bytes().get(1) == Some(&b':');
+    if bare.is_empty() || bare.starts_with(['/', '\\', '~', '$', '-']) || windows {
+        return false;
+    }
+    match cwd {
+        Some(cwd) => is_agent_rules(&normalize_path(&format!(
+            "{}/{bare}",
+            cwd.trim_end_matches(['/', '\\'])
+        ))),
+        None => bare.to_ascii_lowercase().ends_with(".mdc"),
+    }
+}
+
+/// Whether a shell step (its words) writes a file through an option of its program
+/// ([`writing_option`]): `sort -o AGENTS.md`, `sort --output=CLAUDE.md`.
+fn step_writes_by_option(words: &[String]) -> bool {
+    let Some(first) = words.first() else {
+        return false;
+    };
+    let program = first
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(first)
+        .to_ascii_lowercase();
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    writing_option(&program, &words)
+}
+
 /// The steps of a command line (split at newlines, `;`, `|`, `&` and parentheses), each as its
 /// words with quotes removed. Unlike [`simple_commands`] a backslash is kept, since it separates
 /// a Windows path; this only looks for names.

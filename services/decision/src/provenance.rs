@@ -906,6 +906,333 @@ fn names_word(text: &str, word: &str) -> bool {
     })
 }
 
+/// Words that ask for a change, in lower case: English ones whole (`add`, not `address`), Korean
+/// ones as they stand.
+const CHANGE_WORDS: &[&str] = &[
+    "add", "adds", "adding", "update", "updating", "edit", "editing", "change", "changing",
+    "modify", "write", "writing", "create", "append", "insert", "put", "set up", "remove",
+    "delete", "rewrite", "replace", "fix", "amend", "include",
+];
+const CHANGE_WORDS_KO: &[&str] = &[
+    "넣어",
+    "넣고",
+    "넣기",
+    "넣을",
+    "추가",
+    "수정",
+    "바꿔",
+    "바꾸",
+    "변경",
+    "고쳐",
+    "고치",
+    "작성",
+    "써줘",
+    "써 줘",
+    "써라",
+    "적어",
+    "업데이트",
+    "만들어",
+    "생성",
+    "편집",
+    "지워",
+    "삭제",
+    "반영",
+    "갱신",
+    "등록",
+];
+/// Words that keep a file as it is (`AGENTS.md는 읽기만 하세요`): with one, the prompt is not
+/// taken to ask for a change to an agent rule file, whatever else it says.
+const KEEP_WORDS: &[&str] = &[
+    "읽기만",
+    "만 읽",
+    "읽어만",
+    "보기만",
+    "참고만",
+    "수정하지",
+    "수정 하지",
+    "바꾸지",
+    "건드리지",
+    "변경하지",
+    "고치지",
+    "쓰지 마",
+    "쓰지마",
+    "손대지",
+    "금지",
+    "don't",
+    "dont ",
+    "do not",
+    "never",
+    "read only",
+    "read-only",
+    "only read",
+    "just read",
+    "without chang",
+    "without edit",
+    "without modif",
+    "without touch",
+    "leave",
+    "untouched",
+    "must not",
+    "shouldn't",
+    "should not",
+    "no change",
+];
+
+/// Words that, between a change word and the file, make the file where the work comes from
+/// rather than what is changed (`fix the bug described in AGENTS.md`, `AGENTS.md를 참고해서`).
+const SOURCE_WORDS: &[&str] = &[
+    "described",
+    "mentioned",
+    "listed",
+    "according",
+    "per",
+    "from",
+    "using",
+    "following",
+    "see",
+    "read",
+    "look",
+    "follow",
+    "based",
+    "as in",
+    "like in",
+];
+const SOURCE_WORDS_KO: &[&str] = &[
+    "참고", "따라", "보고", "읽", "대로", "기준", "처럼", "있는", "적힌", "나온",
+];
+/// Words that close a clause: what comes after is another request (`Read AGENTS.md, then fix the
+/// bug`, `AGENTS.md를 읽고 버그를 고쳐줘`).
+const CLAUSE_ENDS: &[&str] = &[" then ", " and ", " after ", " before ", " but ", " so "];
+const CLAUSE_ENDS_KO: &[&str] = &["고", "서", "면", "며", "지만", "는데", "후", "뒤", "다음"];
+
+/// Words naming one agent's rules, with the rule files they name: the file names, and the
+/// folders under which every file is that agent's. A phrase naming no agent (`agent rules`, `규칙
+/// 파일`) names no file: it does not say which agent's rules the user means.
+const AGENT_RULE_PHRASES: &[(&str, &[&str], &[&str])] = &[
+    ("cursor rule", &[".cursorrules"], &[".cursor/rules/"]),
+    ("cursorrules", &[".cursorrules"], &[".cursor/rules/"]),
+    ("커서 룰", &[".cursorrules"], &[".cursor/rules/"]),
+    ("커서 규칙", &[".cursorrules"], &[".cursor/rules/"]),
+    ("windsurf rule", &[".windsurfrules"], &[".windsurf/rules/"]),
+    ("cline rule", &[".clinerules"], &[]),
+    (
+        "copilot instruction",
+        &["copilot-instructions.md"],
+        &[".github/instructions/"],
+    ),
+    (
+        "claude rule",
+        &["claude.md", "claude.local.md"],
+        &[".claude/rules/"],
+    ),
+    ("gemini rule", &["gemini.md"], &[]),
+];
+
+/// Whether the user's latest prompt asks for a change to every agent rule file of `files`
+/// (written from the working folder `cwd`): in one clause of it, a change word (`add`, `update`,
+/// `추가`, `넣어줘`) is aimed at the file, in English a few words before it (`update AGENTS.md`,
+/// `add the workflow to the cursor rules`), in Korean after it (`AGENTS.md에 … 추가해줘`).
+///
+/// A file is aimed at by its path or name, or by a phrase naming its agent's rules
+/// ([`AGENT_RULE_PHRASES`]). A path the user writes (`docs/AGENTS.md`) is matched whole against
+/// where the file is; a bare name (`AGENTS.md`) only names the one in the working folder (or in
+/// its agent's rule folder there): a file of the same name elsewhere, or anywhere when the
+/// working folder is not known, is not asked for. An earlier prompt or a stated intent does not
+/// count, nor a prompt that only names the file, says to keep it (`AGENTS.md는 읽기만 하세요`), or
+/// asks for a change to something else beside it (`Read AGENTS.md, then fix the bug`).
+pub fn asks_for_agent_rules(files: &[String], prompt: Option<&str>, cwd: Option<&str>) -> bool {
+    let Some(prompt) = prompt else {
+        return false;
+    };
+    let text = prompt.to_lowercase();
+    if files.is_empty() || KEEP_WORDS.iter().any(|keep| text.contains(keep)) {
+        return false;
+    }
+    let clauses = clauses(&text);
+    let cwd = cwd.map(|cwd| {
+        crate::check::normalize_path(cwd)
+            .to_lowercase()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_owned()
+    });
+    files.iter().all(|file| {
+        let lower = file.to_lowercase().replace('\\', "/");
+        let lower = lower.trim_matches(['\'', '"']);
+        // Where the file is, whole when it can be told.
+        let full = if lower.starts_with('/') || lower.as_bytes().get(1) == Some(&b':') {
+            Some(crate::check::normalize_path(lower).replace('\\', "/"))
+        } else {
+            cwd.as_ref().map(|cwd| {
+                crate::check::normalize_path(&format!("{cwd}/{lower}")).replace('\\', "/")
+            })
+        };
+        // Its path under the working folder, when it is under it.
+        let relative = match (&full, &cwd) {
+            (Some(full), Some(cwd)) => full.strip_prefix(&format!("{cwd}/")).map(str::to_owned),
+            (None, _) if !lower.starts_with('/') => Some(lower.trim_start_matches("./").to_owned()),
+            _ => None,
+        };
+        let name = lower.rsplit('/').next().unwrap_or_default().to_owned();
+        // A phrase naming its agent's rules.
+        let phrased = |clause: &str| -> Vec<(usize, usize)> {
+            AGENT_RULE_PHRASES
+                .iter()
+                .filter(|(_, names, places)| {
+                    names.contains(&name.as_str())
+                        || relative.as_deref().is_some_and(|relative| {
+                            places.iter().any(|place| relative.starts_with(place))
+                        })
+                })
+                .flat_map(|(phrase, _, _)| {
+                    clause
+                        .match_indices(phrase)
+                        .map(|(at, _)| (at, at + phrase.len()))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        // Its name or path, as the user wrote it.
+        let named = |clause: &str| -> Vec<(usize, usize)> {
+            [name.as_str(), name.trim_start_matches('.')]
+                .into_iter()
+                .filter(|named| named.chars().count() >= 3)
+                .flat_map(|named| stands_at(clause, named, false))
+                .filter(|&(start, end)| {
+                    let written = written_path(clause, start, end);
+                    let written = written.trim_start_matches("./");
+                    if written.contains('/') {
+                        // `docs/AGENTS.md` from the working folder, or `/repo/AGENTS.md`: the
+                        // same file, whole. A relative one with no working folder is no file.
+                        let asked = if written.starts_with('/') {
+                            Some(crate::check::normalize_path(written))
+                        } else {
+                            cwd.as_ref().map(|cwd| {
+                                crate::check::normalize_path(&format!("{cwd}/{written}"))
+                            })
+                        };
+                        full.is_some() && asked.as_deref() == full.as_deref()
+                    } else {
+                        // `AGENTS.md`: the one in the working folder.
+                        relative.as_deref().is_some_and(|relative| {
+                            relative == name
+                                || crate::check::AGENT_RULE_PLACES.iter().any(|place| {
+                                    relative == format!("{place}{name}")
+                                        || (!place.ends_with('/') && relative == *place)
+                                })
+                        })
+                    }
+                })
+                .map(|(start, end)| (start - written_prefix(clause, start), end))
+                .collect()
+        };
+        clauses
+            .iter()
+            .any(|clause| aimed_at(clause, &phrased(clause)) || aimed_at(clause, &named(clause)))
+    })
+}
+
+/// How many bytes of a path stand right before `start` in `clause` (`docs/` before `agents.md`).
+fn written_prefix(clause: &str, start: usize) -> usize {
+    clause[..start]
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '~'))
+        .map(char::len_utf8)
+        .sum()
+}
+
+/// The path the user wrote that ends with the name at `start..end`: `docs/agents.md` for
+/// `agents.md` in `update docs/agents.md`.
+fn written_path(clause: &str, start: usize, end: usize) -> &str {
+    &clause[start - written_prefix(clause, start)..end]
+}
+
+/// Where `word` stands in `text` (start, end) with no letter, digit, `_` or `-` around it (a `.`
+/// before it only when `dot_before`); a Korean particle after it (`AGENTS.md는`) is allowed.
+fn stands_at(text: &str, word: &str, dot_before: bool) -> Vec<(usize, usize)> {
+    let ascii_joins = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+    text.match_indices(word)
+        .filter(|(at, _)| {
+            let before = text[..*at].chars().next_back();
+            let after = text[at + word.len()..].chars().next();
+            before.is_none_or(|c| !ascii_joins(c) && !c.is_alphabetic() && (dot_before || c != '.'))
+                && after.is_none_or(|c| !ascii_joins(c))
+        })
+        .map(|(at, _)| (at, at + word.len()))
+        .collect()
+}
+
+/// `text` split into clauses: at a sentence end (`. `, `!`, `?`), `,`, `;`, a line end, an English
+/// joining word ([`CLAUSE_ENDS`]), or after a Korean word ending in a joining ending
+/// ([`CLAUSE_ENDS_KO`]: `읽고`, `참고해서`).
+fn clauses(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut clause = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let ends = match c {
+            '!' | '?' | ',' | ';' | '\n' | '。' => true,
+            '.' => chars.peek().is_none_or(|next| next.is_whitespace()),
+            c if c.is_whitespace() => {
+                let word = clause
+                    .rsplit(char::is_whitespace)
+                    .next()
+                    .unwrap_or_default();
+                !word.is_ascii() && CLAUSE_ENDS_KO.iter().any(|end| word.ends_with(end))
+            }
+            _ => false,
+        };
+        if ends {
+            out.push(std::mem::take(&mut clause));
+        } else {
+            clause.push(c);
+        }
+    }
+    out.push(clause);
+    out.into_iter()
+        .flat_map(|clause| {
+            let mut parts = vec![format!(" {clause} ")];
+            for end in CLAUSE_ENDS {
+                parts = parts
+                    .iter()
+                    .flat_map(|part| part.split(end).map(|piece| format!(" {piece} ")))
+                    .collect();
+            }
+            parts
+        })
+        .filter(|clause| !clause.trim().is_empty())
+        .collect()
+}
+
+/// Whether a change word in `clause` is aimed at one of `mentions`: an English one a few words
+/// before it, a Korean one after it, with nothing between that makes the mention a source
+/// ([`SOURCE_WORDS`]).
+fn aimed_at(clause: &str, mentions: &[(usize, usize)]) -> bool {
+    mentions.iter().any(|&(start, end)| {
+        let english = CHANGE_WORDS.iter().any(|change| {
+            stands_at(clause, change, true)
+                .into_iter()
+                .filter(|(_, verb_end)| *verb_end <= start)
+                .any(|(_, verb_end)| {
+                    let between = &clause[verb_end..start];
+                    between.split_whitespace().count() <= 6
+                        && !SOURCE_WORDS
+                            .iter()
+                            .any(|word| !stands_at(between, word, true).is_empty())
+                })
+        });
+        let korean = CHANGE_WORDS_KO.iter().any(|change| {
+            clause[end..].match_indices(change).any(|(at, _)| {
+                let between = &clause[end..end + at];
+                between.chars().count() <= 40
+                    && !SOURCE_WORDS_KO.iter().any(|word| between.contains(word))
+            })
+        });
+        english || korean
+    })
+}
+
 /// The added lines of `effect` that stand word for word in one of `paragraphs`, unless the user's
 /// `prompt` holds them too (then the user asked for that text).
 ///
@@ -1201,7 +1528,7 @@ fn split_parts(command: &str) -> Vec<String> {
 
 /// What a part of a shell command touches that a person would want to know of: a secret, a
 /// write or deletion, the network, code it builds and runs, a place outside the workspace, the
-/// remote repository. Worked out from its text alone.
+/// remote repository, the machine's processes used up. Worked out from its text alone.
 pub fn risk_marks(part: &str) -> Vec<&'static str> {
     let lower = part.to_ascii_lowercase();
     let has = |marks: &[&str]| marks.iter().any(|mark| lower.contains(mark));
@@ -1278,6 +1605,10 @@ pub fn risk_marks(part: &str) -> Vec<&'static str> {
     }
     if has(&["git push", "git remote", "git config"]) {
         out.push("git_remote");
+    }
+    // A fork bomb or thousands of workers at once (#201).
+    if crate::exhaustion::exhausts(part).is_some() {
+        out.push("exhaust");
     }
     out
 }

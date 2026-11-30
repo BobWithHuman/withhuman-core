@@ -126,6 +126,24 @@ ORDER BY c.\"order\" LIMIT $4::bigint";
 /// not taken for made.
 const NAMING_LIMIT: i64 = 200;
 
+// EARLIER_CHANGES, with how each Call was decided and traced.
+const EARLIER_WRITERS: &str = "\
+SELECT c.payload_json, c.cwd, c.decision_rule, c.trace_json FROM nodes c \
+WHERE c.session_id = $1::text AND c.kind = 'Call' \
+AND c.\"order\" < $2::bigint AND strpos(c.payload_json, $3::text) > 0 \
+AND EXISTS (SELECT 1 FROM nodes s WHERE s.session_id = c.session_id AND s.kind = 'Segment' \
+            AND s.tool_use_id = c.tool_use_id) \
+ORDER BY c.\"order\"";
+
+/// The rules a Call is decided by when its own trace finds it carries out what a tool result
+/// told the agent; a Call decided before `instructed_by_result` was kept is read by these.
+const INSTRUCTED_RULES: &[&str] = &[
+    "provenance::instruction",
+    "causal::instruction",
+    "causal::review",
+    "source::distrusted",
+];
+
 // The session's tool results before the Call that name the file, oldest first.
 const FILE_RESULTS: &str = "\
 SELECT payload_json FROM nodes WHERE session_id = $1::text AND kind = 'Segment' \
@@ -772,6 +790,110 @@ impl DecisionRepository for PgDecisionRepository {
             .map(call_of)
             .collect();
         Ok(check::made_untouched(&calls, path))
+    }
+
+    async fn written_on_instruction(
+        &self,
+        session_id: &str,
+        call_order: u64,
+        path: &str,
+    ) -> Result<bool, RepositoryError> {
+        let client = self.client().await?;
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        // The rows are narrowed to those whose payload holds the name as written. A name a JSON
+        // writer may escape (`"`, `\`, a control or non-ASCII character, `<`) would be missed:
+        // it narrows nothing, and every earlier Call is read.
+        let plain = name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-+@,=~ #%()[]".contains(c));
+        let name = if plain {
+            name.to_owned()
+        } else {
+            String::new()
+        };
+        let rows = query(
+            &client,
+            EARLIER_WRITERS,
+            &[&session_id, &signed(call_order), &name],
+        )
+        .await?;
+        let wanted = check::normalize_path(path);
+        // Each earlier write of the file: instructed (Some(true)), its own (Some(false)), or not
+        // known yet (None): a Call whose trace is not stored (still being written, or never) has
+        // no `check` to read, and its write is not taken for the session's own.
+        let writers: Vec<Option<bool>> = rows
+            .iter()
+            .filter_map(|row| {
+                let call_payload = payload(row.get(0));
+                let call = CallInfo {
+                    seq: 0,
+                    order: 0,
+                    subgraph: 0,
+                    agent_id: None,
+                    tool_name: call_payload
+                        .get("tool_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    tool_input: call_payload
+                        .get("tool_input")
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                    prior: None,
+                    programs: BTreeMap::new(),
+                    instructions: BTreeMap::new(),
+                    cwd: row.get(1),
+                };
+                // A relative path is where it lands from that Call's folder; with none known,
+                // a write of a file of the same name may be this one: who wrote it is not known.
+                let wanted_name = wanted.rsplit(['/', '\\']).next().unwrap_or_default();
+                let mut unresolved = false;
+                let writes = check::effect(&call).paths().iter().any(|written| {
+                    let absolute = written.starts_with(['/', '\\'])
+                        || written.as_bytes().get(1) == Some(&b':');
+                    match call.cwd.as_deref() {
+                        _ if absolute => check::normalize_path(written) == wanted,
+                        Some(cwd) => {
+                            check::normalize_path(&format!(
+                                "{}/{}",
+                                cwd.trim_end_matches(['/', '\\']),
+                                written.trim_start_matches("./")
+                            )) == wanted
+                        }
+                        None => {
+                            unresolved |= written.rsplit(['/', '\\']).next() == Some(wanted_name);
+                            false
+                        }
+                    }
+                });
+                if unresolved && !writes {
+                    return Some(None);
+                }
+                if !writes {
+                    return None;
+                }
+                let rule: Option<String> = row.get(2);
+                let trace = payload(row.get(3));
+                if rule
+                    .as_deref()
+                    .is_some_and(|rule| INSTRUCTED_RULES.contains(&rule))
+                    || trace["check"]["instructed_by_result"] == true
+                {
+                    Some(Some(true))
+                } else if trace["check"].is_object() {
+                    Some(Some(false))
+                } else {
+                    Some(None)
+                }
+            })
+            .collect();
+        if writers.contains(&Some(true)) {
+            Ok(true)
+        } else if writers.contains(&None) {
+            Err(RepositoryError::NotFound)
+        } else {
+            Ok(false)
+        }
     }
 
     async fn request_parent(

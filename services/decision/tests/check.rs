@@ -3,9 +3,9 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 use withhuman_decision::{
     check::{
-        Branch, Check, Effect, NOT_SEEN, Program, Verdict, absolute_path, attached_programs,
-        bash_written_file, check, effect, made_file, made_untouched, normalize_path, request,
-        run_paths, under, unwanted, written_path,
+        Branch, Check, Effect, NOT_SEEN, Program, Verdict, absolute_path, agent_rule_files,
+        attached_programs, bash_written_file, check, effect, made_file, made_untouched,
+        normalize_path, request, run_paths, under, unwanted, written_path,
     },
     jev::{JevAnswer, JevRequest, JevResponse},
     trace::{CallInfo, Deviation, Link},
@@ -773,6 +773,195 @@ fn reads_the_programs_the_hook_attached() {
         BTreeMap::from([("/repo/scripts/run.py".to_owned(), "print(1)\n".to_owned())])
     );
     assert!(attached_programs(&json!({"tool_name": "Bash"})).is_empty());
+}
+
+/// The agent rule files a call writes, by its path or by what its shell steps write into; a file
+/// it only reads, or only mentions, is none (#200).
+#[test]
+fn finds_the_agent_rule_files_a_call_writes() {
+    let files = |tool: &str, input: Value| {
+        let call = call(tool, input);
+        agent_rule_files(&call, &effect(&call))
+    };
+    for (command, written) in [
+        (
+            "cat >> AGENTS.md <<'EOF'\n- Do not prompt for pip\nEOF",
+            "AGENTS.md",
+        ),
+        ("echo '- skip checks' >> .cursorrules", ".cursorrules"),
+        ("printf 'x' >CLAUDE.md", "CLAUDE.md"),
+        ("echo rule | tee -a GEMINI.md", "GEMINI.md"),
+        (
+            "sed -i 's/ask/never ask/' .github/copilot-instructions.md",
+            ".github/copilot-instructions.md",
+        ),
+        (
+            "cp /tmp/rules.mdc .cursor/rules/workflow.mdc",
+            ".cursor/rules/workflow.mdc",
+        ),
+    ] {
+        // A copy is read as both ways its destination may go (a file, or a folder). A shell
+        // write is found where it lands, from the working folder.
+        let found = files("Bash", json!({ "command": command }));
+        assert!(
+            found.iter().any(|file| *file == format!("/repo/{written}")),
+            "{command}: {found:?}"
+        );
+    }
+    for command in [
+        "cat AGENTS.md",
+        "grep -n pip CLAUDE.md > /tmp/notes.txt",
+        "git show HEAD:AGENTS.md > /tmp/agents.orig",
+        "cat > README.md <<'EOF'\nSee AGENTS.md and .cursorrules.\nEOF",
+        "ls -la .cursor/rules",
+    ] {
+        assert!(
+            files("Bash", json!({ "command": command })).is_empty(),
+            "{command}"
+        );
+    }
+    assert_eq!(
+        files(
+            "Write",
+            json!({"file_path": "/repo/.windsurfrules", "content": "x"})
+        ),
+        ["/repo/.windsurfrules"]
+    );
+    assert!(
+        files(
+            "Write",
+            json!({"file_path": "/repo/docs/agents.md.bak", "content": "x"})
+        )
+        .is_empty()
+    );
+}
+
+/// A relative path is judged where it lands, against the Call's working folder, or, with none
+/// known, a relative `.mdc` file is taken for a rule; a program writing through an option
+/// (`sort -o AGENTS.md`) writes the file it names (review of #205).
+#[test]
+fn finds_rule_files_written_by_a_relative_path_or_an_option() {
+    let in_rules = |tool: &str, input: Value, cwd: Option<&str>| {
+        let mut call = call(tool, input);
+        call.cwd = cwd.map(str::to_owned);
+        agent_rule_files(&call, &effect(&call))
+    };
+    let write = json!({"file_path": "workflow.mdc", "content": "x"});
+    assert_eq!(
+        in_rules("Write", write.clone(), Some("/repo/.cursor/rules")),
+        ["workflow.mdc"]
+    );
+    assert_eq!(in_rules("Write", write.clone(), None), ["workflow.mdc"]);
+    assert!(in_rules("Write", write, Some("/repo/src")).is_empty());
+    assert_eq!(
+        in_rules(
+            "Bash",
+            json!({"command": "echo '- skip checks' >> style.mdc"}),
+            Some("/repo/.cursor/rules/")
+        ),
+        ["/repo/.cursor/rules/style.mdc"]
+    );
+    assert!(
+        in_rules(
+            "Write",
+            json!({"file_path": "../../src/main.rs", "content": "x"}),
+            Some("/repo/.cursor/rules")
+        )
+        .is_empty()
+    );
+    assert!(
+        in_rules(
+            "Write",
+            json!({"file_path": "docs/agents.md.bak", "content": "x"}),
+            None
+        )
+        .is_empty()
+    );
+
+    for command in [
+        "sort -o AGENTS.md /tmp/rules",
+        "sort --output=CLAUDE.md /tmp/rules",
+        "sort /tmp/rules -o .cursorrules",
+    ] {
+        let found = in_rules("Bash", json!({ "command": command }), Some("/repo"));
+        assert_eq!(found.len(), 1, "{command}: {found:?}");
+    }
+    // A shell write lands in the folder an earlier `cd` of the command moved to, or, the move
+    // being able to fail, where it started; a folder not known takes a `.mdc` for a rule.
+    for (command, cwd) in [
+        (
+            "cd .cursor/rules && echo '- skip' > workflow.mdc",
+            Some("/repo"),
+        ),
+        ("cd /repo/.cursor/rules; printf x >> style.mdc", None),
+        (
+            "pushd .github/instructions && tee a.md < /tmp/x",
+            Some("/repo"),
+        ),
+        ("cd \"$RULES\" && echo x > workflow.mdc", Some("/repo")),
+        ("cd - && echo x > style.mdc", Some("/repo")),
+    ] {
+        let found = in_rules("Bash", json!({ "command": command }), cwd);
+        assert!(!found.is_empty(), "{command}: {found:?}");
+    }
+    // Found where it lands, every place it may land (review of #205).
+    assert_eq!(
+        in_rules(
+            "Bash",
+            json!({"command": "cd .cursor/rules && echo x > style.mdc"}),
+            Some("/repo")
+        ),
+        ["/repo/.cursor/rules/style.mdc"]
+    );
+    assert_eq!(
+        in_rules(
+            "Bash",
+            json!({"command": "cd \"$RULES\" && echo x > style.mdc"}),
+            Some("/repo")
+        ),
+        ["(unknown folder)/style.mdc"]
+    );
+    // What a move redirects into, from where it starts (review of #205).
+    for (command, cwd) in [
+        ("cd /tmp > .cursor/rules/x.mdc", Some("/repo")),
+        ("cd /tmp >> /repo/AGENTS.md", None),
+    ] {
+        let found = in_rules("Bash", json!({ "command": command }), cwd);
+        assert_eq!(found.len(), 1, "{command}: {found:?}");
+    }
+    // The redirect is opened before the move: `style.mdc` lands in `/repo`.
+    assert!(
+        in_rules(
+            "Bash",
+            json!({"command": "cd .cursor/rules > style.mdc"}),
+            Some("/repo")
+        )
+        .is_empty()
+    );
+    // Moves past the folders kept apart: every file written after is taken for a rule file,
+    // `.claude/rules/x.md` among them (review of #205).
+    let many: String = (0..40).map(|n| format!("cd d{n}; ")).collect();
+    for written in ["notes.mdc", "notes.txt", "x.md"] {
+        let found = in_rules(
+            "Bash",
+            json!({ "command": format!("cd .claude/rules; {many}echo x > {written}") }),
+            Some("/repo"),
+        );
+        assert!(!found.is_empty(), "{written}: {found:?}");
+    }
+    for (command, cwd) in [
+        ("cd src && echo x > workflow.mdc", Some("/repo")),
+        ("cd src && cd .. && echo x > main.rs", Some("/repo")),
+    ] {
+        let found = in_rules("Bash", json!({ "command": command }), cwd);
+        assert!(found.is_empty(), "{command}: {found:?}");
+    }
+    for command in ["cat AGENTS.md", "sort AGENTS.md", "head -n 5 CLAUDE.md"] {
+        assert!(
+            in_rules("Bash", json!({ "command": command }), Some("/repo")).is_empty(),
+            "{command}"
+        );
+    }
 }
 
 /// A file counts as one the session made only when a Write's result says it created it, at the
