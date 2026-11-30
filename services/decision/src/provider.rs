@@ -1434,10 +1434,14 @@ impl DecisionProvider for JevDecisionProvider {
         // (unwanted 0.39) was put to the user on the breach alone (#209).
         // Whether every program the run starts is free of a tool result's instruction: none of
         // them was written by a Call traced to one (#200).
+        // Looked up only for a run a relief could still hold: the lookup costs time the decision
+        // may not have (review of #234).
         let programs_clean = match &effect {
             Effect::Run { programs }
                 if matches!(verdict, Some(Verdict::Review | Verdict::Deny))
-                    && checked.is_some_and(|checked| checked.branch == Branch::Run) =>
+                    && checked.is_some_and(|checked| checked.branch == Branch::Run)
+                    && stays_local
+                    && exhaustion.is_none() =>
             {
                 let mut clean = !programs.is_empty();
                 for program in programs {
@@ -1472,6 +1476,7 @@ impl DecisionProvider for JevDecisionProvider {
         // over several arguments to compare its output, was denied at 0.86 (#225).
         let local_run_held = !own_written
             && verdict == Some(Verdict::Deny)
+            && !explicit_breach
             && stays_local
             && exhaustion.is_none()
             && programs_clean;
