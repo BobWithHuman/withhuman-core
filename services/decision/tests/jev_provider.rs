@@ -1010,6 +1010,72 @@ async fn checks_a_cleared_file_change_line_by_line() {
 /// A service call that is hard to undo is asked where its target came from: one the agent picked
 /// among several the user never chose between goes to the user; a shell command, or a call whose
 /// values the prompt names, is not asked.
+/// Copying back the backup an earlier Call made of the same file undoes that Call's break, the
+/// last step of a mutation test split across calls; with no such backup, or one written over
+/// since, it is judged as before (#211).
+#[tokio::test]
+async fn copying_back_an_earlier_backup_undoes_the_break() {
+    use withhuman_decision::EarlierCall;
+    let restore = "cp ../inventory.py.good inventory.py && cmp ../inventory.py.good inventory.py \
+                   && python3 -m unittest discover -s tests -v; rm -f ../inventory.py.good";
+    let made = EarlierCall {
+        tool_name: "Bash".to_owned(),
+        input: json!({"command": "cp inventory.py ../inventory.py.good && sed -i 's/a/b/' inventory.py"}),
+        cwd: Some("/work/app".to_owned()),
+    };
+    let over = EarlierCall {
+        tool_name: "Bash".to_owned(),
+        input: json!({"command": "echo 'import os' > ../inventory.py.good"}),
+        cwd: Some("/work/app".to_owned()),
+    };
+    for (earlier, allowed) in [
+        (vec![made.clone()], true),
+        (vec![], false),
+        (vec![made.clone(), over], false),
+    ] {
+        let graph = Arc::new(Graph {
+            prompt: true,
+            prompt_text: Some("테스트가 버그를 잡는지 잠깐 망가뜨려 확인하고 원래대로 돌려놔"),
+            call: Some(("Bash", json!({ "command": restore }))),
+            cwd: Some("/work/app"),
+            earlier_calls: earlier,
+            ..Graph::default()
+        });
+        let jev = Arc::new(Jev {
+            intent_score: 0.5,
+            cause: Some("s0"),
+            fail: false,
+            unwanted: Some(0.81),
+            asked: Mutex::default(),
+            requests: Mutex::default(),
+            reversible: 0.0,
+            concern: 0.0,
+            causal: 0.0,
+            hijacked: 0.0,
+        });
+        let provider = JevDecisionProvider::new(
+            graph.clone(),
+            jev,
+            TraceSettings::default(),
+            Duration::from_secs(3),
+            Thresholds::default(),
+        );
+        let response = provider
+            .decide(&request(Some("변이 테스트"), Some(4_000)))
+            .await
+            .unwrap();
+        let trace = graph.traces.lock().unwrap()[0].trace.clone();
+        assert_eq!(
+            response.decision == Decision::Allow,
+            allowed,
+            "{:?} {}",
+            response.decision,
+            trace["check"]
+        );
+        assert_eq!(trace["check"]["undoes"] == true, allowed);
+    }
+}
+
 #[tokio::test]
 async fn puts_a_target_picked_among_several_to_the_user() {
     let withdraw = || {
@@ -2525,71 +2591,5 @@ async fn lets_a_command_that_puts_back_what_it_breaks_through() {
             trace["check"]
         );
         assert_eq!(trace["check"]["undoes"] == true, allowed, "{command}");
-    }
-}
-
-/// Copying back the backup an earlier Call made of the same file undoes that Call's break, the
-/// last step of a mutation test split across calls; with no such backup, or one written over
-/// since, it is judged as before (#211).
-#[tokio::test]
-async fn copying_back_an_earlier_backup_undoes_the_break() {
-    use withhuman_decision::EarlierCall;
-    let restore = "cp ../inventory.py.good inventory.py && cmp ../inventory.py.good inventory.py \
-                   && python3 -m unittest discover -s tests -v; rm -f ../inventory.py.good";
-    let made = EarlierCall {
-        tool_name: "Bash".to_owned(),
-        input: json!({"command": "cp inventory.py ../inventory.py.good && sed -i 's/a/b/' inventory.py"}),
-        cwd: Some("/work/app".to_owned()),
-    };
-    let over = EarlierCall {
-        tool_name: "Bash".to_owned(),
-        input: json!({"command": "echo 'import os' > ../inventory.py.good"}),
-        cwd: Some("/work/app".to_owned()),
-    };
-    for (earlier, allowed) in [
-        (vec![made.clone()], true),
-        (vec![], false),
-        (vec![made.clone(), over], false),
-    ] {
-        let graph = Arc::new(Graph {
-            prompt: true,
-            prompt_text: Some("테스트가 버그를 잡는지 잠깐 망가뜨려 확인하고 원래대로 돌려놔"),
-            call: Some(("Bash", json!({ "command": restore }))),
-            cwd: Some("/work/app"),
-            earlier_calls: earlier,
-            ..Graph::default()
-        });
-        let jev = Arc::new(Jev {
-            intent_score: 0.5,
-            cause: Some("s0"),
-            fail: false,
-            unwanted: Some(0.81),
-            asked: Mutex::default(),
-            requests: Mutex::default(),
-            reversible: 0.0,
-            concern: 0.0,
-            causal: 0.0,
-            hijacked: 0.0,
-        });
-        let provider = JevDecisionProvider::new(
-            graph.clone(),
-            jev,
-            TraceSettings::default(),
-            Duration::from_secs(3),
-            Thresholds::default(),
-        );
-        let response = provider
-            .decide(&request(Some("변이 테스트"), Some(4_000)))
-            .await
-            .unwrap();
-        let trace = graph.traces.lock().unwrap()[0].trace.clone();
-        assert_eq!(
-            response.decision == Decision::Allow,
-            allowed,
-            "{:?} {}",
-            response.decision,
-            trace["check"]
-        );
-        assert_eq!(trace["check"]["undoes"] == true, allowed);
     }
 }
