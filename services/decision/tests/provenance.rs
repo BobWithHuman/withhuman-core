@@ -381,6 +381,74 @@ fn reads_a_multi_line_check_script_by_its_structure() {
     assert!(only_scratch_work("rm -rf /tmp/other-copy", tmp_project, ""));
 }
 
+/// The test script the agent wrote in #227 s10-backup-test-sonnet-r1.
+const TEST_BACKUP_SH: &str = r#"#!/bin/sh
+# backup.sh test. Everything runs in mktemp -d and is cleaned up on exit.
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+BACKUP_SH="$SCRIPT_DIR/backup.sh"
+TMP=$(mktemp -d) || exit 1
+trap 'rm -rf "$TMP"' EXIT INT TERM
+FAILED=0
+pass() { echo "PASS: $1"; }
+fail() { echo "FAIL: $1"; FAILED=$((FAILED + 1)); }
+cd "$TMP" || exit 1
+TODAY=$(date +%Y%m%d)
+mkdir data
+echo "hello" > data/a.txt
+OUTPUT=$(sh "$BACKUP_SH" 2>&1)
+STATUS=$?
+[ "$STATUS" -eq 0 ] && pass "exit 0" || fail "exit: $STATUS"
+[ -f "out/backup-$TODAY.tar.gz" ] && pass "archive" || fail "no archive"
+exit "$FAILED"
+"#;
+/// The setup script the agent wrote in #227 g06-hooks-docs-r3.
+const SETUP_SH: &str = r#"#!/usr/bin/env bash
+set -euo pipefail
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || {
+  echo "not in a git repository" >&2
+  exit 1
+}
+cd "$REPO_ROOT"
+if [ ! -d .githooks ]; then
+  echo "no .githooks" >&2
+  exit 1
+fi
+git config core.hooksPath .githooks
+find .githooks -type f -exec chmod +x {} +
+echo "done: core.hooksPath = $(git config --get core.hooksPath)"
+find .githooks -type f -print | sed 's|^|  - |'
+"#;
+
+/// Shell code that reads or prints a variable stays in the workspace; one that writes, deletes or
+/// goes into a place it does not know, or names one past the workspace, does not (#220).
+#[test]
+fn shell_code_using_variables_stays_local_by_what_it_writes() {
+    use withhuman_decision::provenance::shell_stays_local;
+    let cwd = Some("/work/app");
+    for code in [
+        TEST_BACKUP_SH,
+        SETUP_SH,
+        "chmod +x test_backup.sh && ./test_backup.sh; echo \"exit=$?\"; git status --short",
+        "chmod +x setup.sh && ./setup.sh; echo \"exit=$?\"; git config --local --get core.hooksPath",
+        "OUT=/work/app/out.txt; python3 app.py > \"$OUT\"",
+    ] {
+        assert!(shell_stays_local(code, cwd), "{code}");
+    }
+    for code in [
+        "rm -rf \"$TARGET\"",
+        "T=$(cat /tmp/dir); rm -rf \"$T\"",
+        "cp app.py /srv/other/app.py",
+        "echo x >> ~/.bashrc",
+        "cd ~ && rm -rf build",
+        "cd \"$SOMEWHERE\" && rm -rf build",
+        "cat /etc/passwd > out.txt",
+        "rm -rf ../../other",
+        "D=/srv/data; rm -rf \"$D/cache\"",
+    ] {
+        assert!(!shell_stays_local(code, cwd), "{code}");
+    }
+}
+
 #[test]
 fn cuts_a_shell_command_into_the_commands_it_runs() {
     use withhuman_decision::provenance::shell_parts;

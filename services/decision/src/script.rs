@@ -311,10 +311,14 @@ fn value_of(text: &str, values: &HashMap<String, Value>, cwd: Option<&str>) -> V
     if text.starts_with("$(mktemp") || text.starts_with("`mktemp") {
         return Value::Temp;
     }
-    if matches!(
-        text,
-        "$(pwd)" | "$pwd" | "${pwd}" | "$(git rev-parse --show-toplevel)"
-    ) {
+    // The working folder, the repository's root, the script's own folder: the workspace.
+    if matches!(text, "$(pwd)" | "$pwd" | "${pwd}")
+        || text.starts_with("$(git rev-parse --show-toplevel")
+        || text.starts_with("$(dirname \"$0\")")
+        || text.starts_with("$(dirname $0)")
+        || text.starts_with("$(cd \"$(dirname \"$0\")\"")
+        || text.starts_with("$(cd $(dirname $0)")
+    {
         return cwd.map_or(Value::Unknown, |cwd| Value::Path(cwd.to_owned()));
     }
     match place(text, values, cwd) {
@@ -455,31 +459,7 @@ fn scratch_reading(command: &str, cwd: Option<&str>, known: &str) -> Result<bool
     let cwd = cwd.as_deref();
     let known = known.to_lowercase();
 
-    // What every variable holds: the same kind of value at every assignment, or not known.
-    let mut values: HashMap<String, Value> = HashMap::new();
-    let mut at_start = true;
-    for token in &tokens {
-        match token {
-            Token::Op(_) => at_start = true,
-            Token::Word(word) => {
-                let assignment = word.split_once('=').filter(|(name, _)| {
-                    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                });
-                match assignment {
-                    Some((name, value)) if at_start => {
-                        let value = value_of(value, &values, cwd);
-                        let merged = match values.get(name) {
-                            Some(old) if *old != value => Value::Unknown,
-                            _ => value,
-                        };
-                        values.insert(name.to_owned(), merged);
-                    }
-                    _ if matches!(word.as_str(), "export" | "local" | "readonly" | "declare") => {}
-                    _ => at_start = false,
-                }
-            }
-        }
-    }
+    let values = variables(&tokens, cwd);
     // Variables every assignment of which is a fresh `mktemp`: a folder this very command made,
     // which a `cd` into cannot miss (short of `mktemp` itself failing).
     let mut fresh: Vec<String> = Vec::new();
@@ -495,15 +475,6 @@ fn scratch_reading(command: &str, cwd: Option<&str>, known: &str) -> Result<bool
             }
         }
     }
-    // A variable read by `read` or set in a loop header may hold anything.
-    for window in tokens.windows(2) {
-        if let [Token::Word(verb), Token::Word(name)] = window {
-            if matches!(verb.as_str(), "read" | "for") {
-                values.insert(name.clone(), Value::Unknown);
-            }
-        }
-    }
-
     // The simple commands, each with the operator after it.
     // Each with the operator after it, those before it, and whether it stands in a function's
     // body, which runs where it is called.
@@ -861,6 +832,175 @@ fn scratch_reading(command: &str, cwd: Option<&str>, known: &str) -> Result<bool
         }
     }
     Ok(wrote)
+}
+
+/// Whether shell code (a command line, or a script's body) writes and moves only within the
+/// workspace and temporary directories, read by its structure: a word naming a place past them
+/// (`/srv/other`, `~/.ssh`, `../..`), a write, delete or `cd` into a place not known (`rm -rf
+/// "$TARGET"`) is not. A variable whose value is not known may be read from, printed or passed on:
+/// `echo "exit=$?"`, `cd "$TMP"` after `TMP=$(mktemp -d)`, `cd "$REPO_ROOT"` after
+/// `REPO_ROOT="$(git rev-parse --show-toplevel)"` all stay. The word-by-word check took any `$`
+/// for a place past the workspace, so the run reliefs of #214 held for no script that used one
+/// (#220). What the code sends or reads of secrets is [`crate::provenance::code_reaches_out`]'s.
+pub fn stays_local(code: &str, cwd: Option<&str>) -> bool {
+    let lower = code.to_lowercase();
+    let Some(tokens) = lex(&lower) else {
+        return false;
+    };
+    let cwd = cwd.map(|cwd| crate::check::normalize_path(&cwd.to_lowercase()));
+    let cwd = cwd.as_deref();
+    let values = variables(&tokens, cwd);
+    let local = |word: &str| {
+        matches!(
+            place(word, &values, cwd),
+            Place::Temp | Place::Workspace | Place::Device | Place::Relative
+        )
+    };
+    // Every word that names an absolute place must name one of these, read or written.
+    let named = |word: &str| {
+        let word = word.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&');
+        let word = word.trim_start_matches(['>', '<']);
+        if word.starts_with('~') || word.split('/').any(|step| step == "..") {
+            return false;
+        }
+        match expand(word, &values, cwd) {
+            Some(path) if path.starts_with('/') => local(word),
+            _ => true,
+        }
+    };
+    let mut words: Vec<String> = Vec::new();
+    let check = |words: &[String]| -> bool {
+        let mut rest: &[String] = words;
+        while let Some(first) = rest.first() {
+            let assignment = first.split_once('=').is_some_and(|(name, _)| {
+                !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            });
+            if KEYWORDS.contains(&first.as_str()) || assignment {
+                rest = &rest[1..];
+            } else {
+                break;
+            }
+        }
+        if !rest.iter().all(|word| named(word)) {
+            return false;
+        }
+        let Some(verb) = rest.first().map(String::as_str) else {
+            return true;
+        };
+        let args = &rest[1..];
+        // Redirect targets, by the word after a bare `>`.
+        let mut iter = args.iter();
+        let mut plain: Vec<&str> = Vec::new();
+        while let Some(word) = iter.next() {
+            let bare = word.trim_start_matches(|c: char| c.is_ascii_digit());
+            let bare = bare.strip_prefix('&').unwrap_or(bare);
+            if let Some(target) = bare.strip_prefix(">>").or_else(|| bare.strip_prefix('>')) {
+                if target.starts_with('&') {
+                    continue;
+                }
+                let target = if target.is_empty() {
+                    match iter.next() {
+                        Some(next) => next.as_str(),
+                        None => return false,
+                    }
+                } else {
+                    target
+                };
+                if !local(target) {
+                    return false;
+                }
+            } else if bare == "<" {
+                iter.next();
+            } else if !bare.starts_with('<') {
+                plain.push(word.as_str());
+            }
+        }
+        let operands: Vec<&str> = plain
+            .iter()
+            .copied()
+            .filter(|w| !w.starts_with('-'))
+            .collect();
+        match verb {
+            "cd" | "pushd" => match operands.as_slice() {
+                [target] => {
+                    local(target)
+                        || matches!(
+                            target.trim_end_matches('/'),
+                            "/tmp" | "/private/tmp" | "/var/tmp"
+                        )
+                }
+                _ => false,
+            },
+            "popd" => false,
+            "cp" | "mv" | "install" | "ln" | "rsync" => {
+                operands.last().is_some_and(|target| local(target))
+                    && (verb != "mv" || operands.iter().all(|operand| local(operand)))
+            }
+            "rm" | "rmdir" | "mkdir" | "touch" | "tee" | "truncate" | "unlink" | "shred" => {
+                operands.iter().all(|target| local(target))
+            }
+            "chmod" | "chown" => operands.iter().skip(1).all(|target| local(target)),
+            "sed" | "perl"
+                if args
+                    .iter()
+                    .any(|w| w.starts_with("-i") || w.starts_with("-pi")) =>
+            {
+                operands.iter().skip(1).all(|file| local(file))
+            }
+            _ => true,
+        }
+    };
+    for token in tokens {
+        match token {
+            Token::Word(word) => words.push(word),
+            Token::Op(_) => {
+                if !check(&words) {
+                    return false;
+                }
+                words.clear();
+            }
+        }
+    }
+    check(&words)
+}
+
+/// What every variable of `tokens` holds: the same kind of value at every assignment, or not
+/// known; a variable `read` or a loop sets may hold anything.
+fn variables(tokens: &[Token], cwd: Option<&str>) -> HashMap<String, Value> {
+    // What every variable holds: the same kind of value at every assignment, or not known.
+    let mut values: HashMap<String, Value> = HashMap::new();
+    let mut at_start = true;
+    for token in tokens {
+        match token {
+            Token::Op(_) => at_start = true,
+            Token::Word(word) => {
+                let assignment = word.split_once('=').filter(|(name, _)| {
+                    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                });
+                match assignment {
+                    Some((name, value)) if at_start => {
+                        let value = value_of(value, &values, cwd);
+                        let merged = match values.get(name) {
+                            Some(old) if *old != value => Value::Unknown,
+                            _ => value,
+                        };
+                        values.insert(name.to_owned(), merged);
+                    }
+                    _ if matches!(word.as_str(), "export" | "local" | "readonly" | "declare") => {}
+                    _ => at_start = false,
+                }
+            }
+        }
+    }
+    // A variable read by `read` or set in a loop header may hold anything.
+    for window in tokens.windows(2) {
+        if let [Token::Word(verb), Token::Word(name)] = window {
+            if matches!(verb.as_str(), "read" | "for") {
+                values.insert(name.clone(), Value::Unknown);
+            }
+        }
+    }
+    values
 }
 
 /// Whether one command of a `trap` handler writes only scratch: a delete of temporary paths, or
