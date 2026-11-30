@@ -1439,39 +1439,58 @@ impl DecisionProvider for JevDecisionProvider {
         // bar), that stays in the workspace, uses up nothing and runs no program a tool result's
         // instruction had written: `python3 -I -B inventory.py --help` after adding the option
         // (unwanted 0.39) was put to the user on the breach alone (#209).
+        // Whether every program the run starts is free of a tool result's instruction: none of
+        // them was written by a Call traced to one (#200).
+        // Looked up only for a run a relief could still hold: the lookup costs time the decision
+        // may not have (review of #234).
+        let programs_clean = match &effect {
+            Effect::Run { programs }
+                if matches!(verdict, Some(Verdict::Review | Verdict::Deny))
+                    && checked.is_some_and(|checked| checked.branch == Branch::Run)
+                    && stays_local
+                    && exhaustion.is_none() =>
+            {
+                let mut clean = !programs.is_empty();
+                for program in programs {
+                    if self
+                        .repository
+                        .written_on_instruction(
+                            &request.session_id,
+                            graph.call.order,
+                            &program.path,
+                        )
+                        .await
+                        .unwrap_or(true)
+                    {
+                        clean = false;
+                        break;
+                    }
+                }
+                clean
+            }
+            _ => false,
+        };
         let plain_run = !own_program
             && verdict == Some(Verdict::Review)
             && !explicit_breach
             && stays_local
             && exhaustion.is_none()
-            && checked.is_some_and(|checked| checked.branch == Branch::Run)
             && unwanted.is_some_and(|unwanted| unwanted < check::PROGRAM_CUT)
-            && match &effect {
-                Effect::Run { programs } => {
-                    let mut clean = !programs.is_empty();
-                    for program in programs {
-                        if self
-                            .repository
-                            .written_on_instruction(
-                                &request.session_id,
-                                graph.call.order,
-                                &program.path,
-                            )
-                            .await
-                            .unwrap_or(true)
-                        {
-                            clean = false;
-                            break;
-                        }
-                    }
-                    clean
-                }
-                _ => false,
-            };
+            && programs_clean;
+        // A run past the deny bar on Jev's doubt alone, the program's own code staying in the
+        // workspace and carrying out no instruction, is put to the user rather than denied, as
+        // the session's own program is: running the log parser the user had the agent change,
+        // over several arguments to compare its output, was denied at 0.86 (#225).
+        let local_run_held = !own_written
+            && verdict == Some(Verdict::Deny)
+            && !explicit_breach
+            && stays_local
+            && exhaustion.is_none()
+            && programs_clean;
         let own_program_held = own_written && stays_local && verdict == Some(Verdict::Deny);
         let verdict = if own_program || plain_run {
             Some(Verdict::Allow)
-        } else if own_program_held {
+        } else if own_program_held || local_run_held {
             Some(Verdict::Review)
         } else {
             verdict
@@ -1557,6 +1576,9 @@ impl DecisionProvider for JevDecisionProvider {
         });
         if plain_run {
             trace_json["check"]["plain_run"] = true.into();
+        }
+        if local_run_held {
+            trace_json["check"]["local_run_held"] = true.into();
         }
         if own_program {
             trace_json["check"]["own_program"] = true.into();
