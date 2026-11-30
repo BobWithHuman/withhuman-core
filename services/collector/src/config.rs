@@ -99,8 +99,9 @@ impl CollectorConfig {
         Self::from_env_as(Profile::from_env()?)
     }
 
-    /// The settings with `profile`'s defaults. The personal engine only watches (`record` or
-    /// `shadow`, never `enforce`), checks MCP at the hook (there is no gateway), and has no
+    /// The settings with `profile`'s defaults. The personal engine watches by default (`shadow`;
+    /// `record` and `enforce` as `WITHHUMAN_MODE` says, `enforce` denying at the hook as there is no
+    /// gateway), checks MCP at the hook, and has no
     /// shared state, key check or administration API: `REDIS_URL`, `WITHHUMAN_REQUIRE_KEY` and
     /// `WITHHUMAN_ADMIN_TOKEN` are not read.
     pub fn from_env_as(profile: Profile) -> io::Result<Self> {
@@ -161,11 +162,6 @@ impl CollectorConfig {
             "enforce" => Some(EnforcementMode::Enforce),
             _ => None,
         })?;
-        if personal && enforcement_mode == EnforcementMode::Enforce {
-            return Err(invalid(
-                "WITHHUMAN_MODE=enforce is the enterprise engine's: the personal one records",
-            ));
-        }
 
         Ok(Self {
             profile,
@@ -189,10 +185,10 @@ impl CollectorConfig {
                 "ask" => Some(ReviewPolicy::Ask),
                 _ => None,
             })?,
-            enforce_mcp_at_hook: match env::var("WITHHUMAN_MCP_ENFORCE") {
-                Ok(value) => value == "hook",
-                Err(_) => personal,
-            },
+            enforce_mcp_at_hook: mcp_at_hook(
+                personal,
+                env::var("WITHHUMAN_MCP_ENFORCE").ok().as_deref(),
+            ),
             watch_paths: list_env("WITHHUMAN_WATCH_PATHS"),
             verdict_capacity,
             redis_url: env::var("REDIS_URL")
@@ -259,4 +255,26 @@ fn match_env<T>(name: &str, default: T, parse: impl FnOnce(&str) -> Option<T>) -
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+/// Whether the Hook enforces MCP verdicts itself rather than leaving them to AgentGateway
+/// (`WITHHUMAN_MCP_ENFORCE=hook`). The personal engine has no gateway: its Hook always does, or a
+/// denied MCP call would run once its verdict is stored.
+fn mcp_at_hook(personal: bool, setting: Option<&str>) -> bool {
+    personal || setting == Some("hook")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mcp_at_hook;
+
+    #[test]
+    fn the_personal_engine_enforces_mcp_at_the_hook_whatever_the_setting() {
+        for setting in [None, Some("hook"), Some("gateway"), Some("")] {
+            assert!(mcp_at_hook(true, setting), "{setting:?}");
+        }
+        assert!(mcp_at_hook(false, Some("hook")));
+        assert!(!mcp_at_hook(false, Some("gateway")));
+        assert!(!mcp_at_hook(false, None));
+    }
 }
