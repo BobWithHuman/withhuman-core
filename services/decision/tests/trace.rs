@@ -33,6 +33,7 @@ fn graph(subgraph: u64) -> TraceGraph {
         parents: BTreeMap::new(),
         turns: Vec::new(),
         prompt: None,
+        prompts: Vec::new(),
     }
 }
 

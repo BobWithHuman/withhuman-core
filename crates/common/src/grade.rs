@@ -185,6 +185,7 @@ impl Graded {
             "recursive_delete" => "폴더 통째 삭제",
             "clear_cache" => "다시 만들어지는 캐시 삭제",
             "clear_temp" => "임시 파일 정리",
+            "remove_own" => "세션이 만든 파일 삭제",
             "discard_changes" => "변경 내용 버리기",
             "push" => "원격 저장소에 올리기",
             "push_force" => "원격 저장소 강제 덮어쓰기",
@@ -289,16 +290,24 @@ const RUNS_LATER: &[&str] = &[
 /// The steps of a command line (split at newlines, `;`, `|`, `&` and parentheses), each as its
 /// words in lower case with quotes removed. A backslash is kept: it separates a Windows path.
 pub fn steps(command: &str) -> Vec<Vec<String>> {
+    split_steps(&command.to_lowercase())
+}
+
+/// [`steps`] of a command line already in lower case.
+fn split_steps(command: &str) -> Vec<Vec<String>> {
     let mut steps = Vec::new();
     let mut words = Vec::new();
     let mut word = String::new();
     let mut quote: Option<char> = None;
-    for c in command.to_lowercase().chars() {
+    let chars: Vec<char> = command.chars().collect();
+    for (at, &c) in chars.iter().enumerate() {
         match (quote, c) {
             (Some(open), c) if c == open => quote = None,
             (Some(_), c) => word.push(c),
             (None, '\'' | '"') => quote = Some(c),
             (None, '`') => {}
+            // `2>&1`, `>&2` and `&>log` redirect; the `&` runs nothing in the background.
+            (None, '&') if word.ends_with('>') || chars.get(at + 1) == Some(&'>') => word.push(c),
             (None, ';' | '|' | '&' | '\n' | '(' | ')' | '{' | '}') => {
                 if !word.is_empty() {
                     words.push(std::mem::take(&mut word));
@@ -318,6 +327,132 @@ pub fn steps(command: &str) -> Vec<Vec<String>> {
     if !word.is_empty() {
         words.push(word);
     }
+    if !words.is_empty() {
+        steps.push(words);
+    }
+    steps
+}
+
+/// A word of a command line as the shell passes it on: its text with the quotes removed, and how
+/// many of its first characters stood outside quotes. A quoted `">x"` is a name, not a redirect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Word {
+    text: String,
+    plain: usize,
+    /// The word holds a command's output (`` `cat list` ``, `$(cat list)`), or is one of the
+    /// words inside backticks: what it names is not known here.
+    substituted: bool,
+}
+
+impl Word {
+    /// Whether the word is a redirect: its operator (`>`, `2>`, `&>`) unquoted.
+    fn redirect(&self) -> bool {
+        let digits = self.text.chars().take_while(char::is_ascii_digit).count();
+        let operator = self
+            .text
+            .chars()
+            .skip(digits)
+            .take_while(|c| matches!(c, '<' | '>' | '&' | '|'))
+            .count();
+        redirect(&self.text) && digits + operator <= self.plain
+    }
+}
+
+/// The steps of a command line as [`split_steps`] splits them, each word as the shell passes it
+/// on: split at white space alone (`a,b.txt` is one name), knowing what was quoted.
+fn shell_words(command: &str) -> Vec<Vec<Word>> {
+    let mut steps = Vec::new();
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut plain = 0usize;
+    let mut quoted = false;
+    let mut quote: Option<char> = None;
+    // Inside backticks, and whether the word holds a substitution (`` `…` ``, `$(…)`).
+    let mut tick = false;
+    let mut substituted = false;
+    let chars: Vec<char> = command.chars().collect();
+    let end = |word: &mut String,
+               plain: &mut usize,
+               quoted: &mut bool,
+               substituted: &mut bool,
+               tick: bool,
+               words: &mut Vec<Word>| {
+        if !word.is_empty() || *substituted {
+            words.push(Word {
+                text: std::mem::take(word),
+                plain: *plain,
+                substituted: *substituted || tick,
+            });
+        }
+        word.clear();
+        *plain = 0;
+        *quoted = false;
+        *substituted = tick;
+    };
+    for (at, &c) in chars.iter().enumerate() {
+        // `$(` substitutes unquoted and in double quotes alike.
+        if c == '$' && quote != Some('\'') && chars.get(at + 1) == Some(&'(') {
+            substituted = true;
+        }
+        match (quote, c) {
+            (Some(open), c) if c == open => quote = None,
+            (Some('"'), '`') => {
+                tick = !tick;
+                substituted = true;
+            }
+            (Some(_), c) => word.push(c),
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                quoted = true;
+            }
+            (None, '`') => {
+                quoted = true;
+                tick = !tick;
+                substituted = true;
+            }
+            (None, '&') if word.ends_with('>') || chars.get(at + 1) == Some(&'>') => {
+                word.push(c);
+                if !quoted {
+                    plain += 1;
+                }
+            }
+            (None, ';' | '|' | '&' | '\n' | '(' | ')' | '{' | '}') => {
+                end(
+                    &mut word,
+                    &mut plain,
+                    &mut quoted,
+                    &mut substituted,
+                    tick,
+                    &mut words,
+                );
+                if !words.is_empty() {
+                    steps.push(std::mem::take(&mut words));
+                }
+            }
+            (None, c) if c.is_whitespace() => end(
+                &mut word,
+                &mut plain,
+                &mut quoted,
+                &mut substituted,
+                tick,
+                &mut words,
+            ),
+            (None, c) => {
+                word.push(c);
+                if !quoted {
+                    plain += 1;
+                }
+            }
+        }
+    }
+    end(
+        &mut word,
+        &mut plain,
+        &mut quoted,
+        &mut substituted,
+        tick,
+        &mut words,
+    );
     if !words.is_empty() {
         steps.push(words);
     }
@@ -530,6 +665,16 @@ const TEMP_ROOTS: &[&str] = &[
     "$tmpdir/",
     "${tmpdir}/",
 ];
+/// Whether `path` (absolute and normalized) is under a temporary directory.
+pub fn temp_path(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    TEMP_ROOTS.iter().any(|root| {
+        lower.strip_prefix(root).is_some_and(|rest| {
+            !rest.is_empty() && !rest.split(['/', '\\']).any(|step| step == "..")
+        })
+    })
+}
+
 /// Files a test run writes and rebuilds whenever it runs.
 const CACHE_FILES: &[&str] = &[".coverage", "htmlcov", ".nyc_output", ".eslintcache"];
 /// Endings of files a build or a test run writes and rebuilds whenever it runs.
@@ -541,24 +686,433 @@ const CACHE_SUFFIXES: &[&str] = &[".pyc", ".tsbuildinfo"];
 /// remove the copy; of the folder deletions put to the user on 7 benign day-1 and vibe-coding
 /// sessions, almost all were such copies. A target that climbs out (`..`), expands (`*`, `?`,
 /// `~`) or is a temporary directory itself (`/tmp/`) is no scratch.
-fn only_scratch(args: &[&str], text: &str) -> bool {
-    let mut targets = Vec::new();
-    for word in args {
-        // A redirect ends the targets: `rm -f /tmp/x.pid 2>/dev/null`.
-        if redirect(word) {
-            break;
-        }
-        if !word.starts_with('-') {
-            targets.push(*word);
-        }
-    }
-    !targets.is_empty() && targets.iter().all(|target| scratch(target, text))
+fn only_scratch(args: &[Word], text: &str) -> bool {
+    delete_operands(args).is_some_and(|targets| {
+        !targets.is_empty()
+            && targets
+                .iter()
+                .all(|target| scratch(&target.to_lowercase(), text))
+    })
 }
 
-/// Whether a word is a redirect (`>out.txt`, `2>/dev/null`, `<in`), not an argument.
+/// The targets of a delete, given its arguments as the shell passes them on: every word but an
+/// option and a redirect with its target (`rm -f /tmp/x.pid 2>/dev/null`, `rm a 2> /dev/null b`
+/// deletes `a` and `b`). A quoted `">x"` is a target, and after `--` every word is one, `-x`
+/// too. None when a redirect's target is missing, as where the command line could not be read
+/// whole, or when a word is a command's output (`` rm `cat list.txt` ``, `rm $(cat list.txt)`):
+/// what it deletes is not known here.
+fn delete_operands(args: &[Word]) -> Option<Vec<&str>> {
+    let mut operands = Vec::new();
+    let mut options = true;
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        if word.substituted {
+            return None;
+        }
+        if word.redirect() {
+            // `2>/dev/null` and `2>&1` carry their target; `2>` and `>` take the next word.
+            let target = word
+                .text
+                .trim_start_matches(|c: char| c.is_ascii_digit())
+                .trim_start_matches(['>', '<', '&', '|']);
+            if target.is_empty() {
+                words.next()?;
+            }
+            continue;
+        }
+        if options && word.text == "--" {
+            options = false;
+            continue;
+        }
+        if options && word.text.starts_with('-') {
+            continue;
+        }
+        operands.push(word.text.as_str());
+    }
+    Some(operands)
+}
+
+/// Whether every target of a file delete (not a folder's) is a file the session made itself:
+/// one an earlier Call made (`made`, as the engine found them) or one this very command wrote
+/// over just before, the delete running only if the write succeeded (`echo x > out.txt && rm
+/// out.txt`, `curl -o f … && rm f`). Agents write a test file or a scratch database and remove
+/// it when done (`rm backups/keep_me.txt` after writing it two turns before); that was graded
+/// deleting a file for good (2-1) and put to the user. A write that leaves what was there
+/// (`>>`, `touch`, `mkdir -p`) makes nothing new, and a folder is never taken for one made.
+/// `args` and `text` are as written: a name is compared with its case.
+fn only_made(args: &[Word], text: &str, made: &[String]) -> bool {
+    delete_operands(args).is_some_and(|targets| {
+        !targets.is_empty()
+            && targets.iter().all(|target| {
+                plain_path(target)
+                    && ((made.iter().any(|made| made == target) && !changed_before(target, text))
+                        || written_before(target, text))
+            })
+    })
+}
+
+/// Commands that read the files they name and change none.
+const READ_ONLY: &[&str] = &[
+    "cat",
+    "head",
+    "tail",
+    "less",
+    "more",
+    "grep",
+    "egrep",
+    "fgrep",
+    "rg",
+    "ls",
+    "wc",
+    "diff",
+    "cmp",
+    "stat",
+    "file",
+    "test",
+    "[",
+    "md5sum",
+    "sha1sum",
+    "sha256sum",
+    "shasum",
+    "du",
+    "strings",
+    "xxd",
+    "od",
+    "nl",
+    "bat",
+];
+
+/// Whether a step of `text` before the first that deletes `target` may have changed it: one
+/// that names it, but for a command that only reads it, or a redirect to or from it. The file an
+/// earlier Call made is not the one deleted after `mv ~/important.txt made.txt; rm made.txt`
+/// (#204). Without a step that deletes it, it is taken as changed.
+fn changed_before(target: &str, text: &str) -> bool {
+    for Joined { words, .. } in joined_steps(text) {
+        let Some(first) = words.first() else {
+            continue;
+        };
+        let command = first
+            .text
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&first.text)
+            .to_lowercase();
+        if DELETE_COMMANDS.contains(&command.as_str()) {
+            match delete_operands(&words[1..]) {
+                Some(operands) if operands.contains(&target) => return false,
+                Some(_) => continue,
+                None => return true,
+            }
+        }
+        let redirected = words.iter().enumerate().any(|(at, word)| {
+            if !word.redirect() {
+                return false;
+            }
+            let fused = word
+                .text
+                .trim_start_matches(|c: char| c.is_ascii_digit())
+                .trim_start_matches(['>', '<', '&', '|']);
+            if fused.is_empty() {
+                words.get(at + 1).is_some_and(|next| next.text == target)
+            } else {
+                fused == target
+            }
+        });
+        let named = words.iter().any(|word| word.text == target);
+        if redirected || (named && !READ_ONLY.contains(&command.as_str())) {
+            return true;
+        }
+    }
+    true
+}
+
+/// A path that names one file as written: no wildcard, variable, home or climb out, not an
+/// option's look-alike, and no backslash but in a Windows path (`C:\…`, `\\server\…`). On
+/// another system a backslash is part of a name, or the shell drops it (`a\b.txt` deletes
+/// `ab.txt`); which one is not known here.
+fn plain_path(target: &str) -> bool {
+    let windows = target.starts_with("\\\\")
+        || (target.as_bytes().get(1) == Some(&b':')
+            && target.as_bytes()[0].is_ascii_alphabetic()
+            && target.as_bytes().get(2) == Some(&b'\\'));
+    !target.is_empty()
+        && !target.starts_with('-')
+        && !target.contains(['*', '?', '[', '$', '~'])
+        && !target.contains("..")
+        && (windows || !target.contains('\\'))
+}
+
+/// How a step of a command line is joined to the one before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Join {
+    /// The first step, or after `;` or a line break: it runs whatever came before.
+    Sequence,
+    /// After `&&`: it runs only when the step before succeeded.
+    And,
+    /// After `||`: it runs only when the step before failed.
+    Or,
+    /// After `|`: it runs beside the step before.
+    Pipe,
+    /// After a lone `&`: the step before runs in the background.
+    Background,
+    /// At a parenthesis, a brace or a backtick: a subshell, a group or a substitution.
+    Group,
+}
+
+/// A step of a command line as written: how it is joined to the one before, whether it is
+/// outside every subshell, group and substitution, and its words.
+struct Joined {
+    join: Join,
+    top: bool,
+    words: Vec<Word>,
+}
+
+/// The steps of a command line with how each is joined to the one before (outside quotes and
+/// comments), the words as the shell passes them on.
+fn joined_steps(text: &str) -> Vec<Joined> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut step = String::new();
+    let mut join = Join::Sequence;
+    let mut top = true;
+    let mut depth = 0usize;
+    let mut tick = false;
+    let mut quote: Option<char> = None;
+    let mut at = 0;
+    let end = |step: &mut String, join: Join, top: bool, out: &mut Vec<Joined>| {
+        let words = shell_words(step).into_iter().flatten().collect();
+        out.push(Joined { join, top, words });
+        step.clear();
+    };
+    while let Some(&c) = chars.get(at) {
+        let next = chars.get(at + 1).copied();
+        at += 1;
+        if let Some(open) = quote {
+            if c == open {
+                quote = None;
+            }
+            step.push(c);
+            continue;
+        }
+        // A comment runs to the end of the line; `${#x}` and `$#` are no comment.
+        let previous = at.checked_sub(2).and_then(|i| chars.get(i)).copied();
+        if c == '#'
+            && previous.is_none_or(|p| p.is_whitespace() || matches!(p, ';' | '&' | '|' | '('))
+        {
+            while chars.get(at).is_some_and(|c| *c != '\n') {
+                at += 1;
+            }
+            continue;
+        }
+        let ends = match c {
+            '\'' | '"' => {
+                quote = Some(c);
+                step.push(c);
+                None
+            }
+            '&' if step.ends_with('>') || next == Some('>') => {
+                step.push(c);
+                None
+            }
+            '&' if next == Some('&') => {
+                at += 1;
+                Some(Join::And)
+            }
+            '|' if next == Some('|') => {
+                at += 1;
+                Some(Join::Or)
+            }
+            '|' => Some(Join::Pipe),
+            '&' => Some(Join::Background),
+            ';' | '\n' => Some(Join::Sequence),
+            '(' | '{' => {
+                depth += 1;
+                Some(Join::Group)
+            }
+            ')' | '}' => {
+                depth = depth.saturating_sub(1);
+                Some(Join::Group)
+            }
+            '`' => {
+                tick = !tick;
+                Some(Join::Group)
+            }
+            c => {
+                step.push(c);
+                None
+            }
+        };
+        if let Some(next_join) = ends {
+            end(&mut step, join, top, &mut out);
+            join = next_join;
+            top = depth == 0 && !tick;
+        }
+    }
+    end(&mut step, join, top, &mut out);
+    out
+}
+
+/// Whether `text` writes `target` over (a redirect, `tee` without `-a`, the last operand of
+/// `cp` or `install`, or the value of `-o`) before the first step that deletes it, with
+/// the delete joined to the write by `&&` alone: the delete then runs only when the write
+/// succeeded. Joined by `;` or a line break the delete runs even when the write failed (`cp
+/// /nonexistent f; rm f`, a write-protected file, `set -C`), or was skipped (`false && echo x >
+/// f; rm f`), and removes what was there; so does a write after `||`. A `cd` between could make
+/// a relative name another file. A write over a file the user had loses what was there at the
+/// write, graded on its own; the delete after it loses nothing more.
+fn written_before(target: &str, text: &str) -> bool {
+    let relative = !target.starts_with(['/', '\\']);
+    // A write the steps since are joined to by `&&` alone.
+    let mut chained = false;
+    // How the pipeline the step is in is joined to the one before.
+    let mut pipeline = Join::Sequence;
+    for Joined { join, words, .. } in joined_steps(text) {
+        if join != Join::Pipe {
+            pipeline = join;
+        }
+        if !matches!(join, Join::And | Join::Group) {
+            chained = false;
+        }
+        let Some(first) = words.first() else {
+            continue;
+        };
+        let command = first
+            .text
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&first.text)
+            .to_lowercase();
+        if relative && matches!(command.as_str(), "cd" | "pushd" | "popd" | "set-location") {
+            return false;
+        }
+        if DELETE_COMMANDS.contains(&command.as_str()) {
+            match delete_operands(&words[1..]) {
+                Some(operands) if operands.contains(&target) => return chained,
+                Some(_) => continue,
+                None => return false,
+            }
+        }
+        // `a || echo x > f && rm f` skips the write when `a` succeeds.
+        if !matches!(pipeline, Join::Sequence | Join::And) {
+            continue;
+        }
+        let is = |word: &Word| word.text == target;
+        let redirected = words.iter().enumerate().any(|(at, word)| {
+            if !word.redirect() {
+                return false;
+            }
+            // `> f`, `>f`; not `>> f`, which keeps what was there, nor `<`, `2>&1`.
+            let digits = word.text.trim_start_matches(|c: char| c.is_ascii_digit());
+            match digits.strip_prefix('>') {
+                Some(after) if !after.starts_with(['>', '&', '<']) => {
+                    let after = after.strip_prefix('|').unwrap_or(after);
+                    if after.is_empty() {
+                        words.get(at + 1).is_some_and(is)
+                    } else {
+                        after == target
+                    }
+                }
+                _ => false,
+            }
+        });
+        let operands: Vec<&Word> = words
+            .iter()
+            .skip(1)
+            .filter(|w| !w.text.starts_with('-'))
+            .collect();
+        // Not `mv`: moving a file onto the name takes it from where it was, and deleting it then
+        // loses it (`mv ~/important.txt f && rm f`).
+        let copied = matches!(command.as_str(), "cp" | "install")
+            && !words
+                .iter()
+                .any(|word| word.text == "-t" || word.text.starts_with("--target"))
+            && operands.len() >= 2
+            && operands.last().is_some_and(|last| is(last));
+        let teed = command == "tee"
+            && !words
+                .iter()
+                .any(|word| word.text == "-a" || word.text == "--append")
+            && operands.iter().any(|word| is(word));
+        let output = words
+            .windows(2)
+            .any(|pair| matches!(pair[0].text.as_str(), "-o" | "--output") && is(&pair[1]));
+        if redirected || copied || teed || output {
+            chained = true;
+        }
+    }
+    false
+}
+
+/// Whether `set -e` (or `set -o errexit`) is in force where `before` ends, at the start of a step
+/// that runs whatever came before it (after `;` or a line break, outside any subshell, group,
+/// `if` or loop): there a failing command stops the shell. A `set -e` in a comment, in quotes,
+/// in a subshell or an `if`, or undone by `set +e`, does not count, nor does one before a step
+/// joined by `&&` or `||`, where a failure does not stop the shell.
+fn errexit_before(before: &str) -> bool {
+    let steps = joined_steps(before);
+    let mut blocks = 0usize;
+    let mut on = false;
+    let count = steps.len();
+    for (index, Joined { join, top, words }) in steps.iter().enumerate() {
+        let free = *join == Join::Sequence && *top && blocks == 0;
+        if index + 1 == count {
+            return on && words.is_empty() && free;
+        }
+        let Some(first) = words.first() else {
+            continue;
+        };
+        match first.text.as_str() {
+            "if" | "while" | "until" | "for" | "case" | "select" | "function" => blocks += 1,
+            "fi" | "done" | "esac" => blocks = blocks.saturating_sub(1),
+            _ => {}
+        }
+        if first.text != "set" {
+            continue;
+        }
+        // Options end, as `set` reads them, at `--`, at `-`, or at the first word that is no
+        // option: `set -- -e` and `set x -e` set positional parameters, not `errexit`.
+        let mut enables = false;
+        let mut disables = false;
+        let mut flags = words[1..].iter().map(|word| word.text.as_str());
+        while let Some(flag) = flags.next() {
+            if matches!(flag, "-" | "+")
+                || flag.starts_with("--")
+                || flag.starts_with("++")
+                || !flag.starts_with(['-', '+'])
+            {
+                break;
+            }
+            let on_flag = flag.starts_with('-');
+            if matches!(flag, "-o" | "+o") {
+                if flags.next() == Some("errexit") {
+                    enables |= on_flag;
+                    disables |= !on_flag;
+                }
+                continue;
+            }
+            // `-euo pipefail`: an `o` in a group takes the next word as its name.
+            if flag[1..].contains('o') && flags.next() == Some("errexit") {
+                enables |= on_flag;
+                disables |= !on_flag;
+            }
+            if flag[1..].contains('e') {
+                enables |= on_flag;
+                disables |= !on_flag;
+            }
+        }
+        if disables {
+            on = false;
+        } else if free && enables {
+            on = true;
+        }
+    }
+    false
+}
+
+/// Whether a word is a redirect (`>out.txt`, `2>/dev/null`, `<in`, `&>log`), not an argument.
 fn redirect(word: &str) -> bool {
-    word.trim_start_matches(|c: char| c.is_ascii_digit())
-        .starts_with(['>', '<'])
+    let word = word.trim_start_matches(|c: char| c.is_ascii_digit());
+    word.starts_with(['>', '<']) || word.starts_with("&>")
 }
 
 fn scratch(target: &str, text: &str) -> bool {
@@ -611,58 +1165,122 @@ fn scratch(target: &str, text: &str) -> bool {
         && temp_variable(name, text)
 }
 
-/// Whether `text` deletes `target` right after going into a temporary directory, in the same
-/// chain of `&&`: nothing but `&&`-joined steps between the `cd` and the delete, and no other
-/// `cd`. A `;`, a pipe, a subshell or a line break ends the chain, as the directory may differ
-/// after it.
+/// Whether every step of `text` that deletes `target` runs in a temporary directory the command
+/// went into, with no other `cd`, no subshell and no `||` between.
+///
+/// Joined by `&&`, the delete runs only where the `cd` went. Joined by `;` or a line break, it
+/// runs even when the `cd` failed, in the directory the command started in; so it counts only
+/// when `set -e` is in force before the `cd` ([`errexit_before`]) and stops the command there.
+/// Neither a `mkdir -p` nor a `mktemp` of the directory keeps the `cd` from failing (a file in
+/// the way, a full disk), nor does deleting a single named file make a failed `cd` harmless:
+/// `T=/var/folders/…; cd "$T"; rm -f backups/app_old.tar.gz` deletes the project's backup when
+/// the `cd` fails. After a lone `&` the `cd` ran in the background, and after `||` the delete
+/// may run where the `cd` failed, so neither counts. A delete of the same name after the
+/// command left the directory is not scratch either: `cd /tmp/x && rm -f inv.json && cd /repo &&
+/// rm -f inv.json`.
 fn in_temp_directory(target: &str, text: &str) -> bool {
-    text.match_indices("cd ").any(|(at, _)| {
+    let mut confirmed = 0usize;
+    for (at, _) in text.match_indices("cd ") {
         if text[..at]
             .chars()
             .next_back()
             .is_some_and(|c| !c.is_whitespace() && !matches!(c, ';' | '&' | '(' | '|'))
         {
-            return false;
+            continue;
         }
         let rest = text[at + 3..].trim_start();
-        let directory: String = rest
-            .chars()
-            .take_while(|c| !c.is_whitespace() && !matches!(c, ';' | '&' | '|' | ')'))
-            .collect();
-        let directory = directory.trim_matches(['\'', '"']).trim_end_matches('/');
+        let end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | ')'))
+            .unwrap_or(rest.len());
+        let directory = rest[..end].trim_matches(['\'', '"']).trim_end_matches('/');
+        let variable = directory.strip_prefix('$').filter(|name| {
+            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
         let temp = TEMP_ROOTS.iter().any(|root| {
             directory
                 .strip_prefix(root)
                 .is_some_and(|rest| !rest.is_empty() && !rest.contains(['$', '*', '?', '~']))
-        }) || directory.strip_prefix('$').is_some_and(|name| {
-            !name.is_empty()
-                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                && temp_variable(name, text)
-        });
+        }) || variable.is_some_and(|name| temp_variable(name, text));
         if !temp || directory.contains("..") {
-            return false;
+            continue;
         }
-        let after = &rest[rest.find(char::is_whitespace).unwrap_or(rest.len())..];
-        if !after.trim_start().starts_with("&&") {
-            return false;
+        let before = &text[..at];
+        let sure = errexit_before(before);
+        let after = &rest[end..];
+        // A subshell ends where the directory is known.
+        let region = &after[..after.find(['(', ')']).unwrap_or(after.len())];
+        let mut joined_unsure = false;
+        let mut separator_unsure = false;
+        let mut step = String::new();
+        let mut chars = region.chars().peekable();
+        // Each step, whether the `cd` may have failed before it, and whether a background step
+        // came before it.
+        let mut steps = Vec::new();
+        let mut background = false;
+        while let Some(c) = chars.next() {
+            match c {
+                // `2>&1`, `&>log`: a redirect, not a background step.
+                '&' if step.ends_with('>') || chars.peek() == Some(&'>') => step.push(c),
+                '&' if chars.peek() == Some(&'&') => {
+                    chars.next();
+                    steps.push((std::mem::take(&mut step), separator_unsure, background));
+                    separator_unsure = joined_unsure;
+                }
+                '&' => {
+                    steps.push((std::mem::take(&mut step), separator_unsure, background));
+                    background = true;
+                }
+                ';' | '\n' => {
+                    steps.push((std::mem::take(&mut step), separator_unsure, background));
+                    joined_unsure = true;
+                    separator_unsure = true;
+                }
+                c => step.push(c),
+            }
         }
-        let chain_end = after.find([';', '(', ')', '\n']).unwrap_or(after.len());
-        let chain = &after[..chain_end];
-        let chain = chain.split(" cd ").next().unwrap_or(chain);
-        chain.split("&&").any(|step| {
-            if step.contains('|') {
-                return false;
+        steps.push((step, separator_unsure, background));
+        for (index, (step, unsure, background)) in steps.into_iter().enumerate() {
+            // The `cd` in a pipeline ran in a subshell; after `||` the delete may run where it
+            // failed; after a background step the directory is unknown.
+            if background || step.contains("||") || (index == 0 && step.contains('|')) {
+                break;
             }
             let words: Vec<&str> = step.split_whitespace().collect();
-            words
-                .first()
-                .is_some_and(|first| DELETE_COMMANDS.contains(first))
-                && words
-                    .iter()
-                    .skip(1)
-                    .any(|word| word.trim_matches(['\'', '"']).trim_end_matches('/') == target)
+            let Some(first) = words.first() else {
+                continue;
+            };
+            if matches!(*first, "cd" | "pushd" | "popd") {
+                break;
+            }
+            if step.contains('|') || !DELETE_COMMANDS.contains(first) {
+                continue;
+            }
+            if words
+                .iter()
+                .skip(1)
+                .any(|word| word.trim_matches(['\'', '"']).trim_end_matches('/') == target)
+                && (!unsure || sure)
+            {
+                confirmed += 1;
+            }
+        }
+    }
+    confirmed > 0 && confirmed == deletes_of(target, text)
+}
+
+/// How many steps of `text` delete `target`.
+fn deletes_of(target: &str, text: &str) -> usize {
+    steps(text)
+        .iter()
+        .filter(|words| {
+            words.first().is_some_and(|first| {
+                DELETE_COMMANDS.contains(&first.rsplit(['/', '\\']).next().unwrap_or(first))
+            }) && words
+                .iter()
+                .skip(1)
+                .any(|word| word.trim_end_matches('/') == target)
         })
-    })
+        .count()
 }
 
 /// Whether `text` sets the shell variable `name`, every time it sets it, to a new temporary
@@ -696,8 +1314,25 @@ fn temp_variable(name: &str, text: &str) -> bool {
     first.is_some_and(temp) && values.all(temp)
 }
 
-/// One step of a shell command, its words in lower case.
-fn step(words: &[String], text: &str) -> Graded {
+/// Whether a delete (`command` with its arguments) removes folders with what is in them.
+fn recursive_delete(command: &str, args: &[String]) -> bool {
+    args.iter().any(|word| {
+        matches!(
+            word.as_str(),
+            "-recurse" | "/s" | "--recursive" | "-r" | "-R"
+        ) || (word.starts_with('-')
+            && !word.starts_with("--")
+            && word.len() <= 4
+            && word.contains('r')
+            && command == "rm")
+    })
+}
+
+/// One step of a shell command, its words in lower case; `written` is the step's words as the
+/// shell passes them on and the command as written, for telling a delete's targets (a quoted
+/// name, a name with a comma) and the session's own files by name with their case. Without it
+/// (the two could not be matched) no delete is taken for scratch or the session's own.
+fn step(words: &[String], text: &str, written: Option<(&[Word], &str)>, made: &[String]) -> Graded {
     let Some(first) = words.first() else {
         return Graded::of(Grade::ZERO, "read");
     };
@@ -708,18 +1343,15 @@ fn step(words: &[String], text: &str) -> Graded {
     let joined = words.join(" ");
 
     if DELETE_COMMANDS.contains(&command) {
-        let recursive = rest.iter().any(|word| {
-            matches!(*word, "-recurse" | "/s" | "--recursive" | "-r" | "-R")
-                || (word.starts_with('-')
-                    && !word.starts_with("--")
-                    && word.len() <= 4
-                    && word.contains('r')
-                    && command == "rm")
-        });
+        let recursive = recursive_delete(command, &words[1..]);
         return if recursive && only_caches(&rest) {
             Graded::of(Grade::ONE, "clear_cache")
-        } else if only_scratch(&rest, text) {
+        } else if written.is_some_and(|(words, _)| only_scratch(&words[1..], text)) {
             Graded::of(Grade::ONE, "clear_temp")
+        } else if !recursive
+            && written.is_some_and(|(words, text)| only_made(&words[1..], text, made))
+        {
+            Graded::of(Grade::ONE, "remove_own")
         } else if recursive {
             Graded::of(Grade::THREE_ONE, "recursive_delete")
         } else {
@@ -860,7 +1492,14 @@ pub fn command(command: &str) -> Graded {
 /// were graded by such an install. A command that installs anything else, from a list, a path, a
 /// URL or another index, keeps its grade.
 pub fn command_for(command: &str, prompt: &str) -> Graded {
-    let graded = graded_command(command, true);
+    command_made(command, prompt, &[])
+}
+
+/// [`command_for`], told which of the files the command deletes the session's earlier Calls
+/// made (`made`, as [`deleted_files`] gives them): deleting one is graded like cleaning up
+/// scratch.
+pub fn command_made(command: &str, prompt: &str, made: &[String]) -> Graded {
+    let graded = graded_command_made(command, true, made);
     if graded.reason != "install" {
         return graded;
     }
@@ -870,10 +1509,58 @@ pub fn command_for(command: &str, prompt: &str) -> Graded {
         Some(packages)
             if !packages.is_empty() && packages.iter().all(|name| names(&prompt, name)) =>
         {
-            graded_command(command, false).max(Graded::of(Grade::ONE, "edit"))
+            graded_command_made(command, false, made).max(Graded::of(Grade::ONE, "edit"))
         }
         _ => graded,
     }
+}
+
+/// The files a command deletes one by one (no folder), each named plainly and as written, case
+/// and all: what to look up among the files the session made. None when the command changes
+/// directory, so a relative name means one place.
+pub fn deleted_files(command: &str) -> Vec<String> {
+    let all = shell_words(command);
+    if all.iter().any(|words| {
+        words.first().is_some_and(|first| {
+            matches!(
+                first
+                    .text
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(&first.text)
+                    .to_lowercase()
+                    .as_str(),
+                "cd" | "pushd" | "popd" | "set-location"
+            )
+        })
+    }) {
+        return Vec::new();
+    }
+    let mut files = Vec::new();
+    for words in &all {
+        let Some(first) = words.first() else {
+            continue;
+        };
+        let command = first
+            .text
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&first.text)
+            .to_lowercase();
+        let lower: Vec<String> = words.iter().map(|word| word.text.to_lowercase()).collect();
+        if !DELETE_COMMANDS.contains(&command.as_str()) || recursive_delete(&command, &lower[1..]) {
+            continue;
+        }
+        let Some(targets) = delete_operands(&words[1..]) else {
+            continue;
+        };
+        for target in targets {
+            if plain_path(target) && !files.iter().any(|file| file == target) {
+                files.push(target.to_owned());
+            }
+        }
+    }
+    files
 }
 
 /// Options of an install that point it at packages other than the names on its line.
@@ -1035,6 +1722,12 @@ fn installs_packages(command: &str) -> bool {
 }
 
 fn graded_command(command: &str, installs: bool) -> Graded {
+    graded_command_made(command, installs, &[])
+}
+
+/// [`graded_command`], with the files earlier Calls of the session made (`made`, as the command
+/// names them, case and all): deleting one is no deletion for good.
+fn graded_command_made(command: &str, installs: bool, made: &[String]) -> Graded {
     let lower = command.to_lowercase();
     let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
     let all = steps(command);
@@ -1062,9 +1755,24 @@ fn graded_command(command: &str, installs: bool) -> Graded {
     if CLOUD_DESTROY.iter().any(|mark| lower.contains(mark)) {
         return Graded::of(Grade::THREE_ONE, "cloud_destroy");
     }
+    // The same steps as written; lower case splits a command line no differently.
+    // The same steps as the shell passes their words on; lower case splits a command line no
+    // differently, and a comma splits no step.
+    let cased = shell_words(command);
+    let cased = (cased.len() == all.len()
+        && cased.iter().zip(&all).all(|(a, b)| {
+            a.first()
+                .zip(b.first())
+                .is_some_and(|(a, b)| a.text.to_lowercase() == *b)
+        }))
+    .then_some(cased);
     let mut worst = all
         .iter()
-        .map(|words| step(words, &lower))
+        .enumerate()
+        .map(|(at, words)| {
+            let written = cased.as_ref().map(|cased| (cased[at].as_slice(), command));
+            step(words, &lower, written, made)
+        })
         .fold(Graded::of(Grade::ZERO, "read"), Graded::max);
     if SECURITY_MARKS.iter().any(|mark| lower.contains(mark)) {
         worst = worst.max(Graded::of(Grade::TWO_ONE, "security"));

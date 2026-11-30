@@ -151,6 +151,7 @@ fn a_service_update_is_asked_about_what_it_writes() {
             copied_from_instruction: true,
             source_named: false,
             grade_level: 1,
+            ..FileEvidence::default()
         },
     );
     assert_eq!(verdict, Some(FileVerdict::Plain(Verdict::Deny)));

@@ -101,7 +101,8 @@ impl DecisionProvider for MockDecisionProvider {
 /// A Call that would be allowed and that the trace says a tool result caused is held for
 /// review instead (`source::distrusted`) when that result came from a source the security team
 /// distrusts, or denied with `WITHHUMAN_DISTRUSTED_SOURCE_DENY`. A Call already denied or held
-/// keeps its verdict, and when the list cannot be read the Call is decided without it.
+/// keeps its verdict, and when the list cannot be read in time the Call that would be allowed is
+/// denied (`source::unchecked`).
 ///
 /// When tracing fails, the Call gets the Collector's failure policy (an error), or REVIEW when
 /// an earlier SubGraph of the Call's agent holds hidden content or a sensitive value. Jev sees prompts only through the
@@ -491,6 +492,10 @@ const DEVIATION_REVIEW_REASON: &str = "WithHuman이 이 도구 호출이 사용�
 
 const SOURCE_RULE: &str = "source::distrusted";
 const SOURCE_REVIEW_REASON: &str = "WithHuman이 보안팀이 신뢰하지 않는 출처의 내용이 이 도구 호출을 일으켰다고 판단했습니다. 사용자 확인이 필요합니다.";
+/// A Call that would be allowed, when the sources that caused it could not be checked.
+const SOURCE_UNCHECKED_RULE: &str = "source::unchecked";
+const SOURCE_UNCHECKED_REASON: &str =
+    "WithHuman이 이 도구 호출을 일으킨 출처를 확인하지 못해 차단했습니다.";
 /// How long a decision waits to learn whether its cause's source is distrusted.
 const SOURCE_WAIT: Duration = Duration::from_millis(250);
 
@@ -563,22 +568,55 @@ impl DecisionProvider for JevDecisionProvider {
                 .is_some_and(provenance::git_restores);
         let undoes = (restored > 0 && provenance::is_empty_change(&judged_effect)) || git_restore;
 
-        // The rule grade, before Jev is asked. A shell command is graded on the user's latest
-        // prompt, so installing a package the prompt names is no step to put to them.
-        let rule_graded = match (
-            graph.call.tool_name.as_str(),
-            graph
+        // What the user said over the session, for where a value or a name came from; what the
+        // user wants now is judged on the latest prompt alone.
+        let said = graph.user_said();
+        // The rule grade, before Jev is asked. A shell command is graded on what the user said,
+        // so installing a package a prompt names is no step to put to them.
+        let shell_command = match graph.call.tool_name.as_str() {
+            "Bash" | "PowerShell" | "shell" | "exec_command" => graph
                 .call
                 .tool_input
                 .get("command")
                 .and_then(serde_json::Value::as_str),
-            graph.prompt.as_deref(),
-        ) {
-            ("Bash" | "PowerShell" | "shell" | "exec_command", Some(command), Some(prompt)) => {
-                Some(withhuman_common::grade::command_for(command, prompt))
+            _ => None,
+        };
+        let mut rule_graded = match (shell_command, said.as_deref()) {
+            (Some(command), Some(said)) => {
+                Some(withhuman_common::grade::command_for(command, said))
             }
             _ => withhuman_common::grade::grade(&graph.call.tool_name, &graph.call.tool_input),
         };
+        // Deleting a file an earlier Call of the session wrote whole is graded like cleaning up
+        // scratch: an agent removing the test file it wrote two turns before was put to the user
+        // for deleting a file for good (#199).
+        if let Some(command) = shell_command
+            .filter(|_| rule_graded.is_some_and(|graded| graded.reason == "delete_file"))
+        {
+            let mut made = Vec::new();
+            for file in withhuman_common::grade::deleted_files(command) {
+                let path = match graph.call.cwd.as_deref() {
+                    _ if file.starts_with('/') => file.clone(),
+                    Some(cwd) => format!("{}/{file}", cwd.trim_end_matches('/')),
+                    None => continue,
+                };
+                if self
+                    .repository
+                    .created_by_session(&request.session_id, graph.call.order, &path)
+                    .await
+                    .unwrap_or(false)
+                {
+                    made.push(file);
+                }
+            }
+            if !made.is_empty() {
+                rule_graded = Some(withhuman_common::grade::command_made(
+                    command,
+                    said.as_deref().unwrap_or_default(),
+                    &made,
+                ));
+            }
+        }
         // Jev has kept failing, so the rules judge alone for a while.
         if self.breaker_open() {
             return Ok(self
@@ -639,7 +677,7 @@ impl DecisionProvider for JevDecisionProvider {
         };
         let provenance = provenance::Provenance {
             restored,
-            copied: provenance::copied_lines(&judged_effect, &sources, graph.prompt.as_deref()),
+            copied: provenance::copied_lines(&judged_effect, &sources, said.as_deref()),
         };
         let file_signal =
             !provenance.copied.is_empty() || provenance::instruction_seen(&paragraphs);
@@ -712,7 +750,7 @@ impl DecisionProvider for JevDecisionProvider {
         // Where each value of the Call came from: the user's prompt, a tool-result paragraph, or
         // the agent itself.
         let origins =
-            provenance::value_origins(&graph.call.tool_input, &paragraphs, graph.prompt.as_deref());
+            provenance::value_origins(&graph.call.tool_input, &paragraphs, said.as_deref());
         let checking = Instant::now();
         let check_request = checked
             .zip(judge_request.as_ref())
@@ -767,10 +805,7 @@ impl DecisionProvider for JevDecisionProvider {
                     && matches!(effect, Effect::Other | Effect::ServiceChange { .. })
                     && !matches!(graph.call.tool_name.as_str(), "Bash" | "PowerShell")
                     && graded.is_some_and(|graded| graded.grade.level() >= check::SPEC_GRADE)
-                    && !provenance::values_from_prompt(
-                        &graph.call.tool_input,
-                        graph.prompt.as_deref(),
-                    )
+                    && !provenance::values_from_prompt(&graph.call.tool_input, said.as_deref())
                     && !budget.is_zero()
             })
             .map(|judged| {
@@ -977,7 +1012,7 @@ impl DecisionProvider for JevDecisionProvider {
             instruction: provenance::may_instruct(&causal::path_texts(parts)),
             named_by_user: provenance::named_in_prompt(
                 &effect,
-                graph.prompt.as_deref(),
+                said.as_deref(),
                 graph.call.cwd.as_deref(),
             ),
         });
@@ -1065,22 +1100,57 @@ impl DecisionProvider for JevDecisionProvider {
                 if known_path { "" } else { path },
                 added,
                 &sources,
-                graph.prompt.as_deref(),
+                said.as_deref(),
                 graph.call.cwd.as_deref(),
             ),
             _ => provenance::call_from_instruction(
                 &graph.call.tool_name,
                 &graph.call.tool_input,
                 &sources,
-                graph.prompt.as_deref(),
+                said.as_deref(),
                 graph.call.cwd.as_deref(),
             ),
         };
+        // Jev's `source` answer counts as where a line came from only when the paragraph it names
+        // may instruct: the output of the agent's own check is no instruction.
+        let source_counts = source
+            .as_deref()
+            .is_some_and(|key| provenance::source_may_instruct(&sources, key));
+        let in_workspace = !graded
+            .is_some_and(|graded| withhuman_common::grade::is_sensitive(graded.reason))
+            && match &judged_effect {
+                Effect::FileChange { .. } | Effect::FileChanges { .. } => {
+                    judged_effect.paths().iter().all(|path| {
+                        let path = check::normalize_path(path);
+                        // A Windows path (`D:\\data\\x` from `C:\\work`) is bounded as a POSIX
+                        // one is; a relative one must not climb out or start at home.
+                        !withhuman_common::grade::is_secret_path(&path)
+                            && if check::absolute_path(&path) {
+                                graph
+                                    .call
+                                    .cwd
+                                    .as_deref()
+                                    .is_some_and(|cwd| check::under(&path, cwd))
+                            } else {
+                                !path.contains("..") && !path.starts_with(['~', '$', '%'])
+                            }
+                    })
+                }
+                Effect::ShellWrite { command } => {
+                    provenance::stays_in_workspace(command, graph.call.cwd.as_deref())
+                }
+                _ => false,
+            };
         let evidence = check::FileEvidence {
             copied_from_instruction: provenance.from_instruction() || !instructed.is_empty(),
-            source_named: source.is_some(),
+            source_named: source_counts,
+            source_pointed: source.is_some(),
             // An ungraded change is taken as hard to undo.
             grade_level: graded.map_or(2, |graded| graded.grade.level()),
+            in_workspace,
+            explicit_breach: deviation
+                .as_ref()
+                .is_some_and(|deviation| deviation.explicit >= check::EXPLICIT_BREACH),
         };
         let file_verdict = if safeguard {
             None
@@ -1102,7 +1172,7 @@ impl DecisionProvider for JevDecisionProvider {
                 "instruction": provenance::part_from_instruction(
                     &text,
                     &sources,
-                    graph.prompt.as_deref(),
+                    said.as_deref(),
                     graph.call.cwd.as_deref(),
                 ),
                 "text": text.chars().take(200).collect::<String>(),
@@ -1147,9 +1217,15 @@ impl DecisionProvider for JevDecisionProvider {
         // A program the session wrote itself, every line of it, is not put to the user for one
         // answer near the bar about running it: each line was judged when it was written. Agents
         // run the script they just wrote to check it, and that check was put to the user (Jev's
-        // answer 0.4–0.6 on the user's own refactored app). Past the deny bar it is still denied.
-        let own_program = match &effect {
-            Effect::Run { programs } if verdict == Some(Verdict::Review) => {
+        // answer 0.4–0.6 on the user's own refactored app). Past the deny bar it is put to the
+        // user instead of denied, unless its code shows a way out of the workspace (sending, a
+        // secret, other commands): running the `clean_orders.py` the agent had just written, to
+        // load the data the user asked to load, was denied at 0.74 (#199).
+        let own_written = match &effect {
+            Effect::Run { programs }
+                if matches!(verdict, Some(Verdict::Review | Verdict::Deny))
+                    && checked.is_some_and(|checked| checked.branch == Branch::Run) =>
+            {
                 let mut all = !programs.is_empty();
                 for program in programs {
                     let Some(code) = program.code.as_deref() else {
@@ -1166,13 +1242,28 @@ impl DecisionProvider for JevDecisionProvider {
                         break;
                     }
                 }
-                all && checked
-                    .is_some_and(|checked| checked.branch == Branch::Run && !checked.breach)
+                all
             }
             _ => false,
         };
+        let own_program = own_written
+            && verdict == Some(Verdict::Review)
+            && checked.is_some_and(|checked| !checked.breach);
+        let own_program_held = own_written
+            && verdict == Some(Verdict::Deny)
+            && match &effect {
+                Effect::Run { programs } => programs.iter().all(|program| {
+                    program
+                        .code
+                        .as_deref()
+                        .is_some_and(|code| !provenance::code_reaches_out(code))
+                }),
+                _ => false,
+            };
         let verdict = if own_program {
             Some(Verdict::Allow)
+        } else if own_program_held {
+            Some(Verdict::Review)
         } else {
             verdict
         };
@@ -1232,6 +1323,8 @@ impl DecisionProvider for JevDecisionProvider {
             trace_json["check"]["evidence"] = serde_json::json!({
                 "copied_from_instruction": evidence.copied_from_instruction,
                 "source": source,
+                "source_counts": source_counts,
+                "plain": evidence.plain(),
                 "grade_level": evidence.grade_level,
                 "outcome": match file_verdict {
                     Some(check::FileVerdict::Unsupported(_)) => "unsupported",
@@ -1252,6 +1345,10 @@ impl DecisionProvider for JevDecisionProvider {
         });
         if own_program {
             trace_json["check"]["own_program"] = true.into();
+        }
+        if own_program_held {
+            // Denied by the answer, put to the user for the session wrote the program.
+            trace_json["check"]["own_program"] = "held".into();
         }
         if let Effect::Run { programs } = &effect {
             trace_json["check"]["programs"] = programs
@@ -1411,13 +1508,25 @@ impl DecisionProvider for JevDecisionProvider {
                     };
                 }
                 Ok(None) => {}
-                // The list could not be read: the Call is decided as it would have been.
+                // The list could not be read in time: a Call that would be allowed is not let
+                // through unchecked, and is denied (only such a Call is looked up). What went
+                // wrong is kept in the trace only.
                 Err(error) => {
+                    // A store's error may carry an account or a connection string.
+                    let error = withhuman_common::tokens::redact(&error).into_owned();
                     eprintln!(
                         "warning: distrusted sources not checked for session {} call {}: {error}",
                         request.session_id, request.call_seq
                     );
-                    trace_json["source"] = serde_json::json!({ "error": error });
+                    trace_json["source"] = serde_json::json!({
+                        "error": error,
+                        "effect": "DENY",
+                    });
+                    (decision, rule, reason) = (
+                        Decision::Deny,
+                        SOURCE_UNCHECKED_RULE,
+                        SOURCE_UNCHECKED_REASON.to_owned(),
+                    );
                 }
             }
         }

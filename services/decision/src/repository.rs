@@ -95,6 +95,21 @@ pub trait DecisionRepository: Send + Sync + 'static {
         Ok(Vec::new())
     }
 
+    /// Whether the session made the file at `path` (absolute, compared whole, case and all): the
+    /// first of its earlier Calls that names the file (in any case) and ran is a Write whose
+    /// result says it created the file ([`crate::check::made_file`]), and no Call after it may
+    /// have changed the file ([`crate::check::made_untouched`]). A Bash command writing the file
+    /// whole (`cat > f <<EOF`) leaves no word of whether it was there before, so it is no proof
+    /// the session made it.
+    async fn created_by_session(
+        &self,
+        _session_id: &str,
+        _call_order: u64,
+        _path: &str,
+    ) -> Result<bool, RepositoryError> {
+        Ok(false)
+    }
+
     /// What made the user write the prompt of SubGraph `subgraph`, when it was found before.
     async fn request_parent(
         &self,

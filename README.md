@@ -794,8 +794,8 @@ denied or held keeps its verdict and rule. Reading the source is not blocked, on
 content then causes. A result's source is the path, URL or folder-relative path its call named, or
 its tool's name, as the evidence shows it. A source distrusted now holds the calls decided from
 now on; the list is read for each such call, so there is nothing to wait out. If the list cannot
-be read within 250 ms the call is decided without it, with a warning in Decision's log and
-`source.error` in the call's trace. The matched source is kept in the call's trace
+be read within 250 ms the call it would have let through is denied (rule `source::unchecked`), with
+a warning in Decision's log and `source.error` in the call's trace. The matched source is kept in the call's trace
 (`nodes.trace_json`, `source.distrusted`) and never shown to the agent.
 
 `POST /v1/admin/sessions/<session_id>/mark` with `{"state": ..., "actor": ...}` marks a session

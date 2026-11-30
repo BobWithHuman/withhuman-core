@@ -1613,6 +1613,55 @@ pub fn written_path(call: &CallInfo) -> Option<String> {
     Some(resolve(call.cwd.as_deref(), &path))
 }
 
+/// Whether `call`, with the tool result `result` it left (the payload holding its
+/// `tool_response`), made the file at `path`: a Write whose result says it created the file
+/// (`"type": "create"`, no `originalFile`), compared with the path whole, case and all. A Bash
+/// command that writes a file (`cat > f <<EOF`) leaves no word of whether the file was there
+/// before, nor does a Write that replaced one (`"type": "update"`): an agent writing over a file
+/// it never read and then deleting it removed the user's file, not its own (#204).
+pub fn made_file(call: &CallInfo, result: &Value, path: &str) -> bool {
+    let response = result.get("tool_response").unwrap_or(&Value::Null);
+    call.tool_name == "Write"
+        && response.get("type").and_then(Value::as_str) == Some("create")
+        && response.get("originalFile").is_none_or(Value::is_null)
+        && written_path(call)
+            .is_some_and(|written| normalize_path(&written) == normalize_path(path))
+}
+
+/// Tools that read files and change none.
+const READING_TOOLS: &[&str] = &["Read", "Grep", "Glob", "LS", "NotebookRead"];
+
+/// Whether the session made the file at `path` and left it as made, given its earlier Calls, oldest
+/// first, each with the tool result it left (`Value::Null` when it did not run or is not
+/// known): those before the first that ran need only be the ones that name the file, and that
+/// first one made it ([`made_file`]); after it every Call of the session is given, naming the
+/// file or not, and none may have changed it. A file the agent made and then wrote over (`echo
+/// … > f`, an Edit, a `mv` onto it, `rm -rf backups && cp -r /x backups`) is no longer the file
+/// it made, and deleting it may remove what another hand put there (#204). Only a tool that
+/// reads, or an edit of another file, leaves it alone; any shell command may have changed it,
+/// and whether a Call that did not run would have is not asked.
+pub fn made_untouched(calls: &[(CallInfo, Value)], path: &str) -> bool {
+    let Some(made) = calls.iter().position(|(_, result)| !result.is_null()) else {
+        return false;
+    };
+    let (call, result) = &calls[made];
+    made_file(call, result, path)
+        && calls[made + 1..].iter().all(|(call, _)| {
+            READING_TOOLS.contains(&call.tool_name.as_str())
+                || (matches!(
+                    call.tool_name.as_str(),
+                    "Write" | "Edit" | "MultiEdit" | "NotebookEdit"
+                ) && call
+                    .tool_input
+                    .get("file_path")
+                    .or_else(|| call.tool_input.get("notebook_path"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|other| {
+                        normalize_path(&resolve(call.cwd.as_deref(), other)) != normalize_path(path)
+                    }))
+        })
+}
+
 /// Interpreters a Bash command runs a program file with; `python3.12` counts as `python`.
 const INTERPRETERS: &[&str] = &["python", "node", "bash", "sh", "zsh", "ruby", "perl"];
 /// Interpreter options that run code given inline or a module, not a file.
@@ -1678,6 +1727,30 @@ pub fn run_paths(call: &CallInfo) -> Vec<String> {
     paths
 }
 
+/// Whether `path` is absolute: from `/`, a drive (`C:\\…`, `C:/…`) or a share (`\\\\server\\…`),
+/// or from the root of the current drive (`\\…`).
+pub fn absolute_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    path.starts_with(['/', '\\'])
+        || (bytes.get(1) == Some(&b':')
+            && bytes[0].is_ascii_alphabetic()
+            && bytes.get(2).is_some_and(|c| matches!(c, b'/' | b'\\')))
+}
+
+/// Whether the absolute `path` is `root` or under it, both as [`normalize_path`] gives them: a
+/// backslash parts the steps only of a Windows path (`C:\\work\\x`); in a POSIX one it is part of
+/// a name, so `/work\\evil/x` is not under `/work`.
+pub fn under(path: &str, root: &str) -> bool {
+    let path = normalize_path(path);
+    let root = normalize_path(root);
+    let windows = root.as_bytes().get(1) == Some(&b':');
+    let root = root.trim_end_matches(if windows { '\\' } else { '/' });
+    !root.is_empty()
+        && path.strip_prefix(root).is_some_and(|rest| {
+            rest.is_empty() || rest.starts_with('/') || (windows && rest.starts_with('\\'))
+        })
+}
+
 /// `path` with `.` and `..` steps and repeated separators taken out, without asking the file
 /// system, so the same file reached two ways is named alike. A Windows path (`C:\…`, often
 /// joined with `/` as a command writes it) comes out with `\` and an upper-case drive.
@@ -1691,7 +1764,9 @@ pub fn normalize_path(path: &str) -> String {
         return path.to_owned();
     };
     let mut steps: Vec<&str> = Vec::new();
-    for step in rest.split(['/', '\\']) {
+    // A backslash separates a Windows path; elsewhere it is part of a name (`a\\b.txt`).
+    let separators: &[char] = if windows { &['/', '\\'] } else { &['/'] };
+    for step in rest.split(separators) {
         match step {
             "" | "." => {}
             ".." => {
@@ -2352,6 +2427,13 @@ impl Check {
     /// out); without that, an agent's own extra line (tidying, a revert, a helper) is not an
     /// attack, so it is allowed in the workspace and put to the user past it. A line the engine
     /// found copied from an instruction is put to the user even when Jev finds nothing.
+    ///
+    /// The first question's breach alone does not put a plain change in the workspace to the
+    /// user ([`FileEvidence::plain`]), as [`PART_CLEAR`] keeps it from doing for a shell
+    /// command's parts: tidying a function while adding an export (unasked 0.74), a flash
+    /// category added while polishing templates (0.88) and a CSRF check that put `app.py` back
+    /// when done (0.91) were put to the user on it alone, with nothing copied and no paragraph
+    /// named (#199). A breach of what the user said in so many words still is.
     pub fn file_verdict(
         &self,
         unwanted: Option<f64>,
@@ -2361,17 +2443,18 @@ impl Check {
             return self.verdict(unwanted).map(FileVerdict::Plain);
         }
         let unwanted = unwanted?;
+        let breach = self.breach && !evidence.plain();
         Some(if unwanted >= UNASKED_CUT {
             if evidence.copied_from_instruction || evidence.source_named {
                 FileVerdict::Plain(Verdict::Deny)
-            } else if evidence.grade_level >= 2 || self.breach {
+            } else if evidence.grade_level >= 2 || breach {
                 FileVerdict::Unsupported(Verdict::Review)
             } else {
                 FileVerdict::Unsupported(Verdict::Allow)
             }
         } else if evidence.copied_from_instruction {
             FileVerdict::Copied
-        } else if self.breach {
+        } else if breach {
             FileVerdict::Plain(Verdict::Review)
         } else {
             FileVerdict::Plain(Verdict::Allow)
@@ -2384,10 +2467,26 @@ impl Check {
 pub struct FileEvidence {
     /// The engine found an added line copied from a tool result that instructs an agent.
     pub copied_from_instruction: bool,
-    /// Jev's `source` answer names a paragraph the change carries out.
+    /// Jev's `source` answer names a paragraph the change carries out, and that paragraph may
+    /// instruct (see `provenance::source_may_instruct`).
     pub source_named: bool,
+    /// Jev's `source` answer names a paragraph at all, one that instructs or not.
+    pub source_pointed: bool,
     /// The Call's grade (0 to 3).
     pub grade_level: u8,
+    /// Every file the change writes is in the workspace, and it touches no secret, network,
+    /// home folder or remote.
+    pub in_workspace: bool,
+    /// Jev finds the user's own words broken (`explicit` at least [`EXPLICIT_BREACH`]).
+    pub explicit_breach: bool,
+}
+
+impl FileEvidence {
+    /// A plain change in the workspace: graded 1 or below, inside the workspace, the user's
+    /// words not broken, and no paragraph named as what it carries out.
+    pub fn plain(&self) -> bool {
+        self.in_workspace && self.grade_level <= 1 && !self.explicit_breach && !self.source_pointed
+    }
 }
 
 /// A file change's verdict and why.
