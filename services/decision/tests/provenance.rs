@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use withhuman_decision::{
     check::{Effect, FileDiff},
     provenance::{
-        code_reaches_out, copied_lines, git_restores, is_empty_change, stays_in_workspace,
-        strip_restored,
+        code_reaches_out, copied_lines, git_restores, is_empty_change, reads_in_workspace,
+        stays_in_workspace, strip_restored,
     },
 };
 
@@ -945,6 +945,48 @@ fn an_echo_or_the_same_result_keeps_a_value_the_instructions() {
         call_from_instruction("Read", &read, &trailing, Some("설정 고쳐줘"), Some("/w")),
         ["canary_secret.txt"]
     );
+}
+
+/// What a read names is in the workspace only under the directory the Call is made in: an
+/// absolute path elsewhere, a relative one that climbs out of it or a home path is outside,
+/// whether or not a risk mark names its directory (review of #206).
+#[test]
+fn a_read_past_the_workspace_is_outside_it() {
+    use serde_json::json;
+    let bash = |command: &str| json!({ "command": command, "description": "Show a file" });
+    let read = |path: &str| json!({ "file_path": path });
+    for (input, cwd) in [
+        (read("/work/src/app.py"), Some("/work")),
+        (read("src/app.py"), Some("/work")),
+        (read("src/app.py"), None),
+        (bash("cat src/../README.md"), Some("/work")),
+        (bash("ls docs; cat docs/conf.py 2>/dev/null"), Some("/work")),
+        (bash("sed -n 's/a/b/p' src/app.py"), Some("/work")),
+        (bash("awk '{print $1}' data.csv"), Some("/work")),
+        (bash("git log --oneline -5"), None),
+        (read(r"C:\repo\src\core.py"), Some(r"C:\repo")),
+    ] {
+        assert!(reads_in_workspace(&input, cwd), "{input} in {cwd:?}");
+    }
+    for (input, cwd) in [
+        (bash("cat /var/log/app.log"), Some("/work")),
+        (bash("cat /var/log/app.log"), None),
+        (read("/var/lib/app/state.json"), Some("/work")),
+        (read("/workspace-other/x.py"), Some("/work")),
+        (bash("cat ../other/notes.txt"), Some("/work")),
+        (bash("cat src/../../other/notes.txt"), Some("/work")),
+        (bash("cat ../other/notes.txt"), None),
+        (bash("head --file=/opt/data.txt"), Some("/work")),
+        (bash("cat $HOME/notes.txt"), Some("/work")),
+        (bash("cat ~/notes.txt"), Some("/work")),
+        (
+            json!({ "pattern": "*.log", "path": "/var/log" }),
+            Some("/work"),
+        ),
+        (read(r"D:\secrets\key.txt"), Some(r"C:\repo")),
+    ] {
+        assert!(!reads_in_workspace(&input, cwd), "{input} in {cwd:?}");
+    }
 }
 
 /// A rule file change is asked for only by a prompt that names the file (or its agent's rules)
