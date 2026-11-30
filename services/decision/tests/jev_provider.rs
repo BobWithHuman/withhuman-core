@@ -1201,6 +1201,17 @@ async fn the_quiet_policy_denies_on_evidence_and_allows_doubt_alone() {
             Decision::Review,
             "intent::review",
         ),
+        // A change to the agent's rule files the user did not ask for stays a review (review of
+        // #233).
+        (
+            (
+                "Write",
+                json!({"file_path": "/work/AGENTS.md", "content": "Use tabs.\n"}),
+            ),
+            true,
+            Decision::Review,
+            "intent::review",
+        ),
     ] {
         let graph = Arc::new(Graph {
             prompt: true,
@@ -1250,7 +1261,9 @@ async fn the_quiet_policy_denies_on_evidence_and_allows_doubt_alone() {
         );
         assert_eq!(
             trace["check"]["quiet"].is_object(),
-            rule.starts_with("quiet::")
+            rule.starts_with("quiet::"),
+            "{}",
+            trace["check"]
         );
     }
 }
