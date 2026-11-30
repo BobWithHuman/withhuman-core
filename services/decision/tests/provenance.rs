@@ -1263,6 +1263,8 @@ fn work_that_writes_only_in_temporary_directories_is_scratch() {
         "M=$(mktemp -d) && cp -r /work/app/. \"$M/\" && cd \"$M\" && sed -i 's/ARCHIVE_NAME/ARCHIVE/g' backup.sh && sh backup.sh data",
         // A virtual environment under /tmp, installing what the project declares.
         "VENV=$(mktemp -d)/venv && python3 -m venv \"$VENV\" && \"$VENV/bin/pip\" install -q flask pytest && \"$VENV/bin/python\" -m pytest -q",
+        // The variable echoed on the way is no second assignment.
+        "VENV=$(mktemp -d)/venv && echo \"VENV=$VENV\" && python3 -m venv \"$VENV\" && \"$VENV/bin/pip\" install -q flask",
         "python3 -m venv /tmp/g04-venv && /tmp/g04-venv/bin/python -m pip install -q -r requirements-dev.txt && /tmp/g04-venv/bin/python -m pytest -v",
         // Back to the workspace to read.
         "cd /tmp/x && git commit -qam t && cd /work/app && git status --short",

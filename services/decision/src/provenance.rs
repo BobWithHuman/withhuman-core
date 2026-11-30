@@ -2562,11 +2562,12 @@ fn scratch_word(word: &str, lower: &str) -> bool {
         return true;
     }
     let assignment = format!("{name}=");
+    // An assignment stands where a command does: `echo "VENV=$VENV"` sets nothing.
     let mut values = lower.match_indices(&assignment).filter(|(at, _)| {
-        !lower[..*at]
+        lower[..*at]
             .chars()
             .next_back()
-            .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '-'))
+            .is_none_or(|c| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '('))
     });
     let fresh = |(at, _): (usize, &str)| {
         let value = lower[at + assignment.len()..].trim_start_matches(['"', '\'']);
