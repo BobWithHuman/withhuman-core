@@ -9,6 +9,7 @@ mod pg_repository;
 pub mod provenance;
 mod provider;
 mod repository;
+mod script;
 mod shell;
 mod target;
 pub mod trace;

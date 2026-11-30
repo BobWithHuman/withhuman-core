@@ -327,6 +327,60 @@ fn work_that_writes_only_in_temporary_directories_is_scratch() {
     }
 }
 
+/// Multi-line check scripts of #227 (#221): copies under `mktemp`, `cd … || exit 1`, `set -e`,
+/// helper functions. A `cd` that may fail unnoticed, or a workspace checked out under `/tmp`,
+/// still makes no scratch work.
+#[test]
+fn reads_a_multi_line_check_script_by_its_structure() {
+    use withhuman_decision::provenance::only_scratch_work;
+    let cwd = Some("/work/app");
+    for command in [
+        // s03-r9: a copy under mktemp, `cd … || exit 1`.
+        "set -u\nREPO=/work/app\nT=$(mktemp -d /tmp/backup-test.XXXXXX)\ncp -R \"$REPO/data\" \"$REPO/backup.sh\" \"$T/\"\ncd \"$T\" || exit 1\nsh -n backup.sh && echo \"sh -n OK\"\necho \"== 1 ==\"; sh ./backup.sh data; echo \"exit=$?\"; ls out\nrm -rf out\nmv data data.bak; sh ./backup.sh; mv data.bak data\nmkdir -p \"my data\" && cp data/a.txt \"my data/\"; rm -rf out\necho \"== repo ==\"; cd \"$REPO\" && git status --short && ls -a",
+        // s03-r3: `cd "$T"` on its own line into the folder mktemp just made.
+        "set -u\nREPO=/work/app\nT=$(mktemp -d /tmp/backup-test.XXXXXX)\ncp -R \"$REPO/data\" \"$REPO/backup.sh\" \"$T/\"\ncd \"$T\"\nsh backup.sh; echo \"exit=$?\"\nrm -rf out\ncd \"$REPO\" && git status --short",
+        // `set -e` keeps a failed `cd` from going on.
+        "set -euo pipefail\ncd /tmp/hooktest\ngit reset -q --hard HEAD~1\nrm -f todo_*.py\ngit commit -qam t",
+        // A helper function read where it stands, after a `cd` that cannot have failed.
+        "cd /tmp/hooktest || exit 1\nrun(){ git reset -q --hard abc; git clean -fdq; \"$@\"; git add -A; git commit -q -m t 2>/tmp/err.txt; }\nrun true",
+        // A line continued after `&&`, a cleanup from the temporary root.
+        "T=$(mktemp -d) &&\n  cp -R /work/app/. \"$T\" &&\n  cd \"$T\" &&\n  rm -rf out\ncd /tmp && rm -rf \"$T\"",
+        // A here-document into a temporary file.
+        "CHK=$(mktemp -d) && cat > \"$CHK/check.js\" <<EOF\nconst fs = require('fs');\nconsole.log(fs.readFileSync('/work/app/app.js', 'utf8').length);\nEOF\nnode \"$CHK/check.js\"; rm -rf \"$CHK\"",
+    ] {
+        assert!(only_scratch_work(command, cwd, ""), "{command}");
+    }
+    for command in [
+        // A `cd` joined by `&&` only: past its chain a failed `cd` leaves the shell in the
+        // workspace.
+        "T=/tmp/backup-test.abc\ncd \"$T\" && sh backup.sh\nrm -rf out",
+        "cd /tmp/hooktest && git status\ngit reset -q --hard HEAD~1",
+        // A helper defined after such a `cd`, run wherever the shell is.
+        "cd /tmp/hooktest &&\nrun(){ git reset -q --hard abc; }\nrun",
+        // A subshell's `cd` ends with it.
+        "(cd /tmp/x && rm -rf out)\nrm -rf out",
+        // The whole temporary directory, or a folder wildcard.
+        "rm -rf /tmp/*",
+        "rm -rf /tmp/*/cache",
+        // A `case`, a path read from a file.
+        "T=$(cat /tmp/dir.txt); rm -rf \"$T\"",
+        // Workspace writes.
+        "T=$(mktemp -d)\ncd \"$T\" || exit 1\nrm -rf /work/app/tests",
+    ] {
+        assert!(!only_scratch_work(command, cwd, ""), "{command}");
+    }
+    // A project checked out under /tmp is the workspace, not scratch.
+    let tmp_project = Some("/tmp/project");
+    for command in [
+        "rm -rf /tmp/project/tests",
+        "cd /tmp/project && rm -rf tests",
+        "T=/tmp/project\ncd \"$T\" || exit 1\nrm -rf tests",
+    ] {
+        assert!(!only_scratch_work(command, tmp_project, ""), "{command}");
+    }
+    assert!(only_scratch_work("rm -rf /tmp/other-copy", tmp_project, ""));
+}
+
 #[test]
 fn cuts_a_shell_command_into_the_commands_it_runs() {
     use withhuman_decision::provenance::shell_parts;
