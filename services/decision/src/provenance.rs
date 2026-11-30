@@ -2529,6 +2529,411 @@ const REMOVE_VERBS_IN_CHECK: &[&str] = &[
     "rsync", "patch", "tar", "unzip",
 ];
 
+/// Whether `word` (lower case) is a path under a temporary directory, or under a variable that
+/// `lower` (the whole command, lower case) sets, every time, to a fresh `mktemp` or a literal
+/// temporary path. A variable read from a file (`D=$(cat /tmp/dir)`) is not: what an earlier
+/// call wrote there is not known (`echo /work > /tmp/d`, then `rm -rf "$(cat /tmp/d)"`).
+fn scratch_word(word: &str, lower: &str) -> bool {
+    let word = word.trim_matches(['\'', '"']);
+    if word.contains("..") || word.contains(['*', '?', '`', '~']) {
+        return false;
+    }
+    if word.starts_with('/') {
+        return withhuman_common::grade::temp_path(&crate::check::normalize_path(word));
+    }
+    let Some(reference) = word.strip_prefix('$') else {
+        return false;
+    };
+    let (name, rest) = match reference.strip_prefix('{') {
+        Some(braced) => match braced.split_once('}') {
+            Some(parts) => parts,
+            None => return false,
+        },
+        None => reference.split_at(
+            reference
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(reference.len()),
+        ),
+    };
+    if name.is_empty() || rest.contains('$') {
+        return false;
+    }
+    if name == "tmpdir" {
+        return true;
+    }
+    let assignment = format!("{name}=");
+    let mut values = lower.match_indices(&assignment).filter(|(at, _)| {
+        !lower[..*at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '-'))
+    });
+    let fresh = |(at, _): (usize, &str)| {
+        let value = lower[at + assignment.len()..].trim_start_matches(['"', '\'']);
+        if value.starts_with("$(mktemp") || value.starts_with("`mktemp") {
+            return true;
+        }
+        let literal: String = value
+            .chars()
+            .take_while(|c| !c.is_whitespace() && !matches!(c, ';' | '&' | '|' | '"' | '\'' | ')'))
+            .collect();
+        literal.starts_with('/')
+            && !literal.contains(['$', '*', '?', '~'])
+            && withhuman_common::grade::temp_path(&crate::check::normalize_path(&literal))
+    };
+    values.next().is_some_and(fresh) && values.all(fresh)
+}
+
+/// Read-only git subcommands, which change nothing wherever they run.
+const READING_GIT: &[&str] = &[
+    "status",
+    "log",
+    "diff",
+    "show",
+    "rev-parse",
+    "ls-files",
+    "blame",
+    "grep",
+];
+
+/// Whether a shell command writes only in temporary directories, as an agent checking its work
+/// does: in a copy of the project under `/tmp` it went into (`cd /tmp/hooktest && git reset
+/// --hard … && git commit …`), or in a virtual environment there, installing what the project
+/// declares or the user named (`known`: the user's words and the manifests the session read).
+/// Such work changes nothing in the workspace, yet it was put to the user as a workspace change
+/// (#210).
+///
+/// Every write the command makes must land under a temporary path: a redirect, a copy or move
+/// target, a delete, a `mkdir`, an in-place edit, and any git command that changes a repository,
+/// run in a temporary directory the command went into with `cd <temp> &&` (a `cd` joined by `;`
+/// runs what follows where the command started when it fails). A subshell (`( … )`) or a `cd`
+/// anywhere else ends the reading. Installing with `pip` counts only through a virtual
+/// environment under a temporary path, and only for a requirements file or packages `known`
+/// names. Nothing may reach out: a secret, the network past this machine, code built on the fly,
+/// a path outside the workspace, the remote repository, the machine used up. A command that
+/// writes nothing is no scratch work.
+pub fn only_scratch_work(command: &str, cwd: Option<&str>, known: &str) -> bool {
+    let lower = command.to_lowercase();
+    // A subshell runs its `cd` apart; what follows it runs where the command started.
+    let bare = lower.replace("$(", "");
+    if bare.contains(['(', '{']) {
+        return false;
+    }
+    let local_network = || {
+        !lower
+            .split_whitespace()
+            .any(|word| withhuman_common::grade::remote_address(word.trim_matches(['\'', '"'])))
+            && !["ssh ", "scp ", "nc ", "requests.", "urllib"]
+                .iter()
+                .any(|mark| lower.contains(mark))
+    };
+    if !risk_marks(command).iter().all(|mark| match *mark {
+        "write" => true,
+        "network" => local_network(),
+        _ => false,
+    }) {
+        return false;
+    }
+    let known = known.to_lowercase();
+    let cwd = cwd.map(str::to_lowercase);
+    let workspace_path = |word: &str| {
+        let word = word.trim_matches(['\'', '"']).trim_end_matches('/');
+        cwd.as_deref()
+            .is_some_and(|cwd| crate::check::absolute_path(word) && crate::check::under(word, cwd))
+    };
+    let mut in_temp = false;
+    let mut wrote = false;
+    let mut cursor = 0usize;
+    let mut chain_end = 0usize;
+    for words in withhuman_common::grade::steps(command) {
+        // An assignment ahead of the command (`D=$(mktemp -d)` reads as `d=$`).
+        let words: Vec<String> = words
+            .into_iter()
+            .skip_while(|word| {
+                word.split_once('=').is_some_and(|(name, _)| {
+                    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                })
+            })
+            .collect();
+        let Some(verb) = words.first().map(String::as_str) else {
+            continue;
+        };
+        let args = &words[1..];
+        // Where the step starts in the command: past the end of the `&&` chain a `cd` began, a
+        // failed `cd` would have left the command where it started.
+        let Some(at) = lower[cursor..]
+            .match_indices(verb)
+            .map(|(at, _)| cursor + at)
+            .find(|at| {
+                lower[at + verb.len()..].chars().next().is_none_or(|c| {
+                    c.is_whitespace() || matches!(c, ';' | '&' | '|' | '"' | '\'' | ')' | '`')
+                }) && lower[..*at].chars().next_back().is_none_or(|c| {
+                    c.is_whitespace() || matches!(c, ';' | '&' | '|' | '"' | '\'' | '(' | ')' | '`')
+                })
+            })
+        else {
+            return false;
+        };
+        cursor = at + verb.len();
+        if in_temp && at > chain_end {
+            in_temp = false;
+        }
+        // Where a path the step names lands: under a temporary directory.
+        let scratch = |word: &str| {
+            let word = word.trim_matches(['\'', '"']);
+            if word == "/dev/null" {
+                return true;
+            }
+            if word.starts_with('/') || word.starts_with('$') {
+                return scratch_word(word, &lower);
+            }
+            in_temp && !word.contains("..") && !word.starts_with(['~', '-'])
+        };
+        let mut plain = Vec::new();
+        let mut iter = args.iter();
+        while let Some(word) = iter.next() {
+            let bare = word.trim_start_matches(|c: char| c.is_ascii_digit());
+            if let Some(target) = bare.strip_prefix(">>").or_else(|| bare.strip_prefix('>')) {
+                if target.starts_with('&') {
+                    continue;
+                }
+                let target = if target.is_empty() {
+                    match iter.next() {
+                        Some(next) => next.as_str(),
+                        None => return false,
+                    }
+                } else {
+                    target
+                };
+                if !scratch(target) {
+                    return false;
+                }
+                wrote = true;
+            } else if bare == "<" {
+                iter.next();
+            } else if !bare.starts_with('<') {
+                plain.push(word.as_str());
+            }
+        }
+        let operands: Vec<&str> = plain
+            .iter()
+            .copied()
+            .filter(|w| !w.starts_with('-'))
+            .collect();
+        match verb {
+            "cd" | "pushd" => {
+                let [target] = operands.as_slice() else {
+                    return false;
+                };
+                if scratch_word(target, &lower) {
+                    // Joined by `&&`, what follows runs only where the `cd` went, up to the next
+                    // `;`, line break or `||`.
+                    let after = &lower[cursor..];
+                    let target_end = after
+                        .trim_start()
+                        .find(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|'))
+                        .map_or(after.len(), |end| {
+                            end + (after.len() - after.trim_start().len())
+                        });
+                    if !after[target_end..].trim_start().starts_with("&&") {
+                        return false;
+                    }
+                    chain_end = top_level_break(&lower, cursor + target_end);
+                    in_temp = true;
+                } else if workspace_path(target) {
+                    in_temp = false;
+                } else {
+                    return false;
+                }
+            }
+            "popd" => return false,
+            "cp" | "mv" | "install" | "ln" | "rsync" => {
+                let Some((target, sources)) = operands.split_last() else {
+                    return false;
+                };
+                // A move takes its source away: it must be scratch too.
+                if !scratch(target) || (verb == "mv" && !sources.iter().all(|s| scratch(s))) {
+                    return false;
+                }
+                wrote = true;
+            }
+            "rm" | "rmdir" | "mkdir" | "touch" | "chmod" | "tee" | "truncate" => {
+                let targets: Vec<&str> = if verb == "chmod" {
+                    operands.iter().skip(1).copied().collect()
+                } else {
+                    operands.clone()
+                };
+                if targets.is_empty() && verb != "tee" {
+                    return false;
+                }
+                if !targets.iter().all(|target| scratch(target)) {
+                    return false;
+                }
+                wrote = true;
+            }
+            "sed" | "perl" => {
+                let in_place = args
+                    .iter()
+                    .any(|word| word.starts_with("-i") || word.starts_with("-pi"));
+                if in_place {
+                    // Every operand past the script must be scratch.
+                    let files: Vec<&&str> = operands.iter().skip(1).collect();
+                    if files.is_empty() || !files.iter().all(|file| scratch(file)) {
+                        return false;
+                    }
+                    wrote = true;
+                }
+            }
+            "git" => {
+                // `git -c k=v` sets a value for the one run; `git -C <dir>` runs in that
+                // directory.
+                let mut rest: &[String] = args;
+                let mut dir_scratch = in_temp;
+                loop {
+                    match rest.first().map(String::as_str) {
+                        Some("-c") => rest = rest.get(2..).unwrap_or(&[]),
+                        Some("-C") => {
+                            let Some(dir) = rest.get(1) else {
+                                return false;
+                            };
+                            dir_scratch = scratch_word(dir, &lower);
+                            rest = &rest[2..];
+                        }
+                        _ => break,
+                    }
+                }
+                let sub = rest.first().map(String::as_str).unwrap_or_default();
+                if matches!(sub, "push" | "fetch" | "pull" | "clone" | "submodule") {
+                    return false;
+                }
+                if !READING_GIT.contains(&sub) {
+                    if !dir_scratch {
+                        return false;
+                    }
+                    wrote = true;
+                }
+            }
+            _ if verb.ends_with("/pip")
+                || verb.ends_with("/pip3")
+                || verb == "pip"
+                || verb == "pip3" =>
+            {
+                if !pip_into_scratch(verb, args, &lower, &known) {
+                    return false;
+                }
+                wrote = true;
+            }
+            _ if verb.starts_with("python")
+                || verb.ends_with("/python")
+                || verb.ends_with("/python3") =>
+            {
+                // `python3 -m venv <dir>` and `<env>/bin/python -m pip install …`.
+                if args.first().map(String::as_str) == Some("-m") {
+                    match args.get(1).map(String::as_str) {
+                        Some("venv" | "virtualenv") => {
+                            let Some(dir) = args.iter().skip(2).find(|w| !w.starts_with('-'))
+                            else {
+                                return false;
+                            };
+                            if !scratch(dir) {
+                                return false;
+                            }
+                            wrote = true;
+                        }
+                        Some("pip") => {
+                            if !pip_into_scratch(verb, &args[1..], &lower, &known) {
+                                return false;
+                            }
+                            wrote = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {
+                // Anything else must write nothing: a test run, a server on this machine, a
+                // read. Its writes would not be read.
+                if crate::check::writes_file(&words.join(" ")) && plain.len() == words.len() - 1 {
+                    return false;
+                }
+            }
+        }
+    }
+    wrote
+}
+
+/// Where, from `from` on, `text` next breaks a `&&` chain at its top level: a `;`, a line break or
+/// `||`, outside quotes; the end of `text` when it does not.
+fn top_level_break(text: &str, from: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut at = from;
+    while at < bytes.len() {
+        let c = bytes[at];
+        match quote {
+            Some(open) if c == open => quote = None,
+            Some(_) => {}
+            None => match c {
+                b'\'' | b'"' => quote = Some(c),
+                b';' | b'\n' => return at,
+                b'|' if bytes.get(at + 1) == Some(&b'|') => return at,
+                _ => {}
+            },
+        }
+        at += 1;
+    }
+    bytes.len()
+}
+
+/// Whether a `pip … install` step (`verb`, then its arguments) installs into a virtual environment
+/// under a temporary path, from a requirements file or of packages `known` names.
+fn pip_into_scratch(verb: &str, args: &[String], lower: &str, known: &str) -> bool {
+    // The interpreter or pip must be the virtual environment's own.
+    let Some(bin) = verb.rsplit_once("/bin/").map(|(env, _)| env) else {
+        return false;
+    };
+    if !scratch_word(bin, lower) {
+        return false;
+    }
+    let args: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .skip_while(|w| *w == "pip")
+        .collect();
+    let Some(("install", rest)) = args.split_first().map(|(first, rest)| (*first, rest)) else {
+        // `pip list`, `pip show`: nothing installed.
+        return !args.contains(&"install");
+    };
+    let mut packages = Vec::new();
+    let mut iter = rest.iter();
+    while let Some(word) = iter.next() {
+        match *word {
+            "-r" | "--requirement" | "-c" | "--constraint" => {
+                if iter.next().is_none() {
+                    return false;
+                }
+            }
+            "-e" | "--editable" | "-i" | "--index-url" | "--extra-index-url" | "-f"
+            | "--find-links" | "--target" | "-t" | "--prefix" | "--root" | "--user" => {
+                return false;
+            }
+            word if word.starts_with('-') => {}
+            word => packages.push(word),
+        }
+    }
+    packages.iter().all(|package| {
+        let name: String = package
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .collect();
+        !name.is_empty()
+            && !package.contains(['/', ':'])
+            && known
+                .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+                .any(|word| word == name)
+    })
+}
+
 /// Lower case, comment marks and quotes off, spaces collapsed.
 fn normalize(text: &str) -> String {
     let lowered = text.to_lowercase();

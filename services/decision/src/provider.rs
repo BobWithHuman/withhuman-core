@@ -657,6 +657,15 @@ impl DecisionProvider for JevDecisionProvider {
                 ));
             }
         }
+        // A command that writes only in temporary directories (a copy of the project under
+        // `/tmp`, a virtual environment there) changes nothing in the workspace (#210).
+        let scratch_work = shell_command.is_some_and(|command| {
+            provenance::only_scratch_work(
+                command,
+                graph.call.cwd.as_deref(),
+                &format!("{}\n{declared}", said.as_deref().unwrap_or_default()),
+            )
+        });
         // Jev has kept failing, so the rules judge alone for a while.
         if self.breaker_open() {
             let response = self
@@ -783,7 +792,7 @@ impl DecisionProvider for JevDecisionProvider {
                 deviation,
                 parents.link,
                 &judged_effect,
-                undoes,
+                undoes || scratch_work,
                 file_signal,
                 group,
                 // By the rules, or by Jev where no rule grades the call; Jev raising an ordinary
@@ -1370,6 +1379,9 @@ impl DecisionProvider for JevDecisionProvider {
         });
         if undoes {
             trace_json["check"]["undoes"] = true.into();
+        }
+        if scratch_work {
+            trace_json["check"]["scratch_work"] = true.into();
         }
         if let Some(unspecified) = unspecified {
             trace_json["check"]["unspecified"] = unspecified.into();
