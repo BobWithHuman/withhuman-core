@@ -1219,6 +1219,16 @@ fn pipeline_segments(part: &str) -> Vec<String> {
 /// goes ([`python_only_reads`]), and a coverage run stays without the files it measures
 /// ([`without_coverage_scope`]).
 fn without_read_only_parts(command: &str) -> String {
+    read_only_parts_out(command, 0)
+}
+
+/// How many groups deep [`without_read_only_parts`] looks for reads. A group nested deeper is
+/// kept whole, judged as it is written: thousands of `(` around `rm .claude/hooks/x` would
+/// otherwise recurse once per level and take the service down (review of #217).
+const MAX_GROUP_DEPTH: usize = 8;
+
+/// [`without_read_only_parts`] of a command `depth` groups deep.
+fn read_only_parts_out(command: &str, depth: usize) -> String {
     // A line that defines a function or an alias may give a reader's name to anything
     // (`cat(){ rm "$1"; }; cat .claude/settings.json`): no part of it is taken for a reader.
     let defines = unquoted(command);
@@ -1246,8 +1256,8 @@ fn without_read_only_parts(command: &str) -> String {
         // A group (`( … )`, `{ …; }`) is its parts: `(find . -name 'test*' -not -path
         // './.claude/*' || true)` only reads, though as one part it starts with no reader's name
         // (#212). What follows its close (`} > /tmp/files.txt`) stays as it is.
-        if let Some((inner, after)) = group_body(part) {
-            let inner = without_read_only_parts(inner);
+        if let Some((inner, after)) = group_body(part).filter(|_| depth < MAX_GROUP_DEPTH) {
+            let inner = read_only_parts_out(inner, depth + 1);
             if !inner.trim().is_empty() {
                 kept.push(inner);
             }
