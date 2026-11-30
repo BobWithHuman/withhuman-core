@@ -52,6 +52,14 @@ pub struct DistrustedCause {
     pub source: String,
 }
 
+/// An earlier Call of the session, as [`DecisionRepository::earlier_calls_naming`] gives it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EarlierCall {
+    pub tool_name: String,
+    pub input: serde_json::Value,
+    pub cwd: Option<String>,
+}
+
 #[async_trait]
 pub trait DecisionRepository: Send + Sync + 'static {
     async fn health(&self) -> Result<(), RepositoryError>;
@@ -92,6 +100,19 @@ pub trait DecisionRepository: Send + Sync + 'static {
         _call_order: u64,
         _path: &str,
     ) -> Result<Vec<crate::check::FileDiff>, RepositoryError> {
+        Ok(Vec::new())
+    }
+
+    /// The session's earlier Calls whose input names `name` (a file's last path step) and that
+    /// ran, oldest first: each with its tool, its input and its working folder. A command that
+    /// copies a backup back over a file is checked against them: the Call that made the backup,
+    /// and none since that wrote something else over it (#211).
+    async fn earlier_calls_naming(
+        &self,
+        _session_id: &str,
+        _call_order: u64,
+        _name: &str,
+    ) -> Result<Vec<EarlierCall>, RepositoryError> {
         Ok(Vec::new())
     }
 
