@@ -1359,8 +1359,16 @@ impl DecisionProvider for JevDecisionProvider {
         // only reads or prints (`echo "exit=$?"`, `cd "$TMP"` after `TMP=$(mktemp -d)`) does
         // not take it out of the workspace (#220); other code word by word, as before.
         let cwd = graph.call.cwd.as_deref();
+        // A POSIX reading suits a POSIX shell only: a PowerShell command (`D:\\report.txt` on
+        // another drive) is checked word by word as before (review of #229).
+        let posix = graph.call.tool_name == "Bash";
         let stays_local = shell_command.is_none_or(|command| {
-            !provenance::code_reaches_out(command) && provenance::shell_stays_local(command, cwd)
+            !provenance::code_reaches_out(command)
+                && if posix {
+                    provenance::shell_stays_local(command, cwd)
+                } else {
+                    provenance::stays_in_workspace(command, cwd)
+                }
         }) && match &effect {
             Effect::Run { programs } => programs.iter().all(|program| {
                 program.code.as_deref().is_some_and(|code| {
