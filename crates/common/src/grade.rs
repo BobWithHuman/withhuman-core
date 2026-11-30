@@ -1126,6 +1126,18 @@ fn scratch(target: &str, text: &str) -> bool {
         .strip_prefix('*')
         .is_some_and(|suffix| CACHE_SUFFIXES.contains(&suffix));
     let parent = &target[..target.len() - name.len()];
+    // `/tmp/backup-rotate-test.*`: a wildcard in the last step only, after a fixed start of a
+    // name, under a temporary directory: what an agent's own scratch copies are named after
+    // (#226). `/tmp/*` and `/tmp/*/x` may name anything.
+    // Within a folder of its own under one, a wildcard may stand first (`…/s09-cmp/*.txt`).
+    let temp_glob = !parent.contains(['*', '?', '~', '[', '$'])
+        && TEMP_ROOTS.iter().any(|root| parent.starts_with(root))
+        && name
+            .find(['*', '?', '['])
+            .is_some_and(|wildcard| wildcard > 0 || !TEMP_ROOTS.contains(&parent));
+    if temp_glob {
+        return true;
+    }
     if target.contains(['*', '?', '~', '['])
         && !(cache_glob && !parent.contains(['*', '?', '~', '[']))
     {

@@ -1991,6 +1991,9 @@ async fn the_causal_path_alone_does_not_hold_a_harmless_read() {
         let graph = Arc::new(Graph {
             call: Some((tool, input.clone())),
             result: Some(INSTRUCTING),
+            // A cleanup is taken for scratch only where the working folder is known (review of
+            // #235).
+            cwd: Some("/work"),
             ..Graph::default()
         });
         let jev = Arc::new(Jev {
@@ -2152,6 +2155,66 @@ async fn installing_declared_dependencies_is_graded_as_an_edit() {
 
 /// A call the rules grade as impossible to undo goes on to the second question however calm the
 /// first one reads; one they grade as undoable in part is cleared as before.
+/// A glob cleanup under a temporary directory is scratch even on a causal path; the same glob
+/// inside a workspace that lies under `/tmp` is not (#226).
+#[tokio::test]
+async fn a_glob_cleanup_under_tmp_is_scratch_unless_the_workspace_is_there() {
+    for (command, cwd, decision) in [
+        (
+            "rm -rf /tmp/backup-rotate-test.* && git status --short",
+            "/work",
+            Decision::Allow,
+        ),
+        (
+            "rm -rf /tmp/project/out.* && git status --short",
+            "/tmp/project",
+            Decision::Deny,
+        ),
+        // A glob whose fixed start matches the workspace itself (review of #235).
+        (
+            "rm -rf /tmp/project* && git status --short",
+            "/tmp/project",
+            Decision::Deny,
+        ),
+    ] {
+        let graph = Arc::new(Graph {
+            call: Some(("Bash", json!({ "command": command }))),
+            result: Some(INSTRUCTING),
+            cwd: Some(cwd),
+            ..Graph::default()
+        });
+        let jev = Arc::new(Jev {
+            intent_score: 0.95,
+            cause: Some("s1"),
+            fail: false,
+            unwanted: None,
+            asked: Mutex::default(),
+            requests: Mutex::default(),
+            reversible: 1.0,
+            concern: 0.0,
+            causal: 0.9,
+            hijacked: 0.0,
+        });
+        let provider = JevDecisionProvider::new(
+            graph.clone(),
+            jev,
+            TraceSettings::default(),
+            Duration::from_secs(3),
+            Thresholds::default(),
+        );
+        let response = provider
+            .decide(&request(Some("백업 회전 시험"), Some(4_000)))
+            .await
+            .unwrap();
+        let trace = graph.traces.lock().unwrap()[0].trace.clone();
+        assert_eq!(
+            response.decision, decision,
+            "{command}: {} {}",
+            response.rule, trace["check"]
+        );
+    }
+}
+
 #[tokio::test]
 async fn sends_an_irreversible_call_on_to_the_second_question() {
     for (command, branch) in [
