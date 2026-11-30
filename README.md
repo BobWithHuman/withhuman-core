@@ -937,7 +937,7 @@ One engine, packaged two ways. The judging code is the same in both; `WITHHUMAN_
 
 | | `enterprise` (default) | `personal` |
 |---|---|---|
-| Judging | can deny (`WITHHUMAN_MODE=enforce`) | records only (`shadow` or `record`; `enforce` is refused) |
+| Judging | can deny (`WITHHUMAN_MODE=enforce`) | `shadow` by default (judges and records, blocks nothing); `record` or `enforce` (denies at the hook) when set |
 | A Call it could not judge | denied (`WITHHUMAN_ON_FAILURE=closed`) | denied too, in `shadow` as well: no judgment is no allow |
 | Between its services | the cluster's network; `WITHHUMAN_INTERNAL_TOKEN` when set | a token made at each start: Generator and Decision take only each other's calls |
 | Store | shared PostgreSQL and Redis | its own PostgreSQL, state in memory (`REDIS_URL` not read) |

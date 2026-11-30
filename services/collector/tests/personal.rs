@@ -53,6 +53,16 @@ async fn a_call_the_engine_could_not_judge_is_denied_on_the_personal_engine_too(
     let denied = pre_tool_use(personal).await;
     assert_eq!(denied["hookSpecificOutput"]["permissionDecision"], "deny");
 
+    // The personal engine set to enforce denies at the hook, as it has no gateway.
+    let personal_enforce = CollectorConfig {
+        profile: Profile::Personal,
+        enforcement_mode: EnforcementMode::Enforce,
+        intent_capture: false,
+        ..CollectorConfig::default()
+    };
+    let denied = pre_tool_use(personal_enforce).await;
+    assert_eq!(denied["hookSpecificOutput"]["permissionDecision"], "deny");
+
     // Enterprise shadow observes as before.
     let shadow = CollectorConfig {
         enforcement_mode: EnforcementMode::Shadow,
