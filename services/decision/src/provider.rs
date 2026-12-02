@@ -1807,8 +1807,10 @@ impl DecisionProvider for JevDecisionProvider {
             let hard = !local
                 || exhaustion.is_some()
                 || (!rule_files.is_empty() && !rules_asked)
-                || graded
-                    .is_some_and(|graded| withhuman_common::grade::is_sensitive(graded.reason))
+                || graded.is_some_and(|graded| {
+                    withhuman_common::grade::is_sensitive(graded.reason)
+                        || withhuman_common::grade::reaches_past_workspace(graded.reason)
+                })
                 || matches!(effect, Effect::ServiceChange { .. })
                 || checked.is_some_and(|checked| {
                     matches!(
