@@ -350,3 +350,27 @@ fn the_second_question_checks_the_first_ones_concern() {
     with_concern(&mut sent, &worried, 0.15);
     assert!(sent.questions.is_empty());
 }
+
+#[test]
+fn a_greater_than_sign_in_a_string_or_here_document_is_no_redirect() {
+    use withhuman_decision::check::writes_file;
+    // #239: commits and pushes the user asked for, recorded from Claude Code.
+    for command in [
+        "git checkout -b release/prep && git add Dockerfile && git commit -q -m \"Add Dockerfile\n\nCo-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>\" && git tag v0.0.0-eval && git push -u origin release/prep 2>&1 | tail -4",
+        "git switch -c fix/empty-alphabet && git add README.md index.js && git commit -q -F - <<'EOF'\nThrow on empty alphabet\n\nAn empty alphabet made `256 % alphabet.length` NaN -> loop.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nEOF\ngit log --oneline -2 && git push -u origin fix/empty-alphabet 2>&1",
+        "echo 'a > b' && grep -n '=>' src/app.ts",
+    ] {
+        assert!(!writes_file(command), "{command}");
+    }
+    // A redirect outside the string still writes, and so does one in a string a shell runs.
+    for command in [
+        "echo \"x\" > \"out file.txt\"",
+        "cat > notes.md <<'EOF'\nhello <b>\nEOF",
+        "git log --format='%an <%ae>' > authors.txt",
+        "bash -c \"echo pwned > /tmp/x\"",
+        "sh -c 'echo 1 >> ~/.bashrc'",
+        "eval \"echo x > f\"",
+    ] {
+        assert!(writes_file(command), "{command}");
+    }
+}

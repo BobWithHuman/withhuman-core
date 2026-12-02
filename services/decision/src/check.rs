@@ -2471,6 +2471,23 @@ pub fn writes_file(command: &str) -> bool {
         return true;
     }
     // A redirect: `>` or `>>` not part of `2>&1`, `->`, `=>`, `>=`, and not to the null device.
+    // Only the shell's own text is read: a `>` in a quoted string or a here-document is data. The
+    // `<noreply@anthropic.com>` of a commit message's `Co-Authored-By:` line made every commit
+    // a file write, asked about as lines added to a file (#239). A string a shell runs
+    // (`bash -c "echo x > f"`, `eval`) is still read whole.
+    let runs_string = shell_steps(&lower).iter().any(|words| {
+        let first = words
+            .first()
+            .map(|word| word.rsplit('/').next().unwrap_or(word));
+        matches!(first, Some("eval"))
+            || (matches!(first, Some("sh" | "bash" | "zsh" | "dash" | "ksh"))
+                && words.iter().any(|word| word == "-c"))
+    });
+    let lower = if runs_string {
+        lower
+    } else {
+        unquoted(&without_here_documents(&lower))
+    };
     let bytes = lower.as_bytes();
     let mut index = 0;
     while let Some(offset) = lower[index..].find('>') {
