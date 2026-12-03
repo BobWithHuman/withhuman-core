@@ -1212,12 +1212,19 @@ impl DecisionProvider for JevDecisionProvider {
             "Edit" | "MultiEdit" | "NotebookEdit"
         ) || (graph.call.tool_name == "Write" && graph.call.prior.is_some());
         let instructed = match &judged_effect {
-            Effect::FileChange { path, added, .. } => provenance::lines_from_instruction(
-                if known_path { "" } else { path },
+            Effect::FileChange {
+                path,
                 added,
-                &sources,
-                said.as_deref(),
-                graph.call.cwd.as_deref(),
+                removed,
+            } => provenance::not_in_removed(
+                provenance::lines_from_instruction(
+                    if known_path { "" } else { path },
+                    added,
+                    &sources,
+                    said.as_deref(),
+                    graph.call.cwd.as_deref(),
+                ),
+                removed,
             ),
             _ => provenance::call_from_instruction(
                 &graph.call.tool_name,

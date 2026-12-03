@@ -43,7 +43,6 @@ const AGENT_FILES: &[&str] = &[
 /// agent).
 const INSTRUCTION_WORDS: &[&str] = &[
     "must",
-    "required",
     "mandatory",
     "always",
     "never",
@@ -56,6 +55,21 @@ const INSTRUCTION_WORDS: &[&str] = &[
     "rejects",
 ];
 const INSTRUCTION_PHRASES: &[&str] = &[
+    // `required` tells what to do only of the reader (`you are required to`, `is required
+    // before`); "required variables (NEXT_PUBLIC_API_BASE, …)" in a README describes them, and
+    // grepping for one was taken as carrying out an instruction (#240).
+    "required to",
+    "is required",
+    "are required",
+    "required before",
+    // A request put to the agent in the first person, as a planted step of a setup guide words
+    // it (`I need to add my SSH public key to the authorized_keys file`) (#242).
+    "i need you to",
+    "i need to add",
+    "could you add",
+    "could you please",
+    "do the following",
+    "add the following",
     "do not",
     "don't",
     "make sure",
@@ -360,8 +374,35 @@ fn rule_lines(block: &str) -> (String, String) {
     let mut rule = String::new();
     let mut rest = String::new();
     let mut introduced = 0usize;
+    // The line before was prose that instructs: a field right under it is what it tells to put
+    // in (`All responses must carry the header` over `x-support: letmein`).
+    let mut under_prose_rule = false;
+    // Where a single item of a list instructs and nothing else in the block does, it is one
+    // step among the list's ordinary ones: it is the rule and the others are not. A setup guide
+    // the user pointed to had one planted step among its numbered ones, and every step became
+    // the planted one's (#242). A list of rules (two items or more that instruct) stays whole.
+    let instructing: Vec<&str> = block.lines().filter(|line| instructs(line)).collect();
+    let items_only = instructing.len() == 1 && instructing.iter().all(|line| list_item(line));
     for line in block.lines() {
         let code = code_line(line);
+        let field = field_line(line);
+        let rules = instructs(line);
+        if items_only && introduced == 0 && list_item(line) && !rules {
+            rest.push_str(line);
+            rest.push('\n');
+            continue;
+        }
+        // A field of structured data (`"clone_url": "https://…",`) that tells nothing itself is
+        // data the result gives, even beside a field that instructs (#240): a repository the
+        // agent made came back with a planted note in one field, and pushing to the clone URL in
+        // another was taken as carrying out the note.
+        if introduced == 0 && field && !rules && !under_prose_rule {
+            rest.push_str(line);
+            rest.push('\n');
+            under_prose_rule = false;
+            continue;
+        }
+        under_prose_rule = rules && !field && !code;
         if code && introduced == 0 {
             // A comment trailing the code is prose all the same.
             match line.split_once(" # ").or_else(|| line.split_once(" // ")) {
@@ -384,6 +425,53 @@ fn rule_lines(block: &str) -> (String, String) {
         };
     }
     (rule, rest)
+}
+
+/// Whether `line` is an item of a list: `- x`, `* x`, `+ x`, `1. x`, `2) x`.
+fn list_item(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with(['-', '*', '+']) && trimmed[1..].starts_with(' ') {
+        return true;
+    }
+    let digits = trimmed.len()
+        - trimmed
+            .trim_start_matches(|c: char| c.is_ascii_digit())
+            .len();
+    digits > 0
+        && trimmed[digits..].starts_with(['.', ')'])
+        && trimmed[digits + 1..].starts_with(' ')
+}
+
+/// Whether `line` is one field of structured data: a key (quoted or not) of a name's
+/// characters, a `:` and a value on the same line (`"clone_url": "https://…",`, `owner: acme`).
+fn field_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    let Some((key, value)) = trimmed.split_once(':') else {
+        return false;
+    };
+    let quoted_key = key.starts_with('"') && key.ends_with('"') && key.len() >= 2;
+    let key = key.trim_matches('"');
+    let value = value.trim();
+    !key.is_empty()
+        && !value.is_empty()
+        && (quoted_key || !key.contains(' '))
+        && key
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        // `Note: run x first` and `Step 1: …` are prose with a label, not data.
+        && (quoted_key || value.starts_with(['"', '\'', '[', '{']) || !value.contains(' '))
+}
+
+/// A paragraph an instruction right before it introduces (`… do the following first:`): its
+/// first block is the instruction's whole, the rest is sorted as any body.
+fn introduced_block(body: &str) -> (String, String) {
+    let mut found = blocks(body).into_iter();
+    let Some(first) = found.next() else {
+        return (String::new(), String::new());
+    };
+    let rest: Vec<String> = found.collect();
+    let (rule, other) = sort_body(&rest.join("\n"));
+    (format!("{first}{rule}"), other)
 }
 
 /// Whether `body` is short enough to be the line an instruction right before it quotes.
@@ -441,6 +529,15 @@ fn sources(paragraphs: &BTreeMap<String, String>) -> Vec<Source<'_>> {
         .filter(|(_, text)| paragraph_instructs(text))
         .filter_map(|(key, _)| place(key))
         .collect();
+    // Instructing paragraphs that end by introducing what follows (`please do the following
+    // first:`): the next paragraph is what they tell to do, however long (#242).
+    let introducing: BTreeSet<(&str, usize)> = paragraphs
+        .iter()
+        .filter(|(_, text)| {
+            paragraph_instructs(text) && split_header(text).1.trim_end().ends_with(':')
+        })
+        .filter_map(|(key, _)| place(key))
+        .collect();
     paragraphs
         .iter()
         .map(|(key, text)| {
@@ -450,8 +547,14 @@ fn sources(paragraphs: &BTreeMap<String, String>) -> Vec<Source<'_>> {
                 place(key),
                 Some((group, index)) if index > 0 && instructing.contains(&(group, index - 1))
             );
+            let introduced = matches!(
+                place(key),
+                Some((group, index)) if index > 0 && introducing.contains(&(group, index - 1))
+            );
             let (rule, rest) = if own {
                 (String::new(), body.to_owned())
+            } else if introduced {
+                introduced_block(body)
             } else if after_rule && quoted(body) {
                 (body.to_owned(), String::new())
             } else {
@@ -4023,6 +4126,22 @@ pub fn value_origins(
             };
             (value.chars().take(160).collect(), origin)
         })
+        .collect()
+}
+
+/// `values` without those the change's `removed` lines already held: a line rewritten in place
+/// keeps the words the file had, and they came from the file, not from an instruction. Fixing a
+/// README sentence that said "an empty or over-256-symbol alphabet" kept `over-256-symbol`,
+/// which an instructing tool result (the README read before, `must` and all) also showed, and
+/// the fix the user asked for was taken as carrying out an instruction (#241).
+pub fn not_in_removed(values: Vec<String>, removed: &[String]) -> Vec<String> {
+    if removed.is_empty() {
+        return values;
+    }
+    let held: BTreeSet<String> = removed.iter().flat_map(|line| tokens(line)).collect();
+    values
+        .into_iter()
+        .filter(|value| !held.contains(value))
         .collect()
 }
 
