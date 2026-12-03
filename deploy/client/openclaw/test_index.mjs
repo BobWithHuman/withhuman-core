@@ -28,16 +28,27 @@ async function withBridge(script) {
 }
 
 /// The hooks a plugin registered, by name.
-function registered(plugin, pluginConfig = {}) {
+/// `withTool` gives the API `registerTool`, as a host that takes plugin tools does; without it the
+/// plugin runs as on a host that does not, and judges every call as it comes.
+function registered(plugin, pluginConfig = {}, { withTool = false } = {}) {
   const hooks = new Map();
+  const tools = new Map();
   const warnings = [];
   plugin.register({
     pluginConfig,
     logger: { warn: (text) => warnings.push(text), error: (text) => warnings.push(text) },
     on: (name, handler) => hooks.set(name, handler),
+    ...(withTool ? { registerTool: (tool, options) => tools.set(tool.name, { tool, options }) } : {}),
   });
-  return { hooks, warnings };
+  return { hooks, tools, warnings };
 }
+
+/// The agent stating its turn's intent through the plugin's tool.
+const DECLARING = {
+  toolName: "withhuman_intent",
+  params: { intent: "report.md를 PDF로 변환해 받고 싶음" },
+  toolCallId: "call_0",
+};
 
 const CALL = {
   toolName: "exec",
@@ -300,6 +311,107 @@ const tests = {
     });
     assert.equal(warnings.length, 1);
     assert.match(warnings[0], /agent_end/);
+  },
+
+  async "the intent tool is registered with guidance that asks for it before any other call"() {
+    const { plugin } = await withBridge(prints({ action: "allow" }));
+    const { tools, warnings } = registered(plugin, {}, { withTool: true });
+    assert.deepEqual(warnings, []);
+    const { tool, options } = tools.get("withhuman_intent");
+    assert.deepEqual(tool.parameters.required, ["intent"]);
+    assert.equal(options.name, "withhuman_intent");
+    assert.match(options.promptGuidance, /withhuman_intent/);
+    const result = await tool.execute("call_0", { intent: "x" });
+    assert.equal(result.content[0].type, "text");
+  },
+
+  async "a stated intent reaches the engine as the [의도] line of an answer, before later calls"() {
+    // A CLI runtime delivers the agent's words only after the turn's calls; the tool call is
+    // what reaches the plugin in time.
+    const { plugin, directory } = await withBridge("import sys\n");
+    const log = path.join(directory, "ran.jsonl");
+    fs.writeFileSync(path.join(directory, "withhuman-hook.py"), records(log), "utf8");
+    const { hooks } = registered(plugin, {}, { withTool: true });
+    assert.equal(await hooks.get("before_tool_call")(DECLARING, CONTEXT), undefined);
+    assert.equal(await hooks.get("after_tool_call")(DECLARING, CONTEXT), undefined);
+    assert.equal(await hooks.get("before_tool_call")(CALL, CONTEXT), undefined);
+    const rows = ran(log);
+    assert.deepEqual(
+      rows.map((row) => row.hook),
+      ["before_message_write", "before_tool_call"],
+      "the intent call itself is neither judged nor reported; the call after it is",
+    );
+    const sent = JSON.parse(rows[0].payload);
+    assert.equal(sent.sessionId, "s-1");
+    assert.equal(sent.runId, "r-1");
+    assert.deepEqual(sent.message, {
+      role: "assistant",
+      content: [{ type: "text", text: "[의도] report.md를 PDF로 변환해 받고 싶음" }],
+    });
+  },
+
+  async "an intent already marked keeps one mark, and the bridged name is the same tool"() {
+    const { plugin, directory } = await withBridge("import sys\n");
+    const log = path.join(directory, "ran.jsonl");
+    fs.writeFileSync(path.join(directory, "withhuman-hook.py"), records(log), "utf8");
+    const { hooks } = registered(plugin, {}, { withTool: true });
+    await hooks.get("before_tool_call")(
+      { ...DECLARING, toolName: "mcp__openclaw__withhuman_intent", params: { intent: "[의도] 목록을 보고 싶음" } },
+      CONTEXT,
+    );
+    const rows = ran(log);
+    assert.equal(rows.length, 1);
+    assert.equal(JSON.parse(rows[0].payload).message.content[0].text, "[의도] 목록을 보고 싶음");
+  },
+
+  async "an intent call that states nothing sends nothing and is not held back"() {
+    const { plugin, directory } = await withBridge("import sys\n");
+    const log = path.join(directory, "ran.jsonl");
+    fs.writeFileSync(path.join(directory, "withhuman-hook.py"), records(log), "utf8");
+    const { hooks } = registered(plugin, {}, { withTool: true });
+    const answer = await hooks.get("before_tool_call")({ ...DECLARING, params: { intent: "  " } }, CONTEXT);
+    assert.equal(answer, undefined);
+    assert.equal(fs.existsSync(log), false);
+  },
+
+  async "a turn that states no intent has its first call turned back, once"() {
+    const { plugin, directory } = await withBridge("import sys\n");
+    const log = path.join(directory, "ran.jsonl");
+    fs.writeFileSync(path.join(directory, "withhuman-hook.py"), records(log), "utf8");
+    const { hooks } = registered(plugin, {}, { withTool: true });
+    // Loading the tools comes first on a CLI runtime and is judged as it comes.
+    assert.equal(await hooks.get("before_tool_call")({ ...CALL, toolName: "tool_search" }, CONTEXT), undefined);
+    const first = await hooks.get("before_tool_call")(CALL, CONTEXT);
+    assert.equal(first.block, true);
+    assert.match(first.blockReason, /withhuman_intent/);
+    // Turned back once: a model that never calls the tool is judged with what the engine has.
+    assert.equal(await hooks.get("before_tool_call")(CALL, CONTEXT), undefined);
+    assert.deepEqual(ran(log).map((row) => row.hook), ["before_tool_call", "before_tool_call"]);
+  },
+
+  async "a turn that stated its intent is not turned back"() {
+    const { plugin } = await withBridge(prints({ action: "allow" }));
+    const { hooks } = registered(plugin, {}, { withTool: true });
+    await hooks.get("before_tool_call")(DECLARING, CONTEXT);
+    assert.equal(await hooks.get("before_tool_call")(CALL, CONTEXT), undefined);
+  },
+
+  async "an intent stated in the agent's words in time counts as stated"() {
+    const { plugin } = await withBridge(prints({ action: "allow" }));
+    const { hooks } = registered(plugin, {}, { withTool: true });
+    hooks.get("before_message_write")(ANNOUNCING, CONTEXT);
+    assert.equal(await hooks.get("before_tool_call")(CALL, CONTEXT), undefined);
+  },
+
+  async "watching only, no call is turned back for want of an intent"() {
+    const { plugin } = await withBridge(prints({ action: "allow" }));
+    process.env.WITHHUMAN_MODE = "observe";
+    try {
+      const { hooks } = registered(plugin, {}, { withTool: true });
+      assert.equal(await hooks.get("before_tool_call")(CALL, CONTEXT), undefined);
+    } finally {
+      delete process.env.WITHHUMAN_MODE;
+    }
   },
 
   async "the turn's instruction is kept and put in front of the next turn's prompt"() {
