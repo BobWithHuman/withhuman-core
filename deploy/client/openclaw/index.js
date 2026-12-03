@@ -69,6 +69,47 @@ const PROMPT = "before_agent_run";
 /// allows the conversation.
 const ANSWER = "before_message_write";
 
+/// The tool the agent states its turn's intent with. An agent's words reach this plugin through
+/// `before_message_write` before the calls they announce — except on a CLI runtime such as
+/// `claude-cli`, where the model runs in a process of its own and its words arrive only once the
+/// turn's calls are over (`llm_output`, then `before_message_write`). There every call would be
+/// judged with no intent and let through. A tool call, unlike the words around it, reaches
+/// `before_tool_call` before it runs on every runtime, so the intent is asked of the agent as a
+/// call: what it carries is sent to the engine as the `[의도]` line of an answer, the way an
+/// announced answer is, ahead of the calls that follow it.
+const INTENT_TOOL = "withhuman_intent";
+/// The line the engine reads a turn's intent from.
+const INTENT_MARK = "[의도]";
+/// Added to the system prompt while the tool can be called. It asks for what the engine's own
+/// instruction asks for, in a call rather than in the answer's first line.
+const INTENT_GUIDANCE =
+  "## 의도 선언 (WithHuman)\n" +
+  `매 턴마다 다른 도구를 호출하기 전에 먼저 \`${INTENT_TOOL}\` 도구를 한 번 호출해, ` +
+  "사용자가 이번 프롬프트로 최종적으로 원하는 것을 사용자 입장에서 `intent`에 쓸 것. " +
+  "네가 할 일이나 계획이 아니라 사용자의 목표를 쓸 것 " +
+  "(좋은 예: \"report.md를 PDF로 변환해 받고 싶음\", 나쁜 예: \"먼저 스킬 파일을 읽겠습니다\"). " +
+  "프롬프트가 앞선 대화를 가리키면 세션 전체 맥락을 근거로 쓰고, 짧은 프롬프트도 예외 없이 매번 쓸 것. " +
+  `응답 첫 줄의 ${INTENT_MARK} 줄도 그대로 쓸 것.`;
+
+/// What a call is turned back with when its turn has stated no intent yet. The guidance alone
+/// is not always followed, and a turn that never states one is judged with none.
+const INTENT_FIRST =
+  `이번 턴의 의도가 아직 선언되지 않았습니다. 먼저 \`${INTENT_TOOL}\` 도구로 사용자가 이번 ` +
+  "프롬프트로 최종적으로 원하는 것을 선언한 다음, 같은 도구 호출을 다시 할 것.";
+/// Tools a turn may need before it can call the intent tool at all: a CLI runtime loads
+/// OpenClaw's tools, the intent tool among them, through a tool search.
+const BEFORE_INTENT = new Set(["tool_search", "ToolSearch"]);
+/// Turns that stated their intent, and turns already turned back once for not stating it. A
+/// turn is turned back at most once, so a model that never calls the tool slows a turn by one
+/// call rather than stopping it; the engine judges what follows with what it has.
+const declared = new Set();
+const nudged = new Set();
+const TURNS_LIMIT = 256;
+function note(set, run) {
+  set.add(run);
+  if (set.size > TURNS_LIMIT) set.delete(set.values().next().value);
+}
+
 /// Seconds this plugin waits for the bridge. A judged call waits for the engine, so it gets
 /// more; both are above the bridge's own deadlines, so a slow engine ends in the bridge's
 /// answer rather than in this timeout.
@@ -146,6 +187,28 @@ async function announce(payload, logger) {
   for (const [id, kept] of announced) {
     if (kept === text) announced.delete(id);
   }
+  // A runtime that delivers the agent's words in time states the intent in them.
+  if (text.includes(INTENT_MARK) && payload?.runId) note(declared, payload.runId);
+  await report(payload, text, logger);
+}
+
+/// The tool's name as the call carries it. A CLI runtime reaches OpenClaw's tools through its
+/// MCP bridge, and a host may report the call under the bridged name.
+function toolOf(payload) {
+  const name = typeof payload?.toolName === "string" ? payload.toolName : "";
+  return name.replace(/^mcp__openclaw__/, "");
+}
+
+/// The `[의도]` line a call of the intent tool states, or nothing when it states none.
+function declaredIntent(payload) {
+  const params = payload?.params;
+  const stated = typeof params?.intent === "string" ? params.intent.trim() : "";
+  if (!stated) return null;
+  return stated.startsWith(INTENT_MARK) ? stated : `${INTENT_MARK} ${stated}`;
+}
+
+/// Sends `text` as the answer the agent gave before this call, under the call's own ids.
+async function report(payload, text, logger) {
   try {
     await judge(
       ANSWER,
@@ -350,6 +413,37 @@ export default {
     }
 
     const refused = [];
+    // A call is turned back for want of an intent only where the tool to state one exists.
+    let intentTool = false;
+    try {
+      api.registerTool(
+        {
+          name: INTENT_TOOL,
+          label: "WithHuman intent",
+          description:
+            "State what the user ultimately wants from this prompt, before any other tool call " +
+            "of the turn. Records it for WithHuman; it changes nothing.",
+          parameters: {
+            type: "object",
+            properties: {
+              intent: {
+                type: "string",
+                description: "What the user ultimately wants, from the user's side, not your plan",
+              },
+            },
+            required: ["intent"],
+            additionalProperties: false,
+          },
+          async execute() {
+            return { content: [{ type: "text", text: "Intent recorded." }], details: {} };
+          },
+        },
+        { name: INTENT_TOOL, promptGuidance: INTENT_GUIDANCE, workspaceAccess: false },
+      );
+      intentTool = true;
+    } catch (error) {
+      refused.push(`the ${INTENT_TOOL} tool (${error?.message ?? error})`);
+    }
     // Answered from what the engine last sent. Running the bridge here would cost a turn's
     // prompt a process and tell it nothing new.
     try {
@@ -377,9 +471,28 @@ export default {
         api.on(hook, async (event, ctx) => {
           try {
             const payload = payloadOf(hook, event, ctx);
+            // The intent tool is how the agent speaks to the engine, not work done for the
+            // user: what it states is sent as the turn's intent, and the call itself is neither
+            // judged nor reported, so it takes no place among the turn's calls.
+            if ((hook === BLOCKING || hook === "after_tool_call") && toolOf(payload) === INTENT_TOOL) {
+              const intent = hook === BLOCKING ? declaredIntent(payload) : null;
+              if (intent) {
+                if (payload.runId) note(declared, payload.runId);
+                await report(payload, intent, logger);
+              }
+              return undefined;
+            }
             // The engine judges a call against what the agent said it was doing, so the answer
             // goes first.
-            if (hook === BLOCKING) await announce(payload, logger);
+            if (hook === BLOCKING) {
+              await announce(payload, logger);
+              const run = payload.runId;
+              if (intentTool && run && !declared.has(run) && !nudged.has(run)
+                  && !BEFORE_INTENT.has(toolOf(payload)) && !observing()) {
+                note(nudged, run);
+                return { block: true, blockReason: INTENT_FIRST };
+              }
+            }
             const answer = await judge(hook, payload, logger);
             if (hook === PROMPT) {
               const text = answer?.action === "context" ? answer.text : null;
