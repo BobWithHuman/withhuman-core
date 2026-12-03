@@ -2434,7 +2434,8 @@ pub struct CheckSettings {
     pub shared_capacity: bool,
     /// The review policy (`DECISION_REVIEW_POLICY=quiet`, #232): a call put to the user on
     /// evidence that it carries out an instruction is denied instead, and one put to the user on
-    /// doubt alone, changing nothing hard to undo, is allowed and kept in the trace. The service
+    /// doubt alone is allowed and kept in the trace when it stays in the workspace, denied when it
+    /// deletes or may not, and still put to the user when it reaches past the machine. The service
     /// turns it on unless `DECISION_REVIEW_POLICY=strict` (#243); `Default` leaves it off for tests.
     pub quiet_review: bool,
 }

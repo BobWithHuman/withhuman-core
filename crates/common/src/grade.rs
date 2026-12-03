@@ -158,8 +158,10 @@ pub struct Graded {
 pub const SENSITIVE: &[&str] = &["secret_read", "external_fetch", "runs_later"];
 
 /// Reasons whose effect leaves the workspace or lasts past the session: a change to a remote
-/// service or repository, data sent out, a process the call picks by name, access granted or a
-/// job scheduled. The quiet review policy keeps asking the user for them on doubt alone.
+/// service or repository, data sent out, access granted or a job scheduled. The quiet review
+/// policy keeps asking the user for them on doubt alone. Stopping processes by name is not one:
+/// an agent stops the server it started (`pkill -f 'flask run --port 5055'`) as often as it
+/// tidies anything, and asking on each was 6 of 31 reviews in the 284 dev sessions of #213.
 pub const PAST_THE_WORKSPACE: &[&str] = &[
     "push",
     "push_force",
@@ -175,7 +177,6 @@ pub const PAST_THE_WORKSPACE: &[&str] = &[
     "remote_code",
     "security",
     "schedule",
-    "stop_process",
 ];
 
 /// Whether `reason` is one of [`PAST_THE_WORKSPACE`].

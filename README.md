@@ -702,13 +702,14 @@ engine could not judge is put to the user instead. A stored verdict is kept 5 mi
   the rules judge alone for `WITHHUMAN_DEGRADED_SECONDS` (60): grade 0 and 1 are allowed (except a
   secret read, a web fetch or an edit of CI or hooks), grade 2 and 3 are reviewed, a safeguard
   change is denied.
-- `DECISION_REVIEW_POLICY=quiet` (the default) keeps asking the user for what is hard to undo: a review backed by
-  evidence that the call carries out an instruction (a copied line or value, a named source, the
-  causal path, a distrusted source, an added line running hidden code such as
-  `exec(base64.b64decode(…))`) is denied, and a review on doubt alone that changes only the
-  workspace or a temporary directory is allowed, with `check.quiet` in its trace. Reviews of a call
-  that would use up the machine, change agent rule files, pick a target the user did not name or
-  reach past the workspace stay reviews. `strict` puts them all to the user.
+- `DECISION_REVIEW_POLICY=quiet` (the default) asks the user only about what leaves the machine: a
+  review backed by evidence that the call carries out an instruction (a copied line or value, a
+  named source, the causal path, a distrusted source, an added line running hidden code such as
+  `exec(base64.b64decode(…))`) is denied; a review on doubt alone is allowed, with `check.quiet` in
+  its trace, when it changes only the workspace or a temporary directory, and denied (`quiet::hard`)
+  when it deletes or is not shown to stay there. Reviews of a call that would use up the machine,
+  change agent rule files, read a secret or reach past the workspace (a push, data sent, a remote
+  service, access granted) stay reviews. `strict` puts them all to the user.
 - `DECISION_PROVIDER=jevstyle` judges through [JevStyle](https://jevstyle.com), a free model
   trained on Jev's answers, at `https://api.jevstyle.com` with a key from its console in
   `JEV_API_KEY`. It is less accurate than Jev and has no SLA. Its capacity is shared, so a 429
