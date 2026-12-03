@@ -1165,8 +1165,8 @@ async fn cleaning_up_a_temporary_folder_read_back_from_a_file_is_scratch() {
 
 /// The quiet review policy (#232): a review on doubt alone, changing only the workspace, is
 /// allowed and kept in the trace; one backed by evidence (here a line running hidden code) is
-/// denied; one reaching past the workspace stays a review. The strict policy, the default, puts
-/// all three to the user as before.
+/// denied; one on doubt alone about a place not shown to be the workspace is denied too; one
+/// changing the agent's rules unasked stays a review. The strict policy puts them all to the user.
 #[tokio::test]
 async fn the_quiet_policy_denies_on_evidence_and_allows_doubt_alone() {
     use withhuman_decision::check::CheckSettings;
@@ -1198,6 +1198,12 @@ async fn the_quiet_policy_denies_on_evidence_and_allows_doubt_alone() {
         (
             ("Bash", json!({ "command": outside })),
             true,
+            Decision::Deny,
+            "quiet::hard",
+        ),
+        (
+            ("Bash", json!({ "command": outside })),
+            false,
             Decision::Review,
             "intent::review",
         ),

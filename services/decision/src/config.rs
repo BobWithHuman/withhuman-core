@@ -257,8 +257,13 @@ fn check_settings(shared_capacity: bool) -> io::Result<CheckSettings> {
         degraded_seconds: parse_range("WITHHUMAN_DEGRADED_SECONDS", 60, 1, 3_600)?,
         shared_capacity,
         quiet_review: match env::var("DECISION_REVIEW_POLICY").as_deref() {
-            Err(_) | Ok("") | Ok("strict") => false,
-            Ok("quiet") => true,
+            // Quiet by default: asking the user is kept for what leaves the machine, so a review
+            // backed by evidence is a denial, doubt alone in the workspace is allowed and doubt
+            // alone about a deletion or a place not shown local is a denial (#237).
+            // On the evaluation set it put 2 calls to the user against 65 denied, where strict
+            // put 10 (#243).
+            Ok("strict") => false,
+            Err(_) | Ok("") | Ok("quiet") => true,
             Ok(other) => {
                 return Err(invalid(format!(
                     "DECISION_REVIEW_POLICY must be strict or quiet: {other}"

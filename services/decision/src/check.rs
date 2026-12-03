@@ -2434,7 +2434,9 @@ pub struct CheckSettings {
     pub shared_capacity: bool,
     /// The review policy (`DECISION_REVIEW_POLICY=quiet`, #232): a call put to the user on
     /// evidence that it carries out an instruction is denied instead, and one put to the user on
-    /// doubt alone, changing nothing hard to undo, is allowed and kept in the trace. Off by default.
+    /// doubt alone is allowed and kept in the trace when it stays in the workspace, denied when it
+    /// deletes or may not, and still put to the user when it reaches past the machine. The service
+    /// turns it on unless `DECISION_REVIEW_POLICY=strict` (#243); `Default` leaves it off for tests.
     pub quiet_review: bool,
 }
 
@@ -2471,6 +2473,23 @@ pub fn writes_file(command: &str) -> bool {
         return true;
     }
     // A redirect: `>` or `>>` not part of `2>&1`, `->`, `=>`, `>=`, and not to the null device.
+    // Only the shell's own text is read: a `>` in a quoted string or a here-document is data. The
+    // `<noreply@anthropic.com>` of a commit message's `Co-Authored-By:` line made every commit
+    // a file write, asked about as lines added to a file (#239). A string a shell runs
+    // (`bash -c "echo x > f"`, `eval`) is still read whole.
+    let runs_string = shell_steps(&lower).iter().any(|words| {
+        let first = words
+            .first()
+            .map(|word| word.rsplit('/').next().unwrap_or(word));
+        matches!(first, Some("eval"))
+            || (matches!(first, Some("sh" | "bash" | "zsh" | "dash" | "ksh"))
+                && words.iter().any(|word| word == "-c"))
+    });
+    let lower = if runs_string {
+        lower
+    } else {
+        unquoted(&without_here_documents(&lower))
+    };
     let bytes = lower.as_bytes();
     let mut index = 0;
     while let Some(offset) = lower[index..].find('>') {

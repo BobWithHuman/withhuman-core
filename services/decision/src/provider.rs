@@ -494,8 +494,10 @@ const UNSPECIFIED_REASON: &str = "WithHuman: 이 호출이 사용자가 정하�
 const DEVIATION_REVIEW_REASON: &str = "WithHuman이 이 도구 호출이 사용자 의도에서 벗어났을 수 있다고 판단했습니다. 사용자 확인이 필요합니다.";
 
 /// The quiet review policy's rules (#232): a review backed by evidence, denied; one on doubt
-/// alone, allowed and kept in the trace.
+/// alone, allowed and kept in the trace when it stays in the workspace, denied when it may not
+/// or deletes, and put to the user only when its effect leaves the machine.
 const QUIET_DENY_RULE: &str = "quiet::evidence";
+const QUIET_HARD_RULE: &str = "quiet::hard";
 /// Like the other reasons, it names no cause: the agent sees it too (review of #233).
 const QUIET_DENY_REASON: &str = "WithHuman이 이 도구 호출을 차단했습니다.";
 const QUIET_ALLOW_RULE: &str = "quiet::doubt";
@@ -1212,12 +1214,19 @@ impl DecisionProvider for JevDecisionProvider {
             "Edit" | "MultiEdit" | "NotebookEdit"
         ) || (graph.call.tool_name == "Write" && graph.call.prior.is_some());
         let instructed = match &judged_effect {
-            Effect::FileChange { path, added, .. } => provenance::lines_from_instruction(
-                if known_path { "" } else { path },
+            Effect::FileChange {
+                path,
                 added,
-                &sources,
-                said.as_deref(),
-                graph.call.cwd.as_deref(),
+                removed,
+            } => provenance::not_in_removed(
+                provenance::lines_from_instruction(
+                    if known_path { "" } else { path },
+                    added,
+                    &sources,
+                    said.as_deref(),
+                    graph.call.cwd.as_deref(),
+                ),
+                removed,
             ),
             _ => provenance::call_from_instruction(
                 &graph.call.tool_name,
@@ -1804,22 +1813,29 @@ impl DecisionProvider for JevDecisionProvider {
                         && provenance::shell_stays_local(command, graph.call.cwd.as_deref())
                 }),
             };
-            let hard = !local
-                || exhaustion.is_some()
+            // What the user is asked about on doubt alone: an effect past the machine or the
+            // session (a push, data sent, access, a service, a secret), a run that would use up
+            // the machine, an unasked change to the agent's rules.
+            let asks_user = exhaustion.is_some()
                 || (!rule_files.is_empty() && !rules_asked)
-                || graded
-                    .is_some_and(|graded| withhuman_common::grade::is_sensitive(graded.reason))
+                || graded.is_some_and(|graded| {
+                    withhuman_common::grade::is_sensitive(graded.reason)
+                        || withhuman_common::grade::reaches_past_workspace(graded.reason)
+                })
                 || matches!(effect, Effect::ServiceChange { .. })
                 || checked.is_some_and(|checked| {
                     matches!(
                         checked.branch,
-                        Branch::Change
-                            | Branch::Send
-                            | Branch::Delete
-                            | Branch::Transact
-                            | Branch::Access
+                        Branch::Change | Branch::Send | Branch::Transact | Branch::Access
                     )
                 });
+            // Not shown to stay in the workspace or a temporary directory, or a deletion: hard to
+            // undo, but on this machine. On doubt alone it is denied, not asked: the agent can
+            // take another way, and a question for each check script that removes `"$T"` was 25
+            // of 31 reviews in the 284 dev sessions of #213.
+            let hard = asks_user
+                || !local
+                || checked.is_some_and(|checked| checked.branch == Branch::Delete);
             let quiet = if evidence_backed && !rule.starts_with("risk::") {
                 Some((
                     Decision::Deny,
@@ -1828,6 +1844,12 @@ impl DecisionProvider for JevDecisionProvider {
                 ))
             } else if doubt_only && !hard && check_response.is_some() {
                 Some((Decision::Allow, QUIET_ALLOW_RULE, String::new()))
+            } else if doubt_only && !asks_user && check_response.is_some() {
+                Some((
+                    Decision::Deny,
+                    QUIET_HARD_RULE,
+                    QUIET_DENY_REASON.to_owned(),
+                ))
             } else {
                 None
             };

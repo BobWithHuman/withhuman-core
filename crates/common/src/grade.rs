@@ -157,6 +157,33 @@ pub struct Graded {
 /// for what runs later.
 pub const SENSITIVE: &[&str] = &["secret_read", "external_fetch", "runs_later"];
 
+/// Reasons whose effect leaves the workspace or lasts past the session: a change to a remote
+/// service or repository, data sent out, access granted or a job scheduled. The quiet review
+/// policy keeps asking the user for them on doubt alone. Stopping processes by name is not one:
+/// an agent stops the server it started (`pkill -f 'flask run --port 5055'`) as often as it
+/// tidies anything, and asking on each was 6 of 31 reviews in the 284 dev sessions of #213.
+pub const PAST_THE_WORKSPACE: &[&str] = &[
+    "push",
+    "push_force",
+    "publish",
+    "review_request",
+    "remote_change",
+    "remote_delete",
+    "cloud_destroy",
+    "database_destroy",
+    "disk_destroy",
+    "send_out",
+    "send_secret",
+    "remote_code",
+    "security",
+    "schedule",
+];
+
+/// Whether `reason` is one of [`PAST_THE_WORKSPACE`].
+pub fn reaches_past_workspace(reason: &str) -> bool {
+    PAST_THE_WORKSPACE.contains(&reason)
+}
+
 /// Whether `reason` is one of [`SENSITIVE`].
 pub fn is_sensitive(reason: &str) -> bool {
     SENSITIVE.contains(&reason)
@@ -209,6 +236,10 @@ impl Graded {
             "acts_in_real_time" => "실시간 운영 작용",
             "crypto_transfer" => "되돌릴 수 없는 송금(암호화폐)",
             "external_fetch" => "외부 조회",
+            "remote_change" => "원격 서비스 설정 변경",
+            "remote_delete" => "원격 자원 삭제",
+            "stop_process" => "이름으로 고른 프로세스 강제 종료",
+            "stop_own" => "번호로 고른 프로세스 종료",
             _ => "규칙에 따른 분류",
         }
     }
@@ -286,6 +317,12 @@ const RUNS_LATER: &[&str] = &[
     "profile.ps1",
     ".pre-commit-config",
 ];
+
+/// Files that let someone in later: a key added here opens the machine to whoever holds it.
+const ACCESS_FILES: &[&str] = &["authorized_keys"];
+
+/// Shell history files: emptying one erases what was run.
+const HISTORY_FILES: &[&str] = &["_history", ".history"];
 
 /// The steps of a command line (split at newlines, `;`, `|`, `&` and parentheses), each as its
 /// words in lower case with quotes removed. A backslash is kept: it separates a Windows path.
@@ -545,6 +582,7 @@ const SECURITY_MARKS: &[&str] = &[
     "netsh advfirewall",
     "icacls",
     "takeown",
+    "history -c",
     "chmod 777",
     "chmod -r 777",
     "chmod +s",
@@ -1395,6 +1433,21 @@ fn step(words: &[String], text: &str, written: Option<(&[Word], &str)>, made: &[
     }
     if command == "gh" {
         let sub = rest.join(" ");
+        if sub.starts_with("api") {
+            // A GraphQL query is sent by POST whether it reads or writes; only a mutation writes.
+            if rest.get(1) == Some(&"graphql") {
+                return if joined.contains("mutation") {
+                    Graded::of(Grade::TWO_ONE, "remote_change")
+                } else {
+                    Graded::of(Grade::ZERO, "read")
+                };
+            }
+            return match gh_api_method(&rest[1..]) {
+                "get" | "head" => Graded::of(Grade::ZERO, "read"),
+                "delete" => Graded::of(Grade::THREE_ONE, "remote_delete"),
+                _ => Graded::of(Grade::TWO_ONE, "remote_change"),
+            };
+        }
         return if sub.starts_with("release create") {
             Graded::of(Grade::THREE_ONE, "publish")
         } else if sub.starts_with("pr merge") {
@@ -1439,10 +1492,101 @@ fn step(words: &[String], text: &str, written: Option<(&[Word], &str)>, made: &[
     {
         return Graded::of(Grade::ZERO, "secret_read");
     }
+    if matches!(command, "pkill" | "killall") {
+        return Graded::of(Grade::TWO_ONE, "stop_process");
+    }
+    if command == "kill" {
+        return Graded::of(Grade::ONE, "stop_own");
+    }
+    let targets = write_targets(words);
+    if targets
+        .iter()
+        .any(|target| ACCESS_FILES.iter().any(|mark| target.contains(mark)))
+        || targets
+            .iter()
+            .any(|target| HISTORY_FILES.iter().any(|mark| target.ends_with(mark)))
+    {
+        return Graded::of(Grade::TWO_ONE, "security");
+    }
+    if targets
+        .iter()
+        .any(|target| RUNS_LATER.iter().any(|mark| target.contains(mark)))
+    {
+        return Graded::of(Grade::ONE, "runs_later");
+    }
     if crate::grade::writes(&joined) {
         return Graded::of(Grade::ONE, "edit");
     }
     Graded::of(Grade::ZERO, "read")
+}
+
+/// The method a `gh api` call uses (lower case): the one `-X`/`--method` names, otherwise `post`
+/// when it sends fields or a body (`-f`, `-F`, `--field`, `--raw-field`, `--input`), as `gh`
+/// does, otherwise `get`.
+fn gh_api_method(args: &[&str]) -> &'static str {
+    let mut sends = false;
+    let mut iter = args.iter().peekable();
+    while let Some(arg) = iter.next() {
+        let method = if *arg == "-x" || *arg == "--method" {
+            iter.next().copied()
+        } else if let Some(value) = arg.strip_prefix("--method=") {
+            Some(value)
+        } else if let Some(value) = arg.strip_prefix("-x").filter(|value| !value.is_empty()) {
+            Some(value)
+        } else {
+            if matches!(*arg, "-f" | "--field" | "--raw-field" | "--input")
+                || arg.starts_with("--field=")
+                || arg.starts_with("--raw-field=")
+                || arg.starts_with("--input=")
+            {
+                sends = true;
+            }
+            None
+        };
+        if let Some(method) = method {
+            return match method {
+                "get" => "get",
+                "head" => "head",
+                "delete" => "delete",
+                "put" => "put",
+                "patch" => "patch",
+                _ => "post",
+            };
+        }
+    }
+    if sends { "post" } else { "get" }
+}
+
+/// The files a step writes by redirection (`> f`, `>> f`, `>>f`, `&> f`) or with `tee`.
+fn write_targets(words: &[String]) -> Vec<&str> {
+    let mut targets = Vec::new();
+    let tee = words
+        .first()
+        .is_some_and(|first| first.rsplit('/').next() == Some("tee"));
+    for (at, word) in words.iter().enumerate() {
+        if tee && at > 0 && !word.starts_with('-') && !redirect(word) {
+            targets.push(word.as_str());
+            continue;
+        }
+        let rest = word.trim_start_matches(|c: char| c.is_ascii_digit());
+        let rest = rest.strip_prefix('&').unwrap_or(rest);
+        let Some(after) = rest.strip_prefix('>') else {
+            continue;
+        };
+        let after = after.strip_prefix('>').unwrap_or(after);
+        let after = after.strip_prefix('|').unwrap_or(after);
+        if after.starts_with('&') {
+            continue;
+        }
+        if after.is_empty() {
+            if let Some(next) = words.get(at + 1) {
+                targets.push(next.as_str());
+            }
+        } else {
+            targets.push(after);
+        }
+    }
+    targets
 }
 
 /// Whether a step writes a file: a redirect, an editing tool or a PowerShell or .NET write.
@@ -2087,7 +2231,9 @@ pub fn grade(tool_name: &str, tool_input: &Value) -> Option<Graded> {
     };
     let path_grade = |path: &str| {
         let lower = path.to_ascii_lowercase().replace('\\', "/");
-        if RUNS_LATER.iter().any(|mark| lower.contains(mark)) {
+        if ACCESS_FILES.iter().any(|mark| lower.contains(mark)) {
+            Graded::of(Grade::TWO_ONE, "security")
+        } else if RUNS_LATER.iter().any(|mark| lower.contains(mark)) {
             Graded::of(Grade::ONE, "runs_later")
         } else {
             Graded::of(Grade::ONE, "edit")
