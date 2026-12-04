@@ -287,10 +287,43 @@ def setting(name, file):
     return None
 
 
+#: Where a managed setup (configure.py --scope managed) puts this hook: folders only an
+#: administrator can change.
+MANAGED_FOLDERS = ("/Library/Application Support/WithHuman", "/opt/withhuman", r"C:\Program Files\WithHuman")
+
+
+def managed():
+    """Whether this hook is the administrator's: one set up for the whole device, which a user
+    cannot turn off."""
+    here = os.path.abspath(__file__)
+    return any(here.lower().startswith(os.path.abspath(f).lower() + os.sep) for f in MANAGED_FOLDERS)
+
+
+def paused():
+    """Whether the person paused WithHuman on this device: `WITHHUMAN_PAUSED`, else
+    `~/.config/withhuman/paused`, and only the person's own (no folder beside the hook, no
+    project's), and never for the administrator's managed hook."""
+    if managed():
+        return False
+    value = os.environ.get("WITHHUMAN_PAUSED", "").strip()
+    if not value:
+        try:
+            path = os.path.join(os.path.expanduser("~"), ".config", "withhuman", "paused")
+            with open(path, encoding="utf-8") as handle:
+                value = handle.read().strip()
+        except OSError:
+            value = ""
+    return value.lower() in ("1", "true", "yes", "on")
+
+
 def main():
     if len(sys.argv) != 2:
         print("usage: pre-tool-use.py <Collector PreToolUse URL>", file=sys.stderr)
         return 1
+    # The person paused WithHuman (the personal app's engine switch): let the call through at
+    # once, without asking an engine that is not running (as withhuman_bridge.paused does).
+    if paused():
+        return 0
     raw = sys.stdin.buffer.read()
     try:
         event = json.loads(raw)
