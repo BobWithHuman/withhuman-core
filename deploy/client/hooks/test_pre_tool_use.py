@@ -1,6 +1,7 @@
 """Tests for pre-tool-use.py: python3 -m unittest discover deploy/client/hooks"""
 
 import http.server
+import importlib.util
 import json
 import os
 import shutil
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import unittest.mock
 
 HOOK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pre-tool-use.py")
 
@@ -107,6 +109,28 @@ class PreToolUseHookTest(unittest.TestCase):
             file.write("1\n")
         result = self.run_hook(self.bash("ls"), url="http://127.0.0.1:9/never", home=home)
         self.assertEqual((result.returncode, result.stdout), (0, b""))
+
+    def test_the_administrators_managed_hook_ignores_a_pause(self):
+        spec = importlib.util.spec_from_file_location("hook", HOOK)
+        hook = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hook)
+        hook.__file__ = "/Library/Application Support/WithHuman/hooks/pre-tool-use.py"
+        with unittest.mock.patch.dict(os.environ, {"WITHHUMAN_PAUSED": "1"}):
+            self.assertTrue(hook.managed())
+            self.assertFalse(hook.paused())
+
+    def test_a_pause_beside_the_hook_is_not_read(self):
+        home = tempfile.mkdtemp()
+        folder = tempfile.mkdtemp()
+        copied = os.path.join(folder, "hooks", "pre-tool-use.py")
+        os.makedirs(os.path.dirname(copied))
+        shutil.copy(HOOK, copied)
+        shutil.copy(os.path.join(os.path.dirname(HOOK), "withhuman_bridge.py"), os.path.dirname(copied))
+        with open(os.path.join(folder, "paused"), "w") as file:
+            file.write("1\n")
+        result = self.run_hook(self.bash("ls"), home=home, hook=copied)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(Collector.received), 1)
 
     def attached(self, command):
         result = self.run_hook(self.bash(command))
