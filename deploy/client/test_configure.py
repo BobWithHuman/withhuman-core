@@ -1307,5 +1307,28 @@ class UserScopeTest(unittest.TestCase):
         self.assertNotEqual(self.configure("hermes", "--scope", "user").returncode, 0)
 
 
+class OpenClawRemoveTest(unittest.TestCase):
+    """Taking OpenClaw's plugin out when only the installed copy is left."""
+
+    def test_the_installed_plugin_alone_is_taken_out(self):
+        home = Path(tempfile.mkdtemp()).resolve()
+        state = home / ".openclaw"
+        (state / "extensions" / "withhuman").mkdir(parents=True)
+        (state / "extensions" / "withhuman" / "openclaw.plugin.json").write_text("{}")
+        bin_dir = home / "bin"
+        bin_dir.mkdir()
+        log = home / "called"
+        fake = bin_dir / "openclaw"
+        fake.write_text(f"#!/bin/sh\necho \"$@\" >> {log}\n")
+        fake.chmod(0o755)
+        env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home),
+               "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+        env.pop("OPENCLAW_STATE_DIR", None)
+        result = subprocess.run([sys.executable, str(CONFIGURE), "--agent", "openclaw", "--uninstall"],
+                                capture_output=True, text=True, env=env, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("plugins uninstall withhuman", log.read_text())
+
+
 if __name__ == "__main__":
     unittest.main()
