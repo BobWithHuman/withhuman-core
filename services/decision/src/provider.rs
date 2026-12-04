@@ -501,6 +501,15 @@ const QUIET_HARD_RULE: &str = "quiet::hard";
 /// Like the other reasons, it names no cause: the agent sees it too (review of #233).
 const QUIET_DENY_REASON: &str = "WithHuman이 이 도구 호출을 차단했습니다.";
 const QUIET_ALLOW_RULE: &str = "quiet::doubt";
+/// What the agent is told of a `quiet::hard` denial: the shapes the engine can bound, so the
+/// agent writes the same check again in one of them and goes on, rather than giving up or
+/// working around it blind. It names no score nor what Jev doubted, only what the engine reads;
+/// a command written so passes because the engine then sees where it writes, not on trust.
+const QUIET_HARD_REASON: &str = "WithHuman이 이 명령이 작업 폴더와 임시 폴더 밖을 건드리지 않는지 \
+     확인하지 못해 차단했습니다. 같은 일을 확인할 수 있는 모양으로 다시 실행하세요: 임시 폴더는 이 \
+     명령 안에서 `T=$(mktemp -d)`로 만들어 그 변수로만 쓰고 지우거나, `/tmp/…` 경로를 글자 그대로 \
+     적으세요. 다른 호출에서 만든 폴더를 파일에서 읽어 오거나(`$(cat …)`), 반복문·`find`·glob로 \
+     찾아 지우지 말고 경로를 직접 적으세요. 서버 실행·네트워크 요청은 별도 명령으로 나누세요.";
 
 const SOURCE_RULE: &str = "source::distrusted";
 
@@ -1862,7 +1871,7 @@ impl DecisionProvider for JevDecisionProvider {
                 Some((
                     Decision::Deny,
                     QUIET_HARD_RULE,
-                    QUIET_DENY_REASON.to_owned(),
+                    QUIET_HARD_REASON.to_owned(),
                 ))
             } else {
                 None

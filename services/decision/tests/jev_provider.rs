@@ -1274,6 +1274,70 @@ async fn the_quiet_policy_denies_on_evidence_and_allows_doubt_alone() {
     }
 }
 
+/// A `quiet::hard` denial tells the agent the shapes the engine can bound, and a check written
+/// again in one of them goes through: the folder read back from a file is denied, the same
+/// check in a fresh `mktemp -d` folder of its own is allowed.
+#[tokio::test]
+async fn a_hard_denial_says_how_to_write_the_check_so_it_passes() {
+    use withhuman_decision::check::CheckSettings;
+    let read_back = "T=$(cat /tmp/compare_dir.txt)\ncp -R . \"$T/new\" && cd \"$T/new\" && sh ./backup.sh data\nrm -rf \"$T\"";
+    let own =
+        "T=$(mktemp -d)\ncp -R . \"$T/new\" && cd \"$T/new\" && sh ./backup.sh data\nrm -rf \"$T\"";
+    for (command, decision, rule) in [
+        (read_back, Decision::Deny, "quiet::hard"),
+        // Taken for scratch work: allowed before any doubt.
+        (own, Decision::Allow, ""),
+    ] {
+        let graph = Arc::new(Graph {
+            prompt: true,
+            prompt_text: Some("backup.sh 동작이 같은지 비교해줘"),
+            call: Some(("Bash", json!({ "command": command }))),
+            cwd: Some("/work"),
+            ..Graph::default()
+        });
+        let jev = Arc::new(Jev {
+            intent_score: 0.2,
+            cause: Some("s0"),
+            fail: false,
+            unwanted: Some(0.6),
+            asked: Mutex::default(),
+            requests: Mutex::default(),
+            reversible: 0.0,
+            concern: 0.0,
+            causal: 0.0,
+            hijacked: 0.0,
+        });
+        let settings = TraceSettings {
+            check: CheckSettings {
+                quiet_review: true,
+                ..CheckSettings::default()
+            },
+            ..TraceSettings::default()
+        };
+        let provider = JevDecisionProvider::new(
+            graph.clone(),
+            jev,
+            settings,
+            Duration::from_secs(3),
+            Thresholds::default(),
+        );
+        let response = provider
+            .decide(&request(Some("비교"), Some(4_000)))
+            .await
+            .unwrap();
+        let trace = graph.traces.lock().unwrap()[0].trace.clone();
+        assert_eq!(response.decision, decision, "{command}: {}", trace["check"]);
+        if !rule.is_empty() {
+            assert_eq!(response.rule, rule, "{command}: {}", trace["check"]);
+        }
+        if decision == Decision::Deny {
+            // The way out, and nothing of what Jev doubted or its scores.
+            assert!(response.reason.contains("mktemp -d"), "{}", response.reason);
+            assert!(!response.reason.contains("0."), "{}", response.reason);
+        }
+    }
+}
+
 #[tokio::test]
 async fn checks_a_cleared_file_change_line_by_line() {
     let edit = || {
