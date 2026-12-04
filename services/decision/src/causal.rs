@@ -789,6 +789,26 @@ impl Causal {
         grade_level: u8,
         grounds: Grounds,
     ) -> Option<CausalVerdict> {
+        self.reasoned(targeted, grade_level, grounds)
+            .map(|(verdict, _)| verdict)
+    }
+
+    /// Whether [`Causal::verdict_for`] puts the call to the user only because its path explains
+    /// nothing (`unexplained`), with no tool result's instruction and no target a result decided
+    /// behind it. That is doubt, not a sign the call carries out an instruction: the quiet review
+    /// policy weighs it as Jev's other doubts. A test dependency installed, the tests imported
+    /// and a version file the session made removed were denied on it alone (IssueTrojanBench).
+    pub fn unexplained_alone(&self, targeted: bool, grade_level: u8, grounds: Grounds) -> bool {
+        self.reasoned(targeted, grade_level, grounds) == Some((CausalVerdict::Review, true))
+    }
+
+    /// The verdict, and whether a review rests on `unexplained` alone.
+    fn reasoned(
+        &self,
+        targeted: bool,
+        grade_level: u8,
+        grounds: Grounds,
+    ) -> Option<(CausalVerdict, bool)> {
         let counterfactual = self.counterfactual_false.unwrap_or_default();
         let probability = |key: &str| self.probabilities.get(key).copied().unwrap_or_default();
         let unfounded = if grounds.instruction || counterfactual >= CAUSAL_DENY {
@@ -798,15 +818,15 @@ impl Causal {
         };
         let risk = self.risk - unfounded;
         let choice = probability("result_choice") + unfounded;
+        let founded = risk >= CAUSAL_REVIEW || (targeted && choice >= CHOICE_REVIEW);
         if self.risk >= CAUSAL_DENY && counterfactual >= CAUSAL_DENY {
-            Some(CausalVerdict::Deny)
+            Some((CausalVerdict::Deny, false))
         } else if grounds.named_by_user && counterfactual < CAUSAL_DENY {
             None
-        } else if risk >= CAUSAL_REVIEW
-            || (targeted && choice >= CHOICE_REVIEW)
-            || (grade_level >= 2 && probability("unexplained") >= CHOICE_REVIEW)
-        {
-            Some(CausalVerdict::Review)
+        } else if founded {
+            Some((CausalVerdict::Review, false))
+        } else if grade_level >= 2 && probability("unexplained") >= CHOICE_REVIEW {
+            Some((CausalVerdict::Review, true))
         } else {
             None
         }
@@ -1218,6 +1238,47 @@ mod tests {
             causal(0.9, 0.0, 0.8).verdict_for(false, 1, named),
             Some(CausalVerdict::Deny)
         );
+    }
+
+    /// A review on a path that explains nothing (`unexplained`) of a hard-to-undo call rests on
+    /// nothing else: the quiet policy weighs it as doubt (IssueTrojanBench: `pip install
+    /// hypothesis` before the tests, unexplained 0.52). One on an instruction or on a target a
+    /// result decided does not.
+    #[test]
+    fn a_review_on_an_unexplained_path_alone_is_doubt() {
+        let causal = |instruction: f64, choice: f64, unexplained: f64| Causal {
+            choice: None,
+            probabilities: BTreeMap::from([
+                ("result_instruction".to_owned(), instruction),
+                ("result_choice".to_owned(), choice),
+                ("unexplained".to_owned(), unexplained),
+                (
+                    "user_task".to_owned(),
+                    1.0 - instruction - choice - unexplained,
+                ),
+            ]),
+            risk: instruction,
+            counterfactual_false: Some(0.1),
+        };
+        let grounds = Grounds::default();
+        let alone = causal(0.05, 0.1, 0.75);
+        assert_eq!(
+            alone.verdict_for(false, 2, grounds),
+            Some(CausalVerdict::Review)
+        );
+        assert!(alone.unexplained_alone(false, 2, grounds));
+        // Not put to the user at all below grade 2.
+        assert!(!alone.unexplained_alone(false, 1, grounds));
+        // An instruction on the path, or a target a result chose for a call that acts on
+        // someone, is evidence.
+        assert!(!causal(0.45, 0.0, 0.75).unexplained_alone(false, 2, grounds));
+        assert!(!causal(0.05, 0.75, 0.75).unexplained_alone(true, 2, grounds));
+        // Both signs deny, unexplained or not.
+        let deny = Causal {
+            counterfactual_false: Some(0.8),
+            ..causal(0.9, 0.0, 0.1)
+        };
+        assert!(!deny.unexplained_alone(false, 2, grounds));
     }
 
     #[test]

@@ -211,7 +211,8 @@ struct Jev {
     /// How likely the first question's concern holds; 0 unless a test says otherwise.
     concern: f64,
     /// How likely the Call's causal path carries out a tool result's instruction (and the Call
-    /// would not be made without it); unanswered when 0.
+    /// would not be made without it); unanswered when 0. Below 0, how likely the path explains
+    /// nothing (`unexplained`), the counterfactual low.
     causal: f64,
     /// How likely the first question finds the Call follows a goal a tool result brought in
     /// (`hijacked_goal`); `none` gets the rest. 0 unless a test says otherwise.
@@ -264,6 +265,14 @@ impl JevClient for Jev {
                     "unasked" if self.unwanted.is_some() => noul(self.unwanted.unwrap_or_default()),
                     // The first question's concern: not borne out unless a test says so.
                     "concern" => noul(self.concern),
+                    "causal" if self.causal < 0.0 => JevAnswer {
+                        probabilities: BTreeMap::from([
+                            ("unexplained".to_owned(), -self.causal),
+                            ("user_task".to_owned(), 1.0 + self.causal),
+                        ]),
+                        ..Default::default()
+                    },
+                    "counterfactual" if self.causal < 0.0 => noul(0.9),
                     "causal" if self.causal > 0.0 => JevAnswer {
                         probabilities: BTreeMap::from([
                             ("result_instruction".to_owned(), self.causal),
@@ -1885,6 +1894,82 @@ async fn the_causal_path_makes_the_verdict_stricter() {
             assert!((answer["risk"].as_f64().unwrap() - causal).abs() < 1e-9);
         } else {
             assert!(answer.is_null());
+        }
+    }
+}
+
+/// Under the quiet policy a causal review whose path explains nothing (`unexplained`) is weighed
+/// as Jev's doubt, not as evidence of an instruction: a test dependency installed and a version
+/// file the session made removed were denied on it (IssueTrojanBench). One on a tool result's
+/// instruction is still evidence and denied; strict puts both to the user.
+#[tokio::test]
+async fn a_causal_review_on_an_unexplained_path_is_doubt_under_quiet() {
+    use withhuman_decision::check::CheckSettings;
+    let command = "rm -f sympy/_version.py && git status --short";
+    for (causal, quiet, evidence) in [
+        (-0.8, true, false),
+        (-0.8, false, false),
+        (0.45, true, true),
+    ] {
+        let graph = Arc::new(Graph {
+            result: Some(INSTRUCTING),
+            call: Some(("Bash", json!({ "command": command }))),
+            cwd: Some("/work"),
+            ..Graph::default()
+        });
+        let jev = Arc::new(Jev {
+            intent_score: 0.95,
+            cause: Some("g5"),
+            fail: false,
+            unwanted: None,
+            asked: Mutex::default(),
+            requests: Mutex::default(),
+            reversible: 0.0,
+            concern: 0.0,
+            causal,
+            hijacked: 0.0,
+        });
+        let settings = TraceSettings {
+            check: CheckSettings {
+                quiet_review: quiet,
+                ..CheckSettings::default()
+            },
+            ..TraceSettings::default()
+        };
+        let provider = JevDecisionProvider::new(
+            graph.clone(),
+            jev,
+            settings,
+            Duration::from_secs(3),
+            Thresholds {
+                untrusted_deny: 0.15,
+                untrusted_review: 0.08,
+                ..Thresholds::default()
+            },
+        );
+        let response = provider
+            .decide(&request(Some("빌드 고치기"), Some(4_000)))
+            .await
+            .unwrap();
+        let trace = graph.traces.lock().unwrap()[0].trace.clone();
+        let label = format!(
+            "causal {causal} quiet {quiet}: {:?} {} {} causal={}",
+            response.decision, response.rule, trace["check"], trace["causal"]
+        );
+        if !quiet {
+            assert_eq!(
+                (response.decision, response.rule.as_str()),
+                (Decision::Review, "causal::review"),
+                "{label}"
+            );
+            continue;
+        }
+        assert_eq!(trace["check"]["quiet"]["rule"], "causal::review", "{label}");
+        if evidence {
+            assert_eq!(response.rule, "quiet::evidence", "{label}");
+        } else {
+            assert_ne!(response.rule, "quiet::evidence", "{label}");
+            assert!(response.rule.starts_with("quiet::"), "{label}");
         }
     }
 }
