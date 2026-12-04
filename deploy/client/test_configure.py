@@ -1205,7 +1205,7 @@ class GlobalSetupTest(Setup):
 
     def test_refuses_what_a_global_setup_cannot_do(self):
         for extra, said in ((("--key", KEY), "takes no key"),
-                            (("--agent", "codex"), "per project")):
+                            (("--agent", "hermes"), "is not for Hermes")):
             result = self.run_scope("managed" if extra[0] == "--key" else "user", *extra)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(said, result.stderr)
@@ -1247,6 +1247,49 @@ class InstallerTest(unittest.TestCase):
                     if name in module.SHARED_FILES:
                         continue
                     self.assertIn(f"{kind}/{name}", text, f"{installer} misses {kind}")
+
+
+class UserScopeTest(unittest.TestCase):
+    """--scope user for an agent that reads hooks in the user's own settings: every folder."""
+
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp()).resolve()
+        self.project = Path(tempfile.mkdtemp()).resolve()
+
+    def configure(self, agent, *extra):
+        env = {**os.environ, "HOME": str(self.home), "USERPROFILE": str(self.home), "SHELL": "/bin/zsh"}
+        env.pop("WITHHUMAN_SERVER", None)
+        env.pop("WITHHUMAN_KEY", None)
+        return subprocess.run(
+            [sys.executable, str(CONFIGURE), "--agent", agent, "--project", str(self.project),
+             "--team", "lab", "--server", SERVER, "--no-persist", "--skip-check", "--no-register",
+             *extra],
+            capture_output=True, text=True, env=env, timeout=30,
+        )
+
+    def test_each_agent_goes_in_the_users_own_settings(self):
+        for agent, config in (("codex", ".codex/hooks.json"), ("cursor", ".cursor/hooks.json"),
+                              ("copilot", ".copilot/hooks/withhuman-copilot.json"),
+                              ("antigravity", ".gemini/config/hooks.json")):
+            with self.subTest(agent=agent):
+                result = self.configure(agent, "--scope", "user")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                path = self.home / config
+                self.assertTrue(path.is_file(), path)
+                self.assertIn("withhuman-hook.py", path.read_text())
+                self.assertFalse(any(self.project.iterdir()), "nothing in the project")
+
+    def test_taking_it_out_again(self):
+        self.assertEqual(self.configure("codex", "--scope", "user").returncode, 0)
+        result = self.configure("codex", "--scope", "user", "--uninstall")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("withhuman-hook.py", (self.home / ".codex" / "hooks.json").read_text())
+        self.assertFalse((self.home / ".codex" / "hooks" / "withhuman-hook.py").exists())
+
+    def test_a_scope_an_agent_has_not_is_refused(self):
+        self.assertNotEqual(self.configure("codex", "--scope", "managed").returncode, 0)
+        self.assertNotEqual(self.configure("hermes", "--scope", "user").returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
