@@ -169,6 +169,19 @@ class BridgeTest(unittest.TestCase):
         Collector.status = 500
         self.assertEqual(self.hook_run("PreToolUse", WITHHUMAN_MODE="observe")[:2], (0, None))
 
+    def test_a_paused_device_lets_every_call_through_without_asking(self):
+        Collector.status = 500
+        self.assertEqual(self.hook_run("PreToolUse", WITHHUMAN_PAUSED="1")[:2], (0, None))
+        self.assertEqual(Collector.received, [])
+
+    def test_the_pause_is_read_from_the_setup_folder_too(self):
+        Collector.status = 500
+        home = self.folder / "home"
+        (home / ".config" / "withhuman").mkdir(parents=True)
+        (home / ".config" / "withhuman" / "paused").write_text("1\n", encoding="utf-8")
+        self.assertEqual(self.hook_run("PreToolUse", HOME=str(home))[:2], (0, None))
+        self.assertEqual(Collector.received, [])
+
     def test_an_event_that_blocks_nothing_only_reports_its_failure(self):
         Collector.status = 500
         code, out, stderr = self.hook_run("SessionStart")

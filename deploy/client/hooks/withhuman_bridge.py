@@ -56,6 +56,13 @@ def setting(name, file):
         return None
 
 
+def paused():
+    """Whether the person turned WithHuman off on this device for now (the personal app's engine
+    switch writes `~/.config/withhuman/paused`): every hook then lets its event through at once,
+    without asking the engine, which is not running."""
+    return (setting("WITHHUMAN_PAUSED", "paused") or "").lower() in ("1", "true", "yes", "on")
+
+
 def client_id():
     return setting("WITHHUMAN_CLIENT_ID", "client-id")
 
@@ -511,7 +518,8 @@ class Bridge:
         non-200 answer, an answer or input that does not parse, any exception) ends in a deny,
         and in exit 2 if even that cannot be written: an agent runs the call when its hook
         fails, times out, exits 1 or answers `ask`. Other events have nothing to block and only
-        report the failure on stderr. WITHHUMAN_MODE=observe lets everything through.
+        report the failure on stderr. WITHHUMAN_MODE=observe lets everything through, and so does
+        a paused device (`paused`), without asking the engine at all.
         """
         argv = sys.argv if argv is None else argv
         if len(argv) >= 2 and argv[1] == "--check":
@@ -520,6 +528,8 @@ class Bridge:
             except Exception as error:  # noqa: BLE001
                 print(f"WithHuman {self.name} hook check failed: {error}", file=sys.stderr)
                 return 1
+        if paused():
+            return 0
         # `<server> <event>`, or `<event>` alone when the address is kept beside the hook.
         server, event_name = (argv[1], argv[2]) if len(argv) == 3 else (None, None)
         if len(argv) == 2:
