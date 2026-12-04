@@ -94,6 +94,20 @@ class PreToolUseHookTest(unittest.TestCase):
             "cwd": self.workspace,
         }
 
+    def test_a_paused_device_lets_the_call_through_without_asking(self):
+        Collector.answer = b'{"hookSpecificOutput":{"permissionDecision":"deny"}}'
+        result = self.run_hook(self.bash("ls"), env={"WITHHUMAN_PAUSED": "1"})
+        self.assertEqual((result.returncode, result.stdout), (0, b""))
+        self.assertEqual(Collector.received, [])
+
+    def test_the_pause_is_read_from_the_setup_folder_too(self):
+        home = tempfile.mkdtemp()
+        os.makedirs(os.path.join(home, ".config", "withhuman"))
+        with open(os.path.join(home, ".config", "withhuman", "paused"), "w") as file:
+            file.write("1\n")
+        result = self.run_hook(self.bash("ls"), url="http://127.0.0.1:9/never", home=home)
+        self.assertEqual((result.returncode, result.stdout), (0, b""))
+
     def attached(self, command):
         result = self.run_hook(self.bash(command))
         self.assertEqual(result.returncode, 0, result.stderr)

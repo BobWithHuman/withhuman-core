@@ -291,6 +291,10 @@ def main():
     if len(sys.argv) != 2:
         print("usage: pre-tool-use.py <Collector PreToolUse URL>", file=sys.stderr)
         return 1
+    # The device paused (the personal app's engine switch): let the call through at once,
+    # without asking an engine that is not running (as withhuman_bridge.paused does).
+    if (setting("WITHHUMAN_PAUSED", "paused") or "").lower() in ("1", "true", "yes", "on"):
+        return 0
     raw = sys.stdin.buffer.read()
     try:
         event = json.loads(raw)
