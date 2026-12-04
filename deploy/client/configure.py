@@ -200,12 +200,16 @@ class AgentSetup:
     #: every folder (`--scope user`), when the agent reads hooks there; None when it reads them
     #: per project alone. The hooks file and the bridge's folder sit in it as in a project's.
     user_directory = None
+    #: The variable that moves that directory out of the home, when the agent has one
+    #: (CODEX_HOME, COPILOT_HOME): the agent reads its user hooks there alone.
+    user_directory_env = None
 
     def for_user(self):
         """The same setup, written for every folder: the user's own directory in the home in
-        place of a project's."""
+        place of a project's, or where `user_directory_env` points."""
         agent = copy.copy(self)
-        agent.directory = self.user_directory
+        moved = os.environ.get(self.user_directory_env or "")
+        agent.directory = Path(moved).expanduser().resolve() if moved else self.user_directory
         return agent
 
     def install(self, args, project, stamp, report):
@@ -416,6 +420,7 @@ class CodexSetup(AgentSetup):
     #: The user's own hooks: $CODEX_HOME/hooks.json (~/.codex/hooks.json), trusted in /hooks
     #: as a project's are.
     user_directory = ".codex"
+    user_directory_env = "CODEX_HOME"
     hook = "withhuman-hook.py"
     files = ("withhuman-hook.py", "codex_transcript.py") + SHARED_FILES
     events = ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop",
@@ -489,6 +494,7 @@ class CopilotSetup(FlatHooksFile):
     config = "hooks/withhuman-copilot.json"
     #: The user's own hooks, read for every folder: ~/.copilot/hooks/*.json.
     user_directory = ".copilot"
+    user_directory_env = "COPILOT_HOME"
     hook = "withhuman-hook.py"
     files = ("withhuman-hook.py", "copilot_transcript.py") + SHARED_FILES
     # Claude Code's names, which Copilot answers with Claude Code's own fields and tool names,

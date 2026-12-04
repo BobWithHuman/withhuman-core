@@ -1279,6 +1279,22 @@ class UserScopeTest(unittest.TestCase):
                 self.assertIn("withhuman-hook.py", path.read_text())
                 self.assertFalse(any(self.project.iterdir()), "nothing in the project")
 
+    def test_an_agent_home_moved_elsewhere_is_followed(self):
+        moved = Path(tempfile.mkdtemp()).resolve()
+        for agent, variable, config in (("codex", "CODEX_HOME", "hooks.json"),
+                                        ("copilot", "COPILOT_HOME", "hooks/withhuman-copilot.json")):
+            with self.subTest(agent=agent):
+                os.environ[variable] = str(moved / agent)
+                try:
+                    self.assertEqual(self.configure(agent, "--scope", "user").returncode, 0)
+                    self.assertIn("withhuman-hook.py", (moved / agent / config).read_text())
+                    result = self.configure(agent, "--scope", "user", "--uninstall")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertNotIn("withhuman-hook.py", (moved / agent / config).read_text())
+                finally:
+                    del os.environ[variable]
+        self.assertFalse((self.home / ".codex").exists())
+
     def test_taking_it_out_again(self):
         self.assertEqual(self.configure("codex", "--scope", "user").returncode, 0)
         result = self.configure("codex", "--scope", "user", "--uninstall")
