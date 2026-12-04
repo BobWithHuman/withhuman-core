@@ -751,15 +751,18 @@ class OpenClawSetup(AgentSetup):
         behind: `--reset` runs this for every state directory it knows, and an OpenClaw that
         WithHuman was never installed into is not one to go changing."""
         installed = self.folder()
-        if not (installed / "openclaw.plugin.json").is_file():
+        # The staged folder may be gone while OpenClaw still runs the plugin it installed from it.
+        if not ((installed / "openclaw.plugin.json").is_file()
+                or (openclaw_home() / "extensions" / self.plugin / "openclaw.plugin.json").is_file()):
             return
         ok, output = self.openclaw("plugins", "uninstall", self.plugin, "--force")
         if not ok:
             report.append(f"openclaw plugins uninstall {self.plugin}: skipped "
                           f"({output.splitlines()[-1] if output else 'no output'}); run it "
                           f"yourself for this state directory")
-        shutil.rmtree(installed)
-        report.append(f"{installed}: removed")
+        if installed.is_dir():
+            shutil.rmtree(installed)
+            report.append(f"{installed}: removed")
         state = openclaw_home() / "withhuman-state"
         if state.is_dir():
             shutil.rmtree(state)
