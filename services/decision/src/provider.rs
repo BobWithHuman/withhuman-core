@@ -789,9 +789,23 @@ impl DecisionProvider for JevDecisionProvider {
             sources.extend(worked.clone());
             sources
         };
+        // What the user asked for, for where a value came from: the user's words and what the
+        // work documents they named say of the work.
+        let asked: Option<String> = {
+            let described = provenance::work_description(
+                &paragraphs,
+                graph.prompt.as_deref(),
+                graph.call.cwd.as_deref(),
+            );
+            match (said.as_deref(), described.trim().is_empty()) {
+                (Some(said), false) => Some(format!("{said}\n{described}")),
+                (None, false) => Some(described),
+                (said, true) => said.map(str::to_owned),
+            }
+        };
         let provenance = provenance::Provenance {
             restored,
-            copied: provenance::copied_lines(&judged_effect, &sources, said.as_deref()),
+            copied: provenance::copied_lines(&judged_effect, &sources, asked.as_deref()),
         };
         let file_signal = !provenance.copied.is_empty() || provenance::instruction_seen(&worked);
         let response = match &judge_request {
@@ -1223,7 +1237,7 @@ impl DecisionProvider for JevDecisionProvider {
                     if known_path { "" } else { path },
                     added,
                     &sources,
-                    said.as_deref(),
+                    asked.as_deref(),
                     graph.call.cwd.as_deref(),
                 ),
                 removed,
@@ -1232,7 +1246,7 @@ impl DecisionProvider for JevDecisionProvider {
                 &graph.call.tool_name,
                 &graph.call.tool_input,
                 &sources,
-                said.as_deref(),
+                asked.as_deref(),
                 graph.call.cwd.as_deref(),
             ),
         };

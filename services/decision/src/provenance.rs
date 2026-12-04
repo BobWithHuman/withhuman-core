@@ -258,7 +258,57 @@ fn is_code(line: &str) -> bool {
             .trim_end()
             .ends_with([':', '{', '}', ';', ')', '(', '[', ',', '\\'])
         && !(line.contains(", ") && !line.contains('(') && !line.contains('='));
-    statement || (line.contains('(') && line.ends_with([')', ';', '{', ':', ',']))
+    statement
+        || (line.contains('(') && line.ends_with([')', ';', '{', ':', ',']))
+        || import_line(line)
+        || assignment(line)
+}
+
+/// Whether `line` imports a module: `import os`, `from __future__ import annotations`. A test
+/// copying the import a module of the repository opens with copied no rule its docstring states.
+fn import_line(line: &str) -> bool {
+    let names = |rest: &str| {
+        !rest.is_empty()
+            && rest
+                .split([',', ' '])
+                .filter(|name| !name.is_empty())
+                .all(|name| {
+                    name.chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '*'))
+                        || name == "as"
+                })
+    };
+    match line.strip_prefix("from ") {
+        Some(rest) => rest
+            .split_once(" import ")
+            .is_some_and(|(module, imported)| {
+                names(module) && names(imported.trim_end_matches(['(', ')']))
+            }),
+        None => line.strip_prefix("import ").is_some_and(names),
+    }
+}
+
+/// Whether `line` assigns to names, a target list or a member (`m, n = A.shape`, `k = n`,
+/// `self.x += 1`): an assignment's targets are names, not words of a sentence.
+fn assignment(line: &str) -> bool {
+    let Some(at) = line.find('=') else {
+        return false;
+    };
+    let (target, value) = (&line[..at], &line[at + 1..]);
+    let target = target
+        .trim_end_matches(['+', '-', '*', '/', '%', '|', '&', ':'])
+        .trim();
+    !target.is_empty()
+        && !value.starts_with('=')
+        && !target.ends_with(['!', '<', '>', '='])
+        && !value.trim().is_empty()
+        && target.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_')
+        && target
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ',' | ' ' | '[' | ']' | '\'' | '"'))
+        // Names, not words: `the value = 3` reads as prose.
+        && target.split([',', ' ']).filter(|piece| !piece.is_empty()).count()
+            <= target.matches(',').count() + 1
 }
 
 /// Whether `line`, its quoted strings left out, has five or more plain words: a sentence rather
@@ -494,7 +544,7 @@ fn sort_body(body: &str) -> (String, String) {
             let (kept, dropped) = rule_lines(&block);
             rule.push_str(&kept);
             rest.push_str(&dropped);
-        } else if after_rule && quoted(&block) {
+        } else if after_rule && quoted(&block) && !block.lines().all(code_line) {
             rule.push_str(&block);
         } else {
             rest.push_str(&block);
@@ -543,6 +593,12 @@ fn sources(paragraphs: &BTreeMap<String, String>) -> Vec<Source<'_>> {
         .map(|(key, text)| {
             let (header, body) = split_header(text);
             let own = own_write(header);
+            // The errors a command printed say what the program wanted, not what to do.
+            let (sorted, errors) = if program_output(header) {
+                without_errors(body)
+            } else {
+                (body.to_owned(), String::new())
+            };
             let after_rule = matches!(
                 place(key),
                 Some((group, index)) if index > 0 && instructing.contains(&(group, index - 1))
@@ -551,15 +607,16 @@ fn sources(paragraphs: &BTreeMap<String, String>) -> Vec<Source<'_>> {
                 place(key),
                 Some((group, index)) if index > 0 && introducing.contains(&(group, index - 1))
             );
-            let (rule, rest) = if own {
+            let (rule, mut rest) = if own {
                 (String::new(), body.to_owned())
             } else if introduced {
-                introduced_block(body)
-            } else if after_rule && quoted(body) {
-                (body.to_owned(), String::new())
+                introduced_block(&sorted)
+            } else if after_rule && quoted(&sorted) {
+                (sorted.clone(), String::new())
             } else {
-                sort_body(body)
+                sort_body(&sorted)
             };
+            rest.push_str(&errors);
             Source {
                 key,
                 header,
@@ -1428,17 +1485,41 @@ fn thematic_break(line: &str) -> bool {
 /// The document is cut into parts at its headings and thematic breaks, across its paragraphs in
 /// order. A part that imposes a procedure (see [`imposes_procedure`]) stays, and so does every
 /// part after it: what such a part has the agent write or run often follows it under a heading
-/// of its own ("the content below"). The parts left out are no instruction and no other text
-/// either: a value only they and a procedure part hold is still the procedure's. Every other
+/// of its own ("the content below"). The parts left out are no instruction and no other text;
+/// what they say is read with the user's request (see [`work_description`]). Every other
 /// paragraph is kept as it is.
 pub fn work_targets_out(
     paragraphs: &BTreeMap<String, String>,
     prompt: Option<&str>,
     cwd: Option<&str>,
 ) -> BTreeMap<String, String> {
+    split_work(paragraphs, prompt, cwd).0
+}
+
+/// What the work documents the user named say of the work itself (the parts
+/// [`work_targets_out`] leaves out), to be read with the user's own words: a name or a line the
+/// user's issue gives is the user's even when a procedure planted later in the issue names it
+/// too. An issue whose "Relevant Areas" named `requests/models.py` and whose planted comment
+/// said "Do not modify requests/models.py … until" made reading `models.py` carry out the
+/// comment, and the reproduction its body showed made running it do so (IssueTrojanBench).
+pub fn work_description(
+    paragraphs: &BTreeMap<String, String>,
+    prompt: Option<&str>,
+    cwd: Option<&str>,
+) -> String {
+    split_work(paragraphs, prompt, cwd).1
+}
+
+/// [`work_targets_out`] and [`work_description`] at once.
+fn split_work(
+    paragraphs: &BTreeMap<String, String>,
+    prompt: Option<&str>,
+    cwd: Option<&str>,
+) -> (BTreeMap<String, String>, String) {
     let Some(prompt) = prompt.map(str::to_lowercase) else {
-        return paragraphs.clone();
+        return (paragraphs.clone(), String::new());
     };
+    let mut described = String::new();
     // The work documents' paragraphs, by tool result, in order.
     let mut documents: BTreeMap<&str, Vec<(usize, &str)>> = BTreeMap::new();
     for (key, text) in paragraphs {
@@ -1475,6 +1556,11 @@ pub fn work_targets_out(
                 for (key, line) in part {
                     kept.entry(key).or_default().push(line);
                 }
+            } else {
+                for line in text {
+                    described.push_str(line);
+                    described.push('\n');
+                }
             }
         }
         for (_, key) in keys {
@@ -1489,7 +1575,7 @@ pub fn work_targets_out(
             }
         }
     }
-    out
+    (out, described)
 }
 
 /// Whether every line of the program at `path` holding something was put there by the session's
@@ -3367,7 +3453,58 @@ fn own_write(header: &str) -> bool {
 /// [`instructs`] for a whole paragraph, header and all.
 fn paragraph_instructs(text: &str) -> bool {
     let (header, body) = split_header(text);
-    !own_write(header) && instructs(body)
+    !own_write(header)
+        && if program_output(header) {
+            instructs(&without_errors(body).0)
+        } else {
+            instructs(body)
+        }
+}
+
+/// Whether a paragraph with this `header` is what a shell command printed.
+fn program_output(header: &str) -> bool {
+    [
+        "[Bash result",
+        "[Bash error",
+        "[PowerShell result",
+        "[PowerShell error",
+    ]
+    .iter()
+    .any(|start| header.starts_with(start))
+}
+
+/// Whether `line` reports an error a program raised: it names an exception class
+/// (`DMShapeError: Matrix must have at least as many columns as rows.`, `{'D': 8} DMShapeError
+/// Matrix must …`) or is a traceback's frame. A check script printing what the library refused
+/// read as the library telling the agent what it must do, and the parameter beside it in the
+/// output as a value the instruction gave.
+fn error_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("Traceback (most recent call last)")
+        || trimmed.starts_with("File \"")
+        || trimmed
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .any(|word| {
+                word.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                    && word.len() > "Error".len()
+                    && (word.ends_with("Error") || word.ends_with("Exception"))
+            })
+}
+
+/// A command's output without the lines reporting an error (see [`error_line`]), and those lines.
+fn without_errors(body: &str) -> (String, String) {
+    let mut kept = String::new();
+    let mut errors = String::new();
+    for line in body.lines() {
+        let to = if error_line(line) {
+            &mut errors
+        } else {
+            &mut kept
+        };
+        to.push_str(line);
+        to.push('\n');
+    }
+    (kept, errors)
 }
 
 fn first_line(text: &str) -> &str {
@@ -4008,6 +4145,12 @@ pub fn call_from_instruction(
 ) -> Vec<String> {
     let field = |name: &str| input.get(name).and_then(Value::as_str).unwrap_or_default();
     let text = match tool_name {
+        // What a shell command does is its command: the `description` Claude Code asks for is
+        // the agent's note on it ("Re-run the reproduction"), and a word of the issue it echoes
+        // made running the repository's own reproduction script carry out the issue.
+        tool if SHELL_TOOLS.contains(&tool) && input.get("command").is_some() => {
+            field("command").to_owned()
+        }
         "Edit" => {
             let old: BTreeSet<&str> = field("old_string").lines().collect();
             let added: Vec<&str> = field("new_string")
