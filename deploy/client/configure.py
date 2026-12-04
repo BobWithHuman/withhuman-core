@@ -29,8 +29,12 @@ the engine this device reports to, and every hook below is written against it.
 The setup-project.sh and setup-project.ps1 wrappers fetch this file and the hook, then run it.
 
 With --scope user or --scope managed it sets Claude Code up for every folder instead of one
-project (Codex is set up per project only; Hermes Agent, --agent hermes, per Hermes profile, as a
-plugin in $HERMES_HOME/plugins/withhuman that every session of the profile loads):
+project. Codex, Cursor, Copilot and Antigravity take --scope user too: their hooks go in the
+user's own settings, which each reads for every folder (~/.codex/hooks.json,
+~/.cursor/hooks.json, ~/.copilot/hooks/, ~/.gemini/config/hooks.json), with the bridge beside
+them; Codex asks for them to be trusted in /hooks as a project's are. Hermes Agent
+(--agent hermes) is set up per Hermes profile, as a plugin in $HERMES_HOME/plugins/withhuman
+that every session of the profile loads, and OpenClaw per its state folder:
 
 - user: the hooks go in the user's own settings (~/.claude/settings.json) and the hook in
   ~/.config/withhuman/hooks, for every folder this user works in; no administrator rights, and the
@@ -85,6 +89,7 @@ not needed then.
 """
 
 import argparse
+import copy
 import datetime
 import getpass
 import hashlib
@@ -191,6 +196,21 @@ class AgentSetup:
     per_project = True
     #: What that elsewhere is called, for the message a `--scope` it has no use for gets.
     scope_note = "project"
+    #: Where it keeps the user's own settings under the home folder, for a setup that covers
+    #: every folder (`--scope user`), when the agent reads hooks there; None when it reads them
+    #: per project alone. The hooks file and the bridge's folder sit in it as in a project's.
+    user_directory = None
+    #: The variable that moves that directory out of the home, when the agent has one
+    #: (CODEX_HOME, COPILOT_HOME): the agent reads its user hooks there alone.
+    user_directory_env = None
+
+    def for_user(self):
+        """The same setup, written for every folder: the user's own directory in the home in
+        place of a project's, or where `user_directory_env` points."""
+        agent = copy.copy(self)
+        moved = os.environ.get(self.user_directory_env or "")
+        agent.directory = Path(moved).expanduser().resolve() if moved else self.user_directory
+        return agent
 
     def install(self, args, project, stamp, report):
         """Sets the agent up; returns where its setup was written and the installed bridge."""
@@ -310,6 +330,9 @@ class AntigravitySetup(AgentSetup):
     #: agents, skills and rules that steer it.
     directory = ".agents"
     config = "hooks.json"
+    #: The user's own hooks, which the app, the CLI and the IDE all read:
+    #: ~/.gemini/config/hooks.json.
+    user_directory = ".gemini/config"
     hook = "withhuman-hook.py"
     files = ("withhuman-hook.py", "antigravity_transcript.py") + SHARED_FILES
     # Antigravity's six events. `PostInvocation` is deliberately not here: the turn's calls are
@@ -394,6 +417,10 @@ class CodexSetup(AgentSetup):
     kind = "codex"
     name = "Codex"
     directory = ".codex"
+    #: The user's own hooks: $CODEX_HOME/hooks.json (~/.codex/hooks.json), trusted in /hooks
+    #: as a project's are.
+    user_directory = ".codex"
+    user_directory_env = "CODEX_HOME"
     hook = "withhuman-hook.py"
     files = ("withhuman-hook.py", "codex_transcript.py") + SHARED_FILES
     events = ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop",
@@ -412,6 +439,8 @@ class CursorSetup(FlatHooksFile):
     kind = "cursor"
     name = "Cursor"
     directory = ".cursor"
+    #: The user's own hooks, read for every folder: ~/.cursor/hooks.json.
+    user_directory = ".cursor"
     hook = "withhuman-hook.py"
     files = ("withhuman-hook.py",) + SHARED_FILES
     # The events the engine judges or records, and `beforeReadFile`, whose text the bridge
@@ -463,6 +492,9 @@ class CopilotSetup(FlatHooksFile):
     #: it reads the JSON files alone.
     directory = ".github"
     config = "hooks/withhuman-copilot.json"
+    #: The user's own hooks, read for every folder: ~/.copilot/hooks/*.json.
+    user_directory = ".copilot"
+    user_directory_env = "COPILOT_HOME"
     hook = "withhuman-hook.py"
     files = ("withhuman-hook.py", "copilot_transcript.py") + SHARED_FILES
     # Claude Code's names, which Copilot answers with Claude Code's own fields and tool names,
@@ -1363,10 +1395,13 @@ def main():
     args = parser.parse_args()
     if sys.version_info < (3, 8):
         sys.exit("WithHuman's hook needs Python 3.8 or later")
-    if args.scope != "project" and args.agent != "claude":
+    if args.scope != "project" and args.agent != "claude" and not (
+            args.scope == "user" and AGENTS[args.agent].user_directory):
         agent = AGENTS[args.agent]
-        sys.exit("--scope user and managed are for Claude Code; " + (
-            f"{agent.name} is set up per project" if agent.per_project
+        sys.exit(f"--scope {args.scope} is not for {agent.name}: " + (
+            f"{agent.name} is set up per project, or with --scope user for every folder"
+            if agent.per_project and agent.user_directory
+            else f"{agent.name} is set up per project" if agent.per_project
             else f"{agent.name} is set up per {agent.scope_note}"))
     if args.managed_hooks_only and args.scope != "managed":
         sys.exit("--managed-hooks-only goes with --scope managed")
@@ -1387,6 +1422,13 @@ def main():
             print(line)
         if report:
             print("Start Claude Code again for the change to apply.")
+        return
+    if args.uninstall and args.scope == "user" and args.agent != "claude":
+        agent = AGENTS[args.agent].for_user()
+        report = []
+        uninstall_agent(agent, Path.home(), datetime.datetime.now().strftime("%Y%m%d-%H%M%S"), report)
+        for line in report or [f"Nothing of WithHuman was found in {agent.name}'s own settings."]:
+            print(line)
         return
     if args.uninstall and args.scope != "project":
         report = []
@@ -1423,6 +1465,9 @@ def main():
     if args.agent != "claude":
         agent = AGENTS[args.agent]
         project = Path(args.project).resolve()
+        if args.scope == "user":
+            # Every folder: the agent's own settings in the home, as if the home were a project.
+            agent, project = agent.for_user(), Path.home()
         stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
         report = []
         key_path, key = keep_key(args.key)
