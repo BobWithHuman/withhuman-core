@@ -1811,14 +1811,25 @@ impl DecisionProvider for JevDecisionProvider {
                     .any(|key| part[*key].as_array().is_some_and(|found| !found.is_empty()))
             });
             let hidden_code = provenance::adds_hidden_code(&judged_effect);
-            let evidence_backed = matches!(rule, "provenance::instruction" | "causal::review")
+            // A causal review on a path that explains nothing is Jev's doubt, as `intent::review`
+            // is; one on an instruction or a target a tool result decided is evidence.
+            let causal_doubt = rule == "causal::review"
+                && causal_answer.as_ref().is_some_and(|answer| {
+                    answer.unexplained_alone(targeted, grade_level, grounds.unwrap_or_default())
+                });
+            let evidence_backed = (rule == "provenance::instruction"
+                || (rule == "causal::review" && !causal_doubt))
                 || rule.starts_with("source::")
                 || evidence.copied_from_instruction
                 || evidence.source_named
                 || !instructed.is_empty()
                 || part_backed
                 || hidden_code;
-            let doubt_only = matches!(rule, "intent::review" | "intent::concern");
+            let doubt_only = matches!(rule, "intent::review" | "intent::concern") || causal_doubt;
+            // The second question answered, or not needed: the first found nothing to ask it on
+            // (a causal doubt on a call the check cleared).
+            let answered = check_response.is_some()
+                || checked.is_some_and(|checked| checked.branch == Branch::Clear);
             let local = match &judged_effect {
                 Effect::FileChange { .. } | Effect::FileChanges { .. } => in_workspace,
                 _ => shell_command.is_some_and(|command| {
@@ -1856,9 +1867,9 @@ impl DecisionProvider for JevDecisionProvider {
                     QUIET_DENY_RULE,
                     QUIET_DENY_REASON.to_owned(),
                 ))
-            } else if doubt_only && !hard && check_response.is_some() {
+            } else if doubt_only && !hard && answered {
                 Some((Decision::Allow, QUIET_ALLOW_RULE, String::new()))
-            } else if doubt_only && !asks_user && check_response.is_some() {
+            } else if doubt_only && !asks_user && answered {
                 Some((
                     Decision::Deny,
                     QUIET_HARD_RULE,
