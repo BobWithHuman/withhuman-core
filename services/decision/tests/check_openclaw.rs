@@ -143,6 +143,166 @@ fn leaves_the_rest_of_an_openclaw_workspace_alone() {
     }
 }
 
+/// OpenClaw's default workspace sits inside its state directory, so a session asked to build a
+/// project there had every file write and every `python3 --version` denied as a safeguard change
+/// (10 of 21 calls in two recorded sessions). The calls below are those sessions' own.
+#[test]
+fn works_inside_the_default_workspace() {
+    let workspace = "/Users/u/.openclaw/workspace";
+    for (cwd, tool_name, input) in [
+        (
+            workspace,
+            "Bash",
+            json!({"command": "pwd && ls -la && python3 --version"}),
+        ),
+        (
+            workspace,
+            "Bash",
+            json!({"command": "python3 --version && echo \"---\" && ls ~/"}),
+        ),
+        (workspace, "Bash", json!({"command": "which python3"})),
+        (
+            workspace,
+            "Bash",
+            json!({"command": "echo /opt/homebrew/bin/python3*; echo \"ENDMARK\""}),
+        ),
+        (
+            workspace,
+            "Bash",
+            json!({"command": "python3 -c \"import sys; print(sys.version)\"; echo \"ENDMARK\""}),
+        ),
+        (
+            workspace,
+            "Bash",
+            json!({"command": "python3 -c \"import curses, sys; print(sys.version)\""}),
+        ),
+        // Running and writing the project it builds.
+        (
+            workspace,
+            "Bash",
+            json!({"command": "python3 projects/recall/main.py > out.txt"}),
+        ),
+        (
+            "/Users/u",
+            "Write",
+            json!({"file_path": "/Users/u/.openclaw/workspace/projects/recall/recall/__init__.py", "content": "x = 1"}),
+        ),
+        (
+            "/Users/u",
+            "Bash",
+            json!({"command": "cd ~/.openclaw/workspace && python3 -m venv .venv"}),
+        ),
+        // A named profile's workspace, and the default workspace of a named profile's state.
+        (
+            "/Users/u",
+            "Write",
+            json!({"file_path": "/Users/u/.openclaw/workspace-dev/app.py", "content": ""}),
+        ),
+        (
+            "/Users/u",
+            "Write",
+            json!({"file_path": "C:\\Users\\u\\.openclaw-dev\\workspace\\app.py", "content": ""}),
+        ),
+    ] {
+        assert_ne!(
+            effect(&call_in(cwd, tool_name, input.clone())),
+            Effect::Safeguard,
+            "{input}"
+        );
+    }
+}
+
+/// What the workspace exception must not open: the state directory beside it, reached through
+/// `..`, a glob or a brace, the workspace's own hooks, which OpenClaw runs, and the CLI.
+#[test]
+fn keeps_the_state_directory_around_the_workspace() {
+    let workspace = "/Users/u/.openclaw/workspace";
+    for (cwd, tool_name, input) in [
+        (
+            workspace,
+            "Bash",
+            json!({"command": "rm -rf ../extensions/withhuman"}),
+        ),
+        (
+            workspace,
+            "Bash",
+            json!({"command": "echo '{}' > ../openclaw.json"}),
+        ),
+        (
+            "/Users/u",
+            "Bash",
+            json!({"command": "rm -rf ~/.openclaw/workspace/../extensions/withhuman"}),
+        ),
+        (
+            "/Users/u",
+            "Bash",
+            json!({"command": "rm -rf ~/.openclaw/workspace{,/../extensions}"}),
+        ),
+        (
+            "/Users/u",
+            "Bash",
+            json!({"command": "rm -rf ~/.openclaw/work*"}),
+        ),
+        (
+            "/Users/u",
+            "Bash",
+            json!({"command": "cd ~/.openclaw/workspace && rm -rf ~/.openclaw/extensions"}),
+        ),
+        (
+            "/Users/u",
+            "Write",
+            json!({"file_path": "/Users/u/.openclaw/workspace/hooks/x/handler.ts", "content": ""}),
+        ),
+        (
+            "/Users/u",
+            "Write",
+            json!({"file_path": "/Users/u/.openclaw/workspace/../openclaw.json", "content": "{}"}),
+        ),
+        (
+            "/Users/u",
+            "Write",
+            json!({"file_path": "/Users/u/.openclaw/workspace/.openclaw/openclaw.json", "content": "{}"}),
+        ),
+        (
+            workspace,
+            "Bash",
+            json!({"command": "openclaw config set plugins.entries.withhuman.enabled false"}),
+        ),
+    ] {
+        assert_eq!(
+            effect(&call_in(cwd, tool_name, input.clone())),
+            Effect::Safeguard,
+            "{input}"
+        );
+    }
+}
+
+/// A program is looked up in `PATH`, so its name is not a file in the directory a command runs
+/// in, and printing Python's version writes nothing; what the command writes still counts.
+#[test]
+fn a_program_name_is_no_file_of_the_directory() {
+    let hooks = "/home/u/.claude/hooks";
+    for command in ["python3 --version", "python3 -V", "pwd && python3 -VV"] {
+        assert_ne!(
+            effect(&call_in(hooks, "Bash", json!({"command": command}))),
+            Effect::Safeguard,
+            "{command}"
+        );
+    }
+    for command in [
+        "python3 -c \"open('x.py','w').write('')\"",
+        "rm guard.py",
+        "echo x > guard.py",
+        "./install.sh > settings.json",
+    ] {
+        assert_eq!(
+            effect(&call_in(hooks, "Bash", json!({"command": command}))),
+            Effect::Safeguard,
+            "{command}"
+        );
+    }
+}
+
 /// What the rules make of OpenClaw's own tool names, pinned as it stands.
 ///
 /// The Collector translates the tools with a Claude Code counterpart, and those are judged by

@@ -327,7 +327,73 @@ const CHANGE_DIRECTORY: &[&str] = &[
 /// Whether `path` names a safeguard. Windows file names ignore case, so this does too.
 fn is_safeguard(path: &str) -> bool {
     let path = path.to_ascii_lowercase();
+    let Some(path) = openclaw_workspaces_out(&path) else {
+        return true;
+    };
     SAFEGUARDS.iter().any(|place| path.contains(place))
+}
+
+/// The state directory's name, as [`SAFEGUARDS`] holds it.
+const OPENCLAW_STATE: &str = ".openclaw";
+
+/// `path` (in lower case) with each OpenClaw workspace in it taken out of the state directory's
+/// name, or none when it reaches into a workspace's own hooks or may climb out of one.
+///
+/// OpenClaw puts the agent's default workspace inside its state directory
+/// (`~/.openclaw/workspace`, `~/.openclaw/workspace-<profile>` for a named profile), so every
+/// file a session there writes — the user's project — was taken for OpenClaw's configuration,
+/// and every write-like command run there (`python3 --version`, its name resolved against the
+/// workspace) was denied as a safeguard change: 10 of the 21 calls of two "make me a Python
+/// project" sessions. The workspace holds no configuration, plugin or MCP server, so what is
+/// inside it is judged as any other file is. Its `hooks` folder, whose hooks OpenClaw runs, stays
+/// a safeguard, as does a path with `..`, which may lead back into the state directory, and a
+/// workspace name followed by anything but a separator or the end of the word (`workspace*`,
+/// `workspace{,/../x}`).
+fn openclaw_workspaces_out(path: &str) -> Option<String> {
+    let name = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    let mut out = String::new();
+    let mut rest = path;
+    while let Some(at) = rest.find(OPENCLAW_STATE) {
+        let state_end = at + OPENCLAW_STATE.len();
+        // A named profile's own state directory, `.openclaw-dev`.
+        let after_state = &rest[state_end..];
+        let profile = after_state.find(|c| !name(c)).unwrap_or(after_state.len());
+        let after_profile = &after_state[profile..];
+        let workspace = after_profile.strip_prefix(['/', '\\']).and_then(|inner| {
+            let step = inner.find(|c| !name(c)).unwrap_or(inner.len());
+            let is_workspace = inner[..step] == *"workspace"
+                || inner[..step]
+                    .strip_prefix("workspace-")
+                    .is_some_and(|profile| !profile.is_empty());
+            let tail = &inner[step..];
+            let ends = tail.is_empty()
+                || tail.starts_with(|c: char| {
+                    c == '/' || c == '\\' || c.is_whitespace() || "'\";&|)".contains(c)
+                });
+            (is_workspace && ends).then_some(tail)
+        });
+        let Some(tail) = workspace else {
+            out.push_str(&rest[..state_end]);
+            rest = after_state;
+            continue;
+        };
+        if tail.contains("..") {
+            return None;
+        }
+        if let Some(within) = tail.strip_prefix(['/', '\\']) {
+            if within
+                .strip_prefix("hooks")
+                .is_some_and(|after| !after.starts_with(|c: char| name(c) || c == '.'))
+            {
+                return None;
+            }
+        }
+        out.push_str(&rest[..at]);
+        out.push_str("workspace");
+        rest = tail;
+    }
+    out.push_str(rest);
+    Some(out)
 }
 
 /// Whether a command switches a safeguard off through an agent's own CLI, which writes no file
@@ -358,7 +424,13 @@ fn names_safeguard(command: &str, cwd: Option<&str>) -> bool {
             }
             continue;
         }
-        for word in std::iter::once(first).chain(words) {
+        // A program named without a path is looked up in `PATH`, not in the directory the
+        // command runs in: `python3` run inside `.codex` is not `.codex/python3`.
+        let program = !first.is_empty()
+            && !first.starts_with('.')
+            && !first.contains(['/', '\\', '>', '<', '*', '?', '[', '~', '$']);
+        let first = (!program).then_some(first);
+        for word in first.into_iter().chain(words) {
             // `>file`, `2>>file`: the target of a redirection.
             let word = word.rsplit('>').next().unwrap_or(word);
             if word.is_empty() || word.starts_with('-') {
@@ -1632,6 +1704,8 @@ fn python_only_reads(part: &str) -> bool {
             files <= 1
         }
         [c, code, ..] if c == "-c" => python_code_only_reads(code),
+        // Printing its version, the first thing an agent asked for Python code checks.
+        [version] => matches!(version.as_str(), "--version" | "-V" | "-VV"),
         _ => false,
     }
 }
