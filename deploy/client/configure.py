@@ -701,7 +701,16 @@ class OpenClawSetup(AgentSetup):
         return result.returncode == 0, (result.stdout + result.stderr).strip()
 
     def install(self, args, project, stamp, report):
+        # Asked before anything is written: without the CLI nothing can be installed, and files
+        # left in a state directory this made would read as an OpenClaw that is there (#262).
+        if not shutil.which("openclaw"):
+            where = (" OpenClaw's Windows app runs it inside WSL (OpenClawGateway): run this "
+                     "setup inside that distribution." if os.name == "nt" else "")
+            sys.exit(f"the openclaw command is not on PATH; nothing was changed.{where}")
+        home = openclaw_home()
         installed = self.folder()
+        state = home / "withhuman-state"
+        made = [path for path in (home, installed, state) if not path.exists()]
         if installed.exists() and installed.is_dir():
             report.append(f"{installed}: earlier WithHuman staging replaced")
         installed.mkdir(parents=True, exist_ok=True)
@@ -715,7 +724,6 @@ class OpenClawSetup(AgentSetup):
         # The bridge keeps its state in OpenClaw's state directory rather than beside itself:
         # OpenClaw builds a package of a plugin when it installs one, and what the Gateway loads
         # may be a copy, which state beside the file would follow and be lost with.
-        state = openclaw_home() / "withhuman-state"
         state.mkdir(parents=True, exist_ok=True)
         (state / ".gitignore").write_text("*\n", encoding="utf-8")
 
@@ -743,6 +751,11 @@ class OpenClawSetup(AgentSetup):
             if "Gateway listener" in output or "state owner" in output:
                 hint = (" Stop OpenClaw first: its Gateway owns the configuration and refuses a "
                         "change to it while it runs.")
+            if words[1] == "install":
+                # Nothing was installed: what this run made is taken out again (#262). Once the
+                # plugin is in, its staging and state stay with it.
+                for path in reversed(made):
+                    shutil.rmtree(path, ignore_errors=True)
             sys.exit(f"`openclaw {' '.join(words)}` failed: {last}{hint}")
         return installed, installed / self.hook
 
@@ -843,7 +856,9 @@ def load(path):
     if not path.exists():
         return {}
     try:
-        settings = json.loads(path.read_text(encoding="utf-8") or "{}")
+        # A BOM is read past (PowerShell 5's `Set-Content -Encoding utf8` writes one, and Claude
+        # Code reads such a file); `save` writes the file back without one (#257).
+        settings = json.loads(path.read_text(encoding="utf-8-sig") or "{}")
     except ValueError as error:
         sys.exit(f"{path} is not valid JSON ({error}); fix or move it, then run again")
     if not isinstance(settings, dict):
@@ -1252,6 +1267,9 @@ def setup_global(args, hook_source, key_path, key, stamp, report):
     else:
         id_path, value = client_id(args.team)
         hook = config_dir() / "hooks" / HOOK_NAME
+        # Read before anything is written: a settings file that cannot be read stops the setup
+        # with the hook and on-unreachable as they were, not half done (#257).
+        load(Path.home() / ".claude" / "settings.json")
     install_hook(hook_source, hook)
     # Quoted absolute paths run alike from bash, zsh, cmd and PowerShell.
     command = f'"{Path(sys.executable).as_posix()}" "{hook.as_posix()}" {args.server}/v1/hooks/PreToolUse'

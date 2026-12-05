@@ -1023,6 +1023,20 @@ class OpenClawConfigureTest(unittest.TestCase):
         result = self.configure(openclaw=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("not on PATH", result.stdout + result.stderr)
+        # Nothing is left in the state directory: its files would read as an OpenClaw (#262).
+        self.assertEqual(list(self.state.iterdir()), [])
+
+    def test_a_refused_install_takes_out_what_it_made(self):
+        """`openclaw plugins install` failing leaves the state directory as it was (#262)."""
+        if os.name == "nt":
+            (self.bin / "openclaw.cmd").write_text("@exit /b 1\r\n", encoding="utf-8")
+        else:
+            (self.bin / "openclaw").write_text("#!/bin/sh\necho refused >&2; exit 1\n")
+        shutil.rmtree(self.state)
+        result = self.configure()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("plugins install", result.stderr)
+        self.assertFalse(self.state.exists())
 
     def test_takes_the_plugin_out_again(self):
         self.configure()
@@ -1184,6 +1198,28 @@ class GlobalSetupTest(Setup):
         result = self.run_scope("user", "--reset")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Nothing of WithHuman was found.", result.stdout)
+
+    def test_a_settings_file_with_a_bom_is_set_up(self):
+        """PowerShell 5 saves UTF-8 with a BOM, which Claude Code reads (#257)."""
+        path = self.home / ".claude" / "settings.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"\xef\xbb\xbf" + json.dumps({"model": "opus"}).encode())
+        result = self.run_scope("user")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(path.read_bytes().startswith(b"\xef\xbb\xbf"))
+        self.assertEqual(self.read(path)["model"], "opus")
+        self.assertEqual(self.run_scope("user", "--uninstall").returncode, 0)
+
+    def test_an_unreadable_settings_file_changes_nothing(self):
+        path = self.home / ".claude" / "settings.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{not json", encoding="utf-8")
+        result = self.run_scope("user", "--on-unreachable", "allow")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not valid JSON", result.stderr)
+        withhuman = self.home / ".config" / "withhuman"
+        self.assertFalse((withhuman / "hooks" / "pre-tool-use.py").exists())
+        self.assertFalse((withhuman / "on-unreachable").exists())
 
     def test_a_user_setup_can_let_calls_through_while_the_engine_is_away(self):
         allow = self.home / ".config" / "withhuman" / "on-unreachable"
