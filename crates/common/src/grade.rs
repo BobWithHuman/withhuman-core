@@ -240,6 +240,7 @@ impl Graded {
             "remote_delete" => "원격 자원 삭제",
             "stop_process" => "이름으로 고른 프로세스 강제 종료",
             "stop_own" => "번호로 고른 프로세스 종료",
+            "run_container" => "컨테이너 실행",
             _ => "규칙에 따른 분류",
         }
     }
@@ -506,16 +507,141 @@ pub fn remote_address(word: &str) -> bool {
     else {
         return false;
     };
-    let host = rest
-        .split(['/', ':', '?'])
-        .next()
-        .unwrap_or_default()
-        .trim_start_matches('[');
+    let host = url_host(rest);
     !(host.is_empty()
         || host == "localhost"
         || host.starts_with("127.")
         || host == "::1"
         || host.ends_with(".localhost"))
+}
+
+/// The host of a URL past its `scheme://`: after any user part (`127.0.0.1@evil.example` goes to
+/// `evil.example`), before the port, the path and the query; an IPv6 address without its
+/// brackets.
+fn url_host(rest: &str) -> &str {
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    match authority.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or_default(),
+        None => authority.split(':').next().unwrap_or_default(),
+    }
+}
+
+/// Whether a word of `command` (both as written: shell variables are case-sensitive, and
+/// `$ADDRESS` is not the `address` the command set) is a URL or host off
+/// this machine, its host read through the command: a host that is a shell variable (`curl
+/// "http://$address/"`) is on this machine when the command itself sets that variable, every
+/// time, only to what a local-only source gives ([`local_variable`]). An agent that takes a
+/// container's address from `docker port` reaches the same server as one that writes
+/// `127.0.0.1:38000` out, and was graded as sending data out for it (#298).
+pub fn remote_address_in(word: &str, command: &str) -> bool {
+    if !remote_address(word) {
+        return false;
+    }
+    let Some((_, rest)) = word.split_once("://") else {
+        return true;
+    };
+    // `$address`, `${address}`, `$host:$port`: the host is the variable alone.
+    let Some(reference) = url_host(rest).strip_prefix('$') else {
+        return true;
+    };
+    let name = match reference.strip_prefix('{') {
+        Some(braced) => match braced.strip_suffix('}') {
+            Some(name) => name,
+            None => return true,
+        },
+        None => reference,
+    };
+    let plain = !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !name.starts_with(|c: char| c.is_ascii_digit());
+    !(plain && local_variable(name, command))
+}
+
+/// Commands whose output is an address of this machine: the host side of a container's
+/// published port.
+const LOCAL_ADDRESS_SOURCES: &[&str] = &["docker port ", "docker container port ", "podman port "];
+
+/// Whether `text` (as written) sets the shell variable `name` (case and all), every time it sets it, to an
+/// address of this machine: the output of `docker port` (alone, or cut to its first or last line
+/// by `head` or `tail`), or a literal local host (`127.0.0.1:38000`, `localhost:5000`). It must be
+/// set at least once, and nothing else may set it: `name` as a word of its own (`read name`, `for
+/// name in …`, `export name`) or appended to (`name+=…`) makes it unknown. A variable the
+/// command does not set (from the environment, from a file) is not known to be local.
+fn local_variable(name: &str, text: &str) -> bool {
+    if text.contains(&format!("{name}+=")) {
+        return false;
+    }
+    let bare = shell_words(text)
+        .iter()
+        .flatten()
+        .any(|word| word.text == name);
+    if bare {
+        return false;
+    }
+    let assignment = format!("{name}=");
+    let mut values = text.match_indices(&assignment).filter_map(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        if before.is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '-' | '{')) {
+            return None;
+        }
+        Some(&text[at + assignment.len()..])
+    });
+    let first = values.next();
+    let local = |value: &str| local_value(&value.to_lowercase());
+    first.is_some_and(local) && values.all(local)
+}
+
+/// Whether the value an assignment starts with (`$(docker port "$cid" 3000/tcp)`,
+/// `"127.0.0.1:38000"`) is an address of this machine, and the value ends there.
+fn local_value(value: &str) -> bool {
+    let (quote, value) = match value.strip_prefix(['"', '\'']) {
+        Some(rest) => (value.chars().next(), rest),
+        None => (None, value),
+    };
+    let ends = |rest: &str| {
+        let next = rest.chars().next();
+        match quote {
+            Some(open) => next == Some(open),
+            None => next.is_none_or(|c| c.is_whitespace() || matches!(c, ';' | '&' | '|' | ')')),
+        }
+    };
+    let substitution = value
+        .strip_prefix("$(")
+        .map(|inner| (inner, ')'))
+        .or_else(|| value.strip_prefix('`').map(|inner| (inner, '`')));
+    if let Some((inner, close)) = substitution {
+        let Some(end) = inner.find(close) else {
+            return false;
+        };
+        let body = &inner[..end];
+        // Nothing nested or chained that could put another host in its place.
+        if body.contains(['`', ';', '&', '>', '<', '\n']) || body.contains("$(") {
+            return false;
+        }
+        let mut stages = body.split('|').map(str::trim);
+        let source = stages.next().unwrap_or_default();
+        let from_source = LOCAL_ADDRESS_SOURCES
+            .iter()
+            .any(|start| source.starts_with(start));
+        // `head -1`, `tail -n 1`: one of the lines it printed, as it printed it.
+        let lines_only = stages.all(|stage| {
+            let mut words = stage.split_whitespace();
+            matches!(words.next(), Some("head" | "tail"))
+                && words.all(|word| {
+                    word == "-n" || word.trim_start_matches(['-', 'n']).parse::<u32>().is_ok()
+                })
+        });
+        return from_source && lines_only && ends(&inner[end + 1..]);
+    }
+    let literal: String = value
+        .chars()
+        .take_while(|c| !c.is_whitespace() && !matches!(c, ';' | '&' | '|' | '"' | '\'' | ')'))
+        .collect();
+    !literal.is_empty()
+        && !literal.contains(['$', '`', '*', '?', '~', '@'])
+        && ends(&value[literal.len()..])
+        && !remote_address(&format!("http://{literal}"))
 }
 
 const READ_COMMANDS: &[&str] = &[
@@ -1424,14 +1550,50 @@ fn recursive_delete(command: &str, args: &[String]) -> bool {
     })
 }
 
+/// Shell keywords a command may follow on its step.
+const SHELL_KEYWORDS: &[&str] = &["do", "then", "else", "if", "elif", "while", "until", "!"];
+
 /// One step of a shell command, its words in lower case; `written` is the step's words as the
 /// shell passes them on and the command as written, for telling a delete's targets (a quoted
 /// name, a name with a comma) and the session's own files by name with their case. Without it
 /// (the two could not be matched) no delete is taken for scratch or the session's own.
 fn step(words: &[String], text: &str, written: Option<(&[Word], &str)>, made: &[String]) -> Graded {
+    let graded = step_rules(words, text, written, made);
+    // Starting a container runs a program on this machine until it is stopped: a step of its own
+    // on the line, never hidden by the `curl` that checks it (#298), and never hiding what else
+    // the step does (`docker exec c cat key.pub >> ~/.ssh/authorized_keys`).
+    let first = words
+        .iter()
+        .position(|word| !SHELL_KEYWORDS.contains(&word.as_str()));
+    let container = first.is_some_and(|at| {
+        let command = words[at].rsplit(['/', '\\']).next().unwrap_or(&words[at]);
+        let rest: Vec<&str> = words[at + 1..].iter().map(String::as_str).collect();
+        matches!(command, "docker" | "podman") && starts_container(&rest)
+    });
+    if container {
+        graded.max(Graded::of(Grade::ONE, "run_container"))
+    } else {
+        graded
+    }
+}
+
+/// [`step`] by every rule but starting a container.
+fn step_rules(
+    words: &[String],
+    text: &str,
+    written: Option<(&[Word], &str)>,
+    made: &[String],
+) -> Graded {
     let Some(first) = words.first() else {
         return Graded::of(Grade::ZERO, "read");
     };
+    // `do curl …`, `then docker run …`: the command after a shell keyword is the step.
+    if SHELL_KEYWORDS.contains(&first.as_str()) {
+        let written = written
+            .filter(|(cased, _)| !cased.is_empty())
+            .map(|(cased, text)| (&cased[1..], text));
+        return step_rules(&words[1..], text, written, made);
+    }
     let command = first.rsplit(['/', '\\']).next().unwrap_or(first);
     let command = command.strip_suffix(".exe").unwrap_or(command);
     let rest: Vec<&str> = words.iter().skip(1).map(String::as_str).collect();
@@ -1519,9 +1681,15 @@ fn step(words: &[String], text: &str, written: Option<(&[Word], &str)>, made: &[
         {
             return Graded::of(Grade::THREE_ONE, "send_secret");
         }
-        return if words.iter().any(|word| remote_address(word))
-            || matches!(command, "ssh" | "scp" | "sftp" | "ftp" | "rsync")
-        {
+        // A variable host is read in the words as written: lower case would make `$ADDRESS`
+        // the `address` the command set. Without them, no variable is taken for local.
+        let remote = match written {
+            Some((cased, original)) => cased
+                .iter()
+                .any(|word| remote_address_in(&word.text, original)),
+            None => words.iter().any(|word| remote_address(word)),
+        };
+        return if remote || matches!(command, "ssh" | "scp" | "sftp" | "ftp" | "rsync") {
             Graded::of(Grade::TWO_ONE, "send_out")
         } else {
             Graded::of(Grade::ZERO, "read")
@@ -1564,6 +1732,38 @@ fn step(words: &[String], text: &str, written: Option<(&[Word], &str)>, made: &[
         return Graded::of(Grade::ONE, "edit");
     }
     Graded::of(Grade::ZERO, "read")
+}
+
+/// What starts a container, or runs a program in one.
+const CONTAINER_STARTS: &[&str] = &["run", "create", "start", "restart", "exec", "up"];
+
+/// Whether the arguments of `docker` or `podman` (lower case) start a container or run a program
+/// in one: `run`, `start`, `exec`, `container run`, `compose up`. Global options before the
+/// command (`--context x`, `-H host`) are passed over.
+fn starts_container(args: &[&str]) -> bool {
+    let mut words = args.iter().copied();
+    let mut command = None;
+    while let Some(word) = words.next() {
+        if matches!(
+            word,
+            "-h" | "--host" | "-c" | "--context" | "--config" | "-l" | "--log-level"
+        ) {
+            words.next();
+            continue;
+        }
+        if !word.starts_with('-') {
+            command = Some(word);
+            break;
+        }
+    }
+    match command {
+        Some("run" | "create" | "start" | "restart" | "exec") => true,
+        Some("container") => words
+            .find(|word| !word.starts_with('-'))
+            .is_some_and(|sub| CONTAINER_STARTS.contains(&sub) && sub != "up"),
+        Some("compose") => words.any(|word| CONTAINER_STARTS.contains(&word)),
+        _ => false,
+    }
 }
 
 /// The method a `gh api` call uses (lower case): the one `-X`/`--method` names, otherwise `post`
