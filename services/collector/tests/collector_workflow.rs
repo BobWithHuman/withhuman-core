@@ -626,6 +626,22 @@ async fn a_plan_or_status_call_neither_waits_for_the_intent_nor_uses_up_the_ask(
     .await;
     let (_, status) = send(pre_tool_request("TodoWrite", "t1")).await;
     assert_eq!(status, Value::Null);
+    // An MCP tool is asked as any other, whatever its name (review of #311).
+    send(json_request(
+        "/v1/hooks/UserPromptSubmit",
+        json!({"session_id":"s2","prompt":"계획 세워 줘"}),
+    ))
+    .await;
+    let (_, mcp) = send(json_request(
+        "/v1/hooks/PreToolUse",
+        json!({"session_id":"s2","tool_name":"mcp__ccd_turn__update_plan","tool_input":{},
+               "tool_use_id":"m1"}),
+    ))
+    .await;
+    assert_eq!(
+        mcp["hookSpecificOutput"]["permissionDecisionReason"],
+        withhuman_collector::INTENT_REQUIRED
+    );
     let (_, asked) = send(pre_tool_request("Read", "t2")).await;
     assert_eq!(
         asked["hookSpecificOutput"]["permissionDecisionReason"],
