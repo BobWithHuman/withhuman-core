@@ -235,3 +235,40 @@ fn reads_web_search_results() {
         )
     );
 }
+
+#[test]
+fn reads_the_users_answers_to_a_question() {
+    let response = json!({
+        "questions": [{
+            "question": "Upload the new design to the same link?",
+            "header": "Publish",
+            "multiSelect": false,
+            "options": [
+                {"label": "Same link", "description": "Keeps the earlier version."},
+                {"label": "File only", "description": "Does not upload."}
+            ]
+        }],
+        "answers": {"Upload the new design to the same link?": "Same link"},
+        "annotations": {}
+    });
+
+    assert_eq!(
+        tool_output(&response).as_deref(),
+        Some("Upload the new design to the same link?\n→ Same link")
+    );
+    assert_eq!(tool_output(&json!({"questions": [], "answers": {}})), None);
+}
+
+#[test]
+fn masks_an_answer_given_as_a_secret() {
+    let response = json!({
+        "questions": [],
+        "answers": {"password": "hunter2hunter", "Which region?": "Seoul"},
+        "annotations": {}
+    });
+
+    let text = tool_output(&response).unwrap();
+    assert!(!text.contains("hunter2hunter"), "{text}");
+    assert!(text.contains("password\n→ hunt…nter"), "{text}");
+    assert!(text.contains("Which region?\n→ Seoul"), "{text}");
+}

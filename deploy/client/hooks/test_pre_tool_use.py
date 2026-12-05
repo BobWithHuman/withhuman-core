@@ -258,6 +258,48 @@ class PreToolUseHookTest(unittest.TestCase):
         output = json.loads(result.stdout)["hookSpecificOutput"]
         self.assertEqual(output["permissionDecision"], "deny")
 
+    def test_an_engine_last_heard_in_shadow_blocks_nothing_when_unreachable(self):
+        # The engine names its mode on an answer; the hook keeps it for the engine's address.
+        home = tempfile.mkdtemp()
+        Collector.headers_out = {"x-withhuman-mode": "shadow"}
+        self.assertEqual(self.run_hook(self.bash("ls"), home=home).stdout, b"")
+        modes_path = os.path.join(home, ".config", "withhuman", "engine-mode.json")
+        with open(modes_path, encoding="utf-8") as file:
+            modes = json.load(file)
+        self.assertEqual(modes, {self.url.rsplit("/v1/hooks/", 1)[0]: "shadow"})
+        # The same engine, now unreachable, in shadow: the call runs.
+        unreachable = "http://127.0.0.1:9/v1/hooks/PreToolUse"
+        modes["http://127.0.0.1:9"] = "shadow"
+        with open(modes_path, "w", encoding="utf-8") as file:
+            json.dump(modes, file)
+        result = self.run_hook(self.bash("ls"), url=unreachable, home=home)
+        self.assertEqual((result.returncode, result.stdout), (0, b""), result.stderr)
+        self.assertIn(b"does not enforce", result.stderr)
+        # In enforce it is denied as before.
+        modes["http://127.0.0.1:9"] = "enforce"
+        with open(modes_path, "w", encoding="utf-8") as file:
+            json.dump(modes, file)
+        result = self.run_hook(self.bash("ls"), url=unreachable, home=home)
+        self.assertEqual(json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"],
+                         "deny")
+
+    def test_the_administrators_managed_hook_does_not_read_the_users_mode_file(self):
+        # The file is the user's: a `shadow` written there must not let the device's hook
+        # through when the engine cannot be reached.
+        spec = importlib.util.spec_from_file_location("hook", HOOK)
+        hook = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hook)
+        home = tempfile.mkdtemp()
+        os.makedirs(os.path.join(home, ".config", "withhuman"))
+        with open(os.path.join(home, ".config", "withhuman", "engine-mode.json"), "w") as file:
+            json.dump({"http://127.0.0.1:9": "shadow"}, file)
+        with unittest.mock.patch.dict(os.environ, {"HOME": home, "USERPROFILE": home}), \
+                unittest.mock.patch.object(sys, "argv",
+                                           ["hook", "http://127.0.0.1:9/v1/hooks/PreToolUse"]):
+            self.assertTrue(hook.engine_observes())
+            hook.__file__ = "/Library/Application Support/WithHuman/hooks/pre-tool-use.py"
+            self.assertFalse(hook.engine_observes())
+
     def user_setup(self, marker=b"allow\n"):
         """A user setup in a home of its own: the hook in ~/.config/withhuman/hooks and
         `on-unreachable` beside that folder. The home and the hook."""

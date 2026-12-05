@@ -17,6 +17,7 @@ import shutil
 import threading
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -52,6 +53,8 @@ class Collector(http.server.BaseHTTPRequestHandler):
     statuses = {}
     delay = 0.0
     health = (200, {"status": "ok", "service": "collector"})
+    # The engine's enforcement mode, named on every answer when set.
+    mode = None
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
@@ -65,6 +68,8 @@ class Collector(http.server.BaseHTTPRequestHandler):
             status = status.pop(0) if len(status) > 1 else status[0]
         try:
             self.send_response(status)
+            if Collector.mode:
+                self.send_header("x-withhuman-mode", Collector.mode)
             self.end_headers()
             self.wfile.write(encoded)
         except OSError:
@@ -100,6 +105,7 @@ class CollectorCase(unittest.TestCase):
         Collector.statuses = {}
         Collector.delay = 0.0
         Collector.health = (200, {"status": "ok", "service": "collector"})
+        Collector.mode = None
         self.folder = Path(tempfile.mkdtemp()).resolve()
         self.state = self.folder / "withhuman-state"
         self.hook = self.folder / "withhuman-demo.py"
@@ -114,7 +120,8 @@ class CollectorCase(unittest.TestCase):
         result = subprocess.run(
             [sys.executable, str(self.hook), url or self.url, event],
             input=json.dumps(payload).encode(), capture_output=True, timeout=30,
-            env={**os.environ, "WITHHUMAN_CLIENT_ID": "lab/device-1", **env})
+            env={**os.environ, "WITHHUMAN_CLIENT_ID": "lab/device-1",
+                 "HOME": str(self.folder / "home"), "WITHHUMAN_MODE": "", **env})
         out = json.loads(result.stdout) if result.stdout.strip() else None
         return result.returncode, out, result.stderr.decode(errors="replace")
 
@@ -186,6 +193,66 @@ class BridgeTest(CollectorCase):
     def test_lets_failures_through_in_observe_mode(self):
         Collector.status = 500
         self.assertEqual(self.hook_run("PreToolUse", WITHHUMAN_MODE="observe")[:2], (0, None))
+
+    def test_lets_failures_through_in_shadow_mode_by_its_name_too(self):
+        Collector.status = 500
+        self.assertEqual(self.hook_run("PreToolUse", WITHHUMAN_MODE="shadow")[:2], (0, None))
+
+    # ---- the engine's own mode ----
+
+    def audit_rows(self):
+        return [json.loads(line) for line in
+                (self.state / "audit.jsonl").read_text(encoding="utf-8").splitlines()]
+
+    def test_a_failure_blocks_nothing_while_the_engine_names_shadow(self):
+        # The engine answers, in shadow, but the answer is an error: the call runs, and the
+        # audit log says enforce would have blocked it there.
+        Collector.mode = "shadow"
+        Collector.status = 500
+        code, out, stderr = self.hook_run("PreToolUse")
+        self.assertEqual((code, out), (0, None))
+        self.assertIn("does not enforce", stderr)
+        row = self.audit_rows()[-1]
+        self.assertEqual((row["decision"], row["source"], row.get("would_block")),
+                         ("allow", "bridge_error", True))
+
+    def test_the_last_mode_the_engine_named_holds_when_it_names_none(self):
+        Collector.mode = "shadow"
+        self.assertEqual(self.hook_run("PreToolUse")[:2], (0, None))
+        kept = json.loads((self.folder / "home" / ".config" / "withhuman" /
+                           "engine-mode.json").read_text(encoding="utf-8"))
+        self.assertEqual(kept, {self.url: "shadow"})
+        # Then the engine fails without naming a mode (a proxy in front of it, say).
+        Collector.mode = None
+        Collector.status = 502
+        self.assertEqual(self.hook_run("PreToolUse")[:2], (0, None))
+
+    def test_an_engine_that_enforces_still_gets_a_deny_on_failure(self):
+        Collector.mode = "enforce"
+        Collector.status = 500
+        _, out, _ = self.hook_run("PreToolUse")
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+        # And the mode an engine named is its own: another engine's shadow does not carry over.
+        modes = self.folder / "home" / ".config" / "withhuman" / "engine-mode.json"
+        modes.write_text(json.dumps({"http://127.0.0.1:9": "shadow", self.url: "enforce"}),
+                         encoding="utf-8")
+        Collector.mode = None
+        _, out, _ = self.hook_run("PreToolUse")
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_an_explicit_mode_outranks_the_engines(self):
+        Collector.mode = "shadow"
+        Collector.status = 500
+        _, out, _ = self.hook_run("PreToolUse", WITHHUMAN_MODE="enforce")
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_an_unreachable_engine_last_heard_in_shadow_blocks_nothing(self):
+        url = "http://127.0.0.1:9"
+        modes = self.folder / "home" / ".config" / "withhuman" / "engine-mode.json"
+        modes.parent.mkdir(parents=True)
+        modes.write_text(json.dumps({url: "shadow"}), encoding="utf-8")
+        self.assertEqual(self.hook_run("PreToolUse", url=url)[:2], (0, None))
+        self.assertTrue(self.audit_rows()[-1]["would_block"])
 
     def test_a_paused_device_lets_every_call_through_without_asking(self):
         Collector.status = 500
@@ -307,6 +374,44 @@ class OutboxTest(CollectorCase):
         self.assertEqual([path.rsplit("/", 1)[-1] for path, _, _ in Collector.received],
                          ["SessionStart", "SessionStart", "PreToolUse"])
 
+    def test_an_event_the_collector_will_not_take_is_dropped_not_the_session(self):
+        # A tool result too large to take (413) is left out: the next call of the session is
+        # judged, and the rejected event is not sent again.
+        Collector.statuses["PostToolUse"] = 413
+        self.assertEqual(self.hook_run("PostToolUse")[:2], (0, None))
+        self.decision("deny", "judged")
+        code, out, _ = self.hook_run("PreToolUse")
+        self.assertEqual(code, 0)
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecisionReason"], "judged")
+        self.assertEqual([path.rsplit("/", 1)[-1] for path, _, _ in Collector.received],
+                         ["PostToolUse", "PreToolUse"])
+
+    def test_a_rejected_call_is_a_failure_of_that_call_alone(self):
+        Collector.statuses["PreToolUse"] = [400, 200]
+        _, out, _ = self.hook_run("PreToolUse")
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecisionReason"], BLOCKED)
+        self.assertEqual(self.hook_run("PreToolUse")[:2], (0, None))
+        self.assertEqual(len(Collector.received), 2)
+
+    def test_an_image_a_tool_returned_is_sent_as_its_kind_and_size(self):
+        image = "data:image/png;base64," + "A" * (3 * 1024 * 1024)
+        text = "x" * (300 * 1024)
+        self.hook_run("PostToolUse", {"tool_response": [
+            {"type": "input_image", "image_url": image}, {"type": "text", "text": text}]})
+        sent = Collector.received[0][2]["tool_response"]
+        self.assertEqual(sent[0]["image_url"],
+                         f"data:image/png;base64,<{len(image)} characters left out by WithHuman>")
+        self.assertTrue(sent[1]["text"].startswith("x" * 1000))
+        self.assertLess(len(sent[1]["text"]), 260 * 1024)
+
+    def test_the_call_being_judged_is_sent_whole(self):
+        # A Write whose content is past the engine's size check goes as it is: cut, it would
+        # slip under the check that sends an outsized write to the user.
+        content = "data:image/png;base64," + "A" * (300 * 1024)
+        self.hook_run("PreToolUse", {"tool_name": "Write",
+                                     "tool_input": {"file_path": "a.png", "content": content}})
+        self.assertEqual(Collector.received[0][2]["tool_input"]["content"], content)
+
     def test_a_conflict_ends_the_session_and_says_to_start_a_new_one(self):
         Collector.statuses["PreToolUse"] = 409
         for _ in range(2):
@@ -316,6 +421,46 @@ class OutboxTest(CollectorCase):
             self.assertIn("start a new Demo session", reason)
         # The second run did not send anything: the session is over.
         self.assertEqual(len(Collector.received), 1)
+
+
+class ModeFileTest(unittest.TestCase):
+    """The engine modes the bridges and the Claude Code hook keep in one file."""
+
+    def setUp(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import withhuman_bridge
+        self.bridge = withhuman_bridge
+        self.home = tempfile.mkdtemp()
+        patcher = unittest.mock.patch.dict(os.environ, {"HOME": self.home, "USERPROFILE": self.home})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.path = self.bridge.mode_file()
+        os.makedirs(os.path.dirname(self.path))
+
+    def test_a_writer_holding_an_older_copy_does_not_put_another_engines_mode_back(self):
+        # B starts while A is in shadow; A's engine turns to enforce before B writes. B's write
+        # reads the file again under the lock, so A stays in enforce.
+        with open(self.path, "w", encoding="utf-8") as file:
+            json.dump({"http://a": "shadow"}, file)
+        open(self.path + ".lock", "w").close()
+        writer = threading.Thread(target=self.bridge.remember_mode, args=("http://b", "enforce"))
+        writer.start()
+        time.sleep(0.1)
+        with open(self.path, "w", encoding="utf-8") as file:
+            json.dump({"http://a": "enforce"}, file)
+        os.remove(self.path + ".lock")
+        writer.join()
+        with open(self.path, encoding="utf-8") as file:
+            self.assertEqual(json.load(file), {"http://a": "enforce", "http://b": "enforce"})
+        self.assertFalse(os.path.exists(self.path + ".lock"))
+
+    def test_a_lock_left_behind_is_taken_over(self):
+        lock = self.path + ".lock"
+        open(lock, "w").close()
+        old = time.time() - 60
+        os.utime(lock, (old, old))
+        self.bridge.remember_mode("http://a", "shadow")
+        self.assertEqual(self.bridge.remembered_mode("http://a"), "shadow")
 
 
 class StateTest(unittest.TestCase):
