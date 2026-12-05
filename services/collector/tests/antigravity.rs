@@ -180,6 +180,21 @@ async fn an_mcp_call_is_named_by_the_server_and_tool_it_carries() {
     );
 }
 
+/// G: updating the agent's own plan is Claude Code's `TodoWrite`, graded as bookkeeping that
+/// changes nothing. Under its own name the word "update" graded it an action on a service
+/// (2-1): 22 such calls were judged in the ten sessions of #299.
+#[tokio::test]
+async fn a_plan_update_is_judged_as_the_agents_own_bookkeeping() {
+    let steps = json!({"Steps": [{"Title": "Write expense.py", "Status": "done"}]});
+    let (name, input) = translated_call(tool_call("update_steps", steps.clone()), None).await;
+    assert_eq!((name.as_str(), &input), ("TodoWrite", &steps));
+    let graded = withhuman_common::grade::grade(&name, &input).expect("graded by the rules");
+    assert_eq!((graded.grade.level(), graded.reason), (0, "read"));
+    // Under its own name it was an action.
+    let untranslated = withhuman_common::grade::grade("update_steps", &steps).unwrap();
+    assert_eq!(untranslated.reason, "acts");
+}
+
 /// G: a tool this adapter has no translation for still reaches the engine, under its own name
 /// and marked as untranslated — judged, never silently dropped, and never judged by the rules
 /// of a tool it was guessed to be.
