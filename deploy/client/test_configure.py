@@ -1331,6 +1331,33 @@ class UserScopeTest(unittest.TestCase):
                     del os.environ[variable]
         self.assertFalse((self.home / ".codex").exists())
 
+    def test_reset_takes_the_user_setups_out_and_keeps_other_hooks(self):
+        codex = self.home / ".codex" / "hooks.json"
+        cursor = self.home / ".cursor" / "hooks.json"
+        codex.parent.mkdir()
+        codex.write_text(json.dumps({"hooks": {"PreToolUse": [{"hooks": [OTHER]}]}}))
+        cursor.parent.mkdir()
+        cursor.write_text(json.dumps({"version": 1, "hooks": {"preToolUse": [OTHER]}}))
+        for agent in ("codex", "cursor"):
+            result = self.configure(agent, "--scope", "user")
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.home / ".codex" / "hooks" / "withhuman-hook.py").is_file())
+        self.assertTrue((self.home / ".cursor" / "hooks" / "withhuman-hook.py").is_file())
+        env = {**os.environ, "HOME": str(self.home), "USERPROFILE": str(self.home)}
+        for name in ("WITHHUMAN_SERVER", "SUDO_USER", "CODEX_HOME"):
+            env.pop(name, None)
+        result = subprocess.run([sys.executable, str(CONFIGURE), "--reset"],
+                                capture_output=True, text=True, env=env, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(codex.read_text()),
+                         {"hooks": {"PreToolUse": [{"hooks": [OTHER]}]}})
+        self.assertEqual(json.loads(cursor.read_text()),
+                         {"version": 1, "hooks": {"preToolUse": [OTHER]}})
+        self.assertFalse((self.home / ".codex" / "hooks").exists())
+        self.assertFalse((self.home / ".cursor" / "hooks").exists())
+        self.assertTrue(list((self.home / ".codex").glob("hooks.json.bak-*")))
+        self.assertTrue(list((self.home / ".cursor").glob("hooks.json.bak-*")))
+
     def test_taking_it_out_again(self):
         self.assertEqual(self.configure("codex", "--scope", "user").returncode, 0)
         result = self.configure("codex", "--scope", "user", "--uninstall")

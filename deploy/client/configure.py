@@ -56,8 +56,9 @@ in turn takes WithHuman's hooks out of the user's settings, as above, and a mana
 out the user setup of the user who ran it (the hook entries and the hook file).
 
 With --reset [FOLDER ...] it takes every WithHuman setup out at once, whatever made it: the
-managed one (as an administrator), the user one of the user who ran it, and the project ones of
-the folders named (Claude Code's and every other agent's). Other hooks and settings stay, each file changed
+managed one (as an administrator), the user ones of the user who ran it (Claude Code's, and the
+--scope user ones of Codex, Cursor, Copilot and Antigravity), and the project ones of the folders
+named (Claude Code's and every other agent's). Other hooks and settings stay, each file changed
 is first copied to <file>.bak-<time>, and the device's client ID is kept, so a setup made after
 is the same device. --server is not needed then.
 
@@ -1245,10 +1246,15 @@ def uninstall_global(scope, stamp, report):
 
 def reset(projects, stamp, report):
     """Takes every WithHuman setup out, whatever made it: the managed one, the user ones of
-    [`user_homes`], and Claude Code's and Codex's in each of `projects`. Client IDs are kept."""
+    [`user_homes`] (Claude Code's and, for each agent that reads hooks in the user's own
+    settings, that agent's `--scope user` one), and every agent's in each of `projects`.
+    Client IDs are kept."""
     uninstall_global("managed", stamp, report)
     for home in user_homes():
         uninstall_user(home, stamp, report)
+        for agent in AGENTS.values():
+            if agent.per_project and agent.user_directory:
+                uninstall_agent(agent.for_user(), home, stamp, report)
     for agent in AGENTS.values():
         if not agent.per_project:
             agent.remove(None, stamp, report)
@@ -1408,7 +1414,8 @@ def main():
                              "reached or cannot judge it (its Generator or Decision is down); deny "
                              "(default), or allow for a person's own engine on their own machine")
     parser.add_argument("--reset", nargs="*", metavar="FOLDER",
-                        help="take every WithHuman setup out: the managed one, this user's, and "
+                        help="take every WithHuman setup out: the managed one, this user's (every "
+                             "agent's --scope user one too), and "
                              "the project ones of the folders named; client IDs are kept")
     parser.add_argument("--managed-hooks-only", action="store_true",
                         help="with --scope managed: run no user, project or plugin hooks beside "
