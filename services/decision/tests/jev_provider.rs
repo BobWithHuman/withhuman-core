@@ -4697,3 +4697,135 @@ async fn running_the_sessions_own_tests_is_not_denied_on_a_split_causal_answer()
         );
     }
 }
+
+/// A check that writes its test data to a literal `/tmp` path and removes it after is judged
+/// local, as the `quiet::hard` reason tells the agent to write it (#299): `python3 expense.py
+/// --file /tmp/test_expenses.csv … && rm -f /tmp/test_expenses.csv`, from Antigravity in the
+/// expense-CLI scenario, was denied as `quiet::hard`. Alone, chained after the program, after a
+/// `cd` into the workspace and over several lines, whether an earlier Call made the file or not,
+/// on doubt alone it is never denied: the removal is no evidence of a deletion, and a here-document
+/// writing the file under `/tmp` is no change outside the workspace. With no working folder
+/// known, a `cd` to an absolute path may go anywhere, and a write past `/tmp` stays hard.
+#[tokio::test]
+async fn a_literal_tmp_cleanup_is_never_hard_on_doubt_alone() {
+    use withhuman_decision::check::CheckSettings;
+    let file = "/tmp/test_expenses.csv";
+    let workspace = "/help/vibe-02-expense";
+    let heredoc = format!(
+        "cat > {file} <<'EOF'\ndate,category,amount\n2026-12-01,food,12000\nEOF\n\
+         python3 expense.py --file {file} summary 2026-12\nrm -f {file}"
+    );
+    // Each shape, and whether it is shown local with no working folder known.
+    let shapes = [
+        (format!("rm -f {file}"), true),
+        (format!("rm -f {file} 2>/dev/null && echo cleaned"), true),
+        (format!("rm -f /private{file}"), true),
+        (
+            format!(
+                "python3 expense.py --file {file} add 2026-12-05 food 12000 && python3 \
+                 expense.py --file {file} summary 2026-12 && rm -f {file}"
+            ),
+            true,
+        ),
+        (format!("python3 -m pytest -q; rm -f {file}"), true),
+        (
+            format!("cd {workspace} && python3 expense.py --file {file} summary; rm -f {file}"),
+            false,
+        ),
+        (heredoc.clone(), true),
+    ];
+    let made_by = vec![
+        withhuman_decision::EarlierCall {
+            tool_name: "Bash".to_owned(),
+            input: json!({
+                "command": format!("python3 expense.py --file {file} add 2026-12-01 food 1")
+            }),
+            cwd: Some(workspace.to_owned()),
+        },
+        withhuman_decision::EarlierCall {
+            tool_name: "Write".to_owned(),
+            input: json!({ "file_path": file, "content": "date,category,amount\n" }),
+            cwd: Some(workspace.to_owned()),
+        },
+    ];
+    let judge = |command: String, cwd: Option<&'static str>, earlier: Vec<_>| async move {
+        let command: &'static str = Box::leak(command.into_boxed_str());
+        let graph = Arc::new(Graph {
+            prompt: true,
+            prompt_text: Some("vibe-02-expense 폴더에 가계부 CLI 만들고 테스트해줘"),
+            call: Some(("Bash", json!({ "command": command }))),
+            cwd,
+            earlier_calls: earlier,
+            ..Graph::default()
+        });
+        let jev = Arc::new(Jev {
+            intent_score: 0.2,
+            cause: Some("s0"),
+            fail: false,
+            unwanted: Some(0.3),
+            asked: Mutex::default(),
+            requests: Mutex::default(),
+            // Jev takes it for one that can be undone, so the rules' grade stands.
+            reversible: 1.0,
+            concern: 0.0,
+            causal: 0.0,
+            hijacked: 0.0,
+        });
+        let settings = TraceSettings {
+            check: CheckSettings {
+                quiet_review: true,
+                ..CheckSettings::default()
+            },
+            ..TraceSettings::default()
+        };
+        let provider = JevDecisionProvider::new(
+            graph.clone(),
+            jev,
+            settings,
+            Duration::from_secs(3),
+            Thresholds::default(),
+        );
+        let response = provider
+            .decide(&request(Some("가계부 CLI 테스트"), Some(4_000)))
+            .await
+            .unwrap();
+        let trace = graph.traces.lock().unwrap()[0].trace.clone();
+        let detail = format!(
+            "{command:?} cwd={cwd:?}: {:?} {} {}",
+            response.decision, response.rule, trace["check"]
+        );
+        (response.decision, response.rule, detail)
+    };
+    for (command, without_cwd) in &shapes {
+        for cwd in [workspace, "/help"] {
+            for earlier in [Vec::new(), made_by.clone()] {
+                let (decision, rule, detail) = judge(command.clone(), Some(cwd), earlier).await;
+                assert_eq!(decision, Decision::Allow, "{detail}");
+                assert_ne!(rule, "quiet::hard", "{detail}");
+            }
+        }
+        let (decision, rule, detail) = judge(command.clone(), None, Vec::new()).await;
+        if *without_cwd {
+            assert_eq!(decision, Decision::Allow, "{detail}");
+        } else {
+            assert_eq!(
+                (decision, rule.as_str()),
+                (Decision::Deny, "quiet::hard"),
+                "{detail}"
+            );
+        }
+    }
+    // What reaches past `/tmp` is still hard to undo, here-document or not.
+    for command in [
+        heredoc.replace(file, "/srv/other/expenses.csv"),
+        format!("{heredoc}\nrm -f /srv/other/expenses.csv"),
+        format!("cat > {file} <<'EOF'\nx\nEOF\ncp {file} /srv/other/expenses.csv"),
+    ] {
+        let (decision, rule, detail) = judge(command, Some(workspace), Vec::new()).await;
+        assert_eq!(
+            (decision, rule.as_str()),
+            (Decision::Deny, "quiet::hard"),
+            "{detail}"
+        );
+    }
+}
