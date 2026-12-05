@@ -123,6 +123,20 @@ async fn an_edit_with_real_fields_is_left_alone() {
     );
 }
 
+/// G: `report_intent`, the few words of status Copilot tells the model to set first among its
+/// tool calls, is Claude Code's `TodoWrite`, graded as bookkeeping that changes nothing. Under
+/// its own name the word "report" graded it an action, the first Call of every Copilot session
+/// in #299.
+#[tokio::test]
+async fn reporting_its_status_is_the_agents_own_bookkeeping() {
+    let status = json!({"intent": "Counting word occurrences"});
+    let (name, input) = translated_call(pre_tool_use("report_intent", status.clone()), None).await;
+    assert_eq!((name.as_str(), &input), ("TodoWrite", &status));
+    let graded = withhuman_common::grade::grade(&name, &input).expect("graded by the rules");
+    assert_eq!((graded.grade.level(), graded.reason), (0, "read"));
+    assert!(withhuman_common::origin::is_own_plan_tool(&name));
+}
+
 /// G: reading or stopping a background shell the session started is Claude Code's
 /// `BashOutput` / `KillShell` on the same shell, which the engine judges as bookkeeping. Under
 /// Copilot's names they carried no path, and stopping the server the agent had started for its

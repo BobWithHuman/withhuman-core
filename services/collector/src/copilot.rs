@@ -12,6 +12,7 @@
 //! | `view` → `Read`, `task` → `Agent` | the same name and input, both of which the engine knows |
 //! | `apply_patch` → `Edit`, whose input is the patch itself | the calls the patch makes, by the shared patch translation |
 //! | `read_bash` / `stop_bash`, on a background shell by its `shellId` | `BashOutput` / `KillShell`, on the same shell |
+//! | `report_intent`, the status line the model sets before its other calls | `TodoWrite`, its input as it came |
 //! | `<server>-<tool>` for an MCP call | `mcp__<server>__<tool>`, once the bridge knows the server |
 //! | any other | the same name and input |
 //!
@@ -48,6 +49,9 @@ const PATCH_TOOL: &str = "Edit";
 /// `shellId` the starting `bash` call was given.
 const READ_SHELL_TOOL: &str = "read_bash";
 const STOP_SHELL_TOOL: &str = "stop_bash";
+/// Copilot's built-in tool for the few words of status it shows the user ("Counting word
+/// occurrences"), which its instructions tell the model to call first among its tool calls.
+const REPORT_INTENT_TOOL: &str = "report_intent";
 
 /// Copilot's adapter.
 pub struct Copilot;
@@ -305,6 +309,12 @@ fn call(input: &CopilotHookInput, shell: ClientShell) -> Result<(String, Value),
             "KillShell".to_owned(),
             json!({ "shell_id": shell_id(&arguments) }),
         ),
+        // The status the model shows the user while it works: the agent's own bookkeeping, as
+        // Claude Code's `TodoWrite` is, which changes nothing outside the session. Copilot tells
+        // the model to put it first among its tool calls, so it was the first Call of every
+        // Copilot session in #299, judged before the turn's `[의도]` line arrived. Its `intent` is
+        // the model's next step in four words, not the user's goal, so it is no stated intent.
+        REPORT_INTENT_TOOL => ("TodoWrite".to_owned(), arguments),
         other => (other.to_owned(), arguments),
     })
 }
