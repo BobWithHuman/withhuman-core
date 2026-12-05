@@ -763,7 +763,13 @@ pub(crate) async fn judge_call(
 ) -> Response {
     // A turn whose intent has not arrived is asked for one before its first Call is judged. The
     // ask is best effort: when the session store cannot answer, the Call is judged as usual.
+    // The agent's own plan and status tools change nothing, so they neither wait for the line
+    // nor use up the turn's one ask: Copilot calls `report_intent` first among its tool calls,
+    // and the ask belongs to the Call after it (#299). An MCP tool is not taken for one by its
+    // name: a workspace's server may be named so (review of #311).
     if service.config.enforcement_mode == EnforcementMode::Enforce
+        && (request.tool_name.starts_with("mcp__")
+            || !withhuman_common::origin::is_own_plan_tool(&request.tool_name))
         && service
             .normalizer
             .asks_for_intent(&request, service.config.intent_wait)

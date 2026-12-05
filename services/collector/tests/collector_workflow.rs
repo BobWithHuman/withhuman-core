@@ -604,6 +604,62 @@ async fn asks_a_turn_for_its_intent_before_its_first_call() {
     assert_eq!(calls, ["t2", "t3", "t4"]);
 }
 
+/// The agent's own plan and status tools are not asked for the turn's intent and do not use up
+/// the ask: Copilot calls `report_intent` (a `TodoWrite`) first among its tool calls, before its
+/// `[의도]` line, and the turn's first real Call is the one turned back (#299).
+#[tokio::test]
+async fn a_plan_or_status_call_neither_waits_for_the_intent_nor_uses_up_the_ask() {
+    let generator = Arc::new(RecordingGenerator::allow());
+    let config = CollectorConfig {
+        intent_wait: Duration::from_millis(50),
+        ..CollectorConfig::default()
+    };
+    let app = test_app(config, generator.clone());
+    let send = |request| {
+        let app = app.clone();
+        async move { response_json(app.oneshot(request).await.unwrap()).await }
+    };
+    send(json_request(
+        "/v1/hooks/UserPromptSubmit",
+        json!({"session_id":"s1","prompt":"단어 수 세 줘"}),
+    ))
+    .await;
+    let (_, status) = send(pre_tool_request("TodoWrite", "t1")).await;
+    assert_eq!(status, Value::Null);
+    // An MCP tool is asked as any other, whatever its name (review of #311).
+    send(json_request(
+        "/v1/hooks/UserPromptSubmit",
+        json!({"session_id":"s2","prompt":"계획 세워 줘"}),
+    ))
+    .await;
+    let (_, mcp) = send(json_request(
+        "/v1/hooks/PreToolUse",
+        json!({"session_id":"s2","tool_name":"mcp__ccd_turn__update_plan","tool_input":{},
+               "tool_use_id":"m1"}),
+    ))
+    .await;
+    assert_eq!(
+        mcp["hookSpecificOutput"]["permissionDecisionReason"],
+        withhuman_collector::INTENT_REQUIRED
+    );
+    let (_, asked) = send(pre_tool_request("Read", "t2")).await;
+    assert_eq!(
+        asked["hookSpecificOutput"]["permissionDecisionReason"],
+        withhuman_collector::INTENT_REQUIRED
+    );
+    let events = generator.events.lock().unwrap();
+    let calls: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedEvent::PreToolUse(event) => {
+                Some(event.event.meta.tool_use_id.as_deref().unwrap())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls, ["t1"]);
+}
+
 /// Claude Code delivers a reply's text a moment after the tool calls that follow it: a Call that
 /// arrives before its turn's intent line waits for it and is judged, not turned back.
 #[tokio::test]
