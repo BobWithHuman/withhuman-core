@@ -2041,8 +2041,12 @@ impl DecisionProvider for JevDecisionProvider {
                     Effect::Run { programs }
                         if checked.is_some_and(|checked| checked.branch == Branch::Run) =>
                     {
-                        self.session_programs(&request.session_id, graph.call.order, programs)
-                            .await
+                        // Every script the command names is one of them (review of #308).
+                        !shell_command
+                            .is_some_and(|command| check::names_other_scripts(command, programs))
+                            && self
+                                .session_programs(&request.session_id, graph.call.order, programs)
+                                .await
                     }
                     _ => false,
                 };
