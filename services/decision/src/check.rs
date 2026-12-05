@@ -563,6 +563,15 @@ pub fn agent_rule_files(call: &CallInfo, effect: &Effect) -> Vec<String> {
         .filter(|path| rules(path))
         .map(str::to_owned)
         .collect();
+    // An Antigravity edit whose replacement the Collector could not read changes no path the
+    // engine reads as a file change; the file it names is under `file_path` (review of #310).
+    if call.tool_name == "edit_file" {
+        if let Some(path) = call.tool_input.get("file_path").and_then(Value::as_str) {
+            if rules(path) && !found.iter().any(|known| known == path) {
+                found.push(path.to_owned());
+            }
+        }
+    }
     let command = match call.tool_name.as_str() {
         "Bash" | "PowerShell" => call.tool_input.get("command").and_then(Value::as_str),
         _ => None,
@@ -892,6 +901,10 @@ pub fn effect(call: &CallInfo) -> Effect {
             }
             Effect::FileChanges { files }
         }
+        // An Antigravity edit whose replacement the Collector could not read keeps its own name,
+        // and is judged as the change it may be; the file it names, which the Collector adds as
+        // `file_path`, is still checked for the agent's safeguards (#299).
+        "edit_file" if is_safeguard(text("file_path")) => Effect::Safeguard,
         _ => Effect::Other,
     }
 }

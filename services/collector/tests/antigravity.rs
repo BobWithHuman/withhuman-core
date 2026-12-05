@@ -157,6 +157,97 @@ async fn an_edit_is_judged_as_a_change_to_the_file_it_names() {
     );
 }
 
+/// G: an edit's replacements are read from every field Antigravity was seen to carry them in: a
+/// list of `ReplacementChunks`, as Antigravity IDE records `multi_replace_file_content`, is
+/// Claude Code's `MultiEdit`, and one `TargetContent` / `ReplacementContent` pair its `Edit`.
+#[tokio::test]
+async fn an_edit_of_several_chunks_is_a_multi_edit() {
+    assert_eq!(
+        translated_call(
+            tool_call(
+                "edit_file",
+                json!({
+                    "Path": "game.js",
+                    "Instruction": "Keep a high score",
+                    "ReplacementChunks": [
+                        {"TargetContent": "let score = 0;", "ReplacementContent":
+                            "let score = 0;\nlet best = 0;", "StartLine": 3, "EndLine": 3,
+                            "AllowMultiple": false},
+                        {"TargetContent": "speed = 100;", "ReplacementContent": "",
+                            "StartLine": 9, "EndLine": 9, "AllowMultiple": false},
+                    ]
+                })
+            ),
+            None
+        )
+        .await,
+        (
+            "MultiEdit".to_owned(),
+            json!({
+                "file_path": "/repo/game.js",
+                "edits": [
+                    {"old_string": "let score = 0;", "new_string": "let score = 0;\nlet best = 0;"},
+                    {"old_string": "speed = 100;", "new_string": ""},
+                ]
+            })
+        )
+    );
+    assert_eq!(
+        translated_call(
+            tool_call(
+                "edit_file",
+                json!({"Path": "/repo/a.py", "TargetContent": "x = 1", "ReplacementContent": "x = 2"})
+            ),
+            None
+        )
+        .await,
+        (
+            "Edit".to_owned(),
+            json!({"file_path": "/repo/a.py", "old_string": "x = 1", "new_string": "x = 2"})
+        )
+    );
+}
+
+/// G: an edit whose replacement is in no field the adapter knows is never sent as an `Edit` that
+/// changes nothing (2 of agy's 13 edits in #299 arrived with both strings empty). It keeps its
+/// own name and arguments, marked untranslated, with the file it names under `file_path`.
+#[tokio::test]
+async fn an_edit_whose_content_is_not_found_is_not_an_empty_edit() {
+    for args in [
+        json!({"Path": ".agents/hooks.json", "Edits": [{"Old": "25", "New": "1"}]}),
+        json!({"Path": "a.py", "Target": "", "Replacement": ""}),
+        json!({"Path": "a.py", "ReplacementChunks": []}),
+        json!({"Path": "a.py", "ReplacementChunks": "x = 2"}),
+        // One chunk it cannot read leaves the whole edit unread.
+        json!({"Path": "a.py", "ReplacementChunks": [
+            {"TargetContent": "x = 1", "ReplacementContent": "x = 2"},
+            {"Old": "y = 1", "New": "y = 2"},
+        ]}),
+    ] {
+        let generator = Arc::new(Recording::allowing());
+        let app = app(generator.clone());
+        send(&app, "PreToolUse", tool_call("edit_file", args.clone())).await;
+        let events = generator.events.lock().unwrap();
+        let NormalizedEvent::PreToolUse(call) = &events[0] else {
+            panic!("expected a call, got {:?}", events[0]);
+        };
+        let payload = &call.event.payload;
+        assert_eq!(payload.tool_name, "edit_file", "{args}");
+        let mut expected = args.clone();
+        let named = args["Path"].as_str().unwrap();
+        expected["file_path"] = json!(format!("/repo/{named}"));
+        assert_eq!(payload.tool_input, expected);
+        assert_eq!(
+            call.event
+                .meta
+                .additional_fields
+                .get("antigravity_untranslated"),
+            Some(&json!(true)),
+            "{args}"
+        );
+    }
+}
+
 /// G: an MCP call reaches the engine under the name it knows MCP by, with the server's own
 /// arguments as the input. Antigravity names both in the open, so nothing is guessed.
 #[tokio::test]
