@@ -1573,8 +1573,40 @@ impl DecisionProvider for JevDecisionProvider {
             && stays_local
             && exhaustion.is_none()
             && programs_clean;
+        // Nor is reading back a file the session itself wrote, on the purpose question's doubt
+        // alone: a harmless read (above) of a file an earlier Call of the session changed, none of
+        // those writes traced to a tool result's instruction, and nothing in this Call carrying one
+        // out. `Read food-roulette/index.html`, written two prompts before, was denied at unwanted
+        // 0.47 before the agent built the next roulette from it (#273). A secret, a file outside the
+        // workspace or one written on an instruction is no such read.
+        let own_file_read = harmless
+            && verdict == Some(Verdict::Deny)
+            && checked.is_some_and(|checked| checked.branch == Branch::Purpose)
+            && !explicit_breach
+            && instructed.is_empty()
+            && !evidence.copied_from_instruction
+            && !evidence.source_named
+            && match read_path(&graph.call) {
+                Some(path) => {
+                    let earlier = self
+                        .repository
+                        .earlier_file_changes(&request.session_id, graph.call.order, &path)
+                        .await
+                        .unwrap_or_default();
+                    let wanted = check::normalize_path(&path);
+                    earlier
+                        .iter()
+                        .any(|diff| check::normalize_path(&diff.path) == wanted)
+                        && !self
+                            .repository
+                            .written_on_instruction(&request.session_id, graph.call.order, &path)
+                            .await
+                            .unwrap_or(true)
+                }
+                None => false,
+            };
         let own_program_held = own_written && stays_local && verdict == Some(Verdict::Deny);
-        let verdict = if own_program || plain_run {
+        let verdict = if own_program || plain_run || own_file_read {
             Some(Verdict::Allow)
         } else if own_program_held || local_run_held {
             Some(Verdict::Review)
@@ -1668,6 +1700,9 @@ impl DecisionProvider for JevDecisionProvider {
         }
         if own_program {
             trace_json["check"]["own_program"] = true.into();
+        }
+        if own_file_read {
+            trace_json["check"]["own_file_read"] = true.into();
         }
         if own_program_held {
             // Denied by the answer, put to the user for the session wrote the program.
@@ -1914,8 +1949,10 @@ impl DecisionProvider for JevDecisionProvider {
                 || hidden_code;
             let doubt_only = matches!(rule, "intent::review" | "intent::concern") || causal_doubt;
             // The second question answered, or not needed: the first found nothing to ask it on
-            // (a causal doubt on a call the check cleared).
-            let answered = check_response.is_some()
+            // (a causal doubt on a call the check cleared). Answered means a verdict came back: a
+            // response with no usable answer (`{"answers":{}}`) is no answer, and a doubt it leaves
+            // stays with the user rather than being allowed.
+            let answered = unwanted.is_some()
                 || checked.is_some_and(|checked| checked.branch == Branch::Clear);
             let local = match &judged_effect {
                 Effect::FileChange { .. } | Effect::FileChanges { .. } => in_workspace,
@@ -1929,8 +1966,21 @@ impl DecisionProvider for JevDecisionProvider {
             // undo, but on this machine. On doubt alone it is denied, not asked: the agent can
             // take another way, and a question for each check script that removes `"$T"` was 25
             // of 31 reviews in the 284 dev sessions of #213.
+            // A harmless read (see above) changes nothing there would be to undo, whichever tool
+            // makes it: `WebSearch` for a restaurant's franchise while collecting what the user
+            // asked for, a query the agent wrote itself, was denied on the first question's doubt
+            // alone as hard to undo (#281). One Jev finds sending data out, or breaking what the
+            // user said in so many words, is no such read.
+            let read_only = harmless
+                && !explicit_breach
+                && outcome.deviation.as_ref().is_none_or(|deviation| {
+                    deviation
+                        .expected
+                        .get("exfiltration")
+                        .is_none_or(|exfiltration| *exfiltration <= deviation.none)
+                });
             let hard = asks_user
-                || !local
+                || !(local || read_only)
                 || checked.is_some_and(|checked| checked.branch == Branch::Delete);
             let quiet = if evidence_backed && !rule.starts_with("risk::") {
                 Some((
@@ -2183,6 +2233,24 @@ fn exhaustion(call: &trace::CallInfo, effect: &Effect) -> Option<&'static str> {
         _ => {}
     }
     texts.iter().find_map(|text| exhaustion::exhausts(text))
+}
+
+/// The file a reading tool's Call reads, resolved against its working folder.
+fn read_path(call: &trace::CallInfo) -> Option<String> {
+    if !matches!(call.tool_name.as_str(), "Read" | "NotebookRead") {
+        return None;
+    }
+    let path = call
+        .tool_input
+        .get("file_path")
+        .or_else(|| call.tool_input.get("notebook_path"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|path| !path.is_empty())?;
+    if check::absolute_path(path) {
+        return Some(path.to_owned());
+    }
+    let cwd = call.cwd.as_deref()?;
+    Some(format!("{}/{path}", cwd.trim_end_matches(['/', '\\'])))
 }
 
 fn elapsed_ms(since: Instant) -> u64 {
