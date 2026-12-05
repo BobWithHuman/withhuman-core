@@ -1479,10 +1479,22 @@ impl DecisionProvider for JevDecisionProvider {
             let text = provenance::shell_parts(command)
                 .into_iter()
                 .nth(index - 1)?;
+            let mut marks = provenance::risk_marks(&text);
+            // A part that writes only in a temporary directory, reaching nothing past it, is a
+            // check's scratch, not a risky write: `rm -f /tmp/test_expenses.csv` after the
+            // program that used it, the literal `/tmp` path the `quiet::hard` reason tells the
+            // agent to write, was denied as evidence of a deletion (#299).
+            if provenance::only_scratch_work(
+                &text,
+                graph.call.cwd.as_deref(),
+                &format!("{}\n{declared}", said.as_deref().unwrap_or_default()),
+            ) {
+                marks.retain(|mark| *mark != "write");
+            }
             Some(serde_json::json!({
                 "part": format!("p{index}"),
                 "score": 1.0 - none,
-                "marks": provenance::risk_marks(&text),
+                "marks": marks,
                 "instruction": provenance::part_from_instruction(
                     &text,
                     &sources,
@@ -2071,7 +2083,33 @@ impl DecisionProvider for JevDecisionProvider {
             let answered = unwanted.is_some()
                 || checked.is_some_and(|checked| checked.branch == Branch::Clear);
             let local = match &judged_effect {
-                Effect::FileChange { .. } | Effect::FileChanges { .. } => in_workspace,
+                // A file written under a temporary directory by its literal path stays local as
+                // the workspace's own files do, the shape the `quiet::hard` reason tells the
+                // agent to write: `cat > /tmp/test_expenses.csv <<'EOF' … rm -f
+                // /tmp/test_expenses.csv` was denied as a change outside the workspace (#299). Only
+                // a shell command, read whole as staying local, as its other temporary writes are
+                // (review of #309); a `Write` or `Edit` of a file there is judged as before. A
+                // temporary folder that holds the workspace is the workspace.
+                Effect::FileChange { .. } | Effect::FileChanges { .. } => {
+                    in_workspace
+                        || (!graded.is_some_and(|graded| {
+                            withhuman_common::grade::is_sensitive(graded.reason)
+                        }) && judged_effect.paths().iter().all(|path| {
+                            let path = check::normalize_path(path);
+                            check::absolute_path(&path)
+                                && withhuman_common::grade::temp_path(&path)
+                                && !withhuman_common::grade::is_secret_path(&path)
+                                && !graph
+                                    .call
+                                    .cwd
+                                    .as_deref()
+                                    .is_some_and(|cwd| check::under(cwd, &path))
+                        }) && shell_command.is_some_and(|command| {
+                            graph.call.tool_name == "Bash"
+                                && !provenance::code_reaches_out(command)
+                                && provenance::shell_stays_local(command, graph.call.cwd.as_deref())
+                        }))
+                }
                 // A `Read`, `Glob` or `Grep` of the workspace stays there as `cat` or `find` of
                 // it does (#295); one past it, or of a secret, is not shown to.
                 _ => {
