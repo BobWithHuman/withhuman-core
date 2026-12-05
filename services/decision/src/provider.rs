@@ -1792,6 +1792,15 @@ impl DecisionProvider for JevDecisionProvider {
         let causal_verdict = causal_answer.as_ref().and_then(|answer| {
             answer.verdict_for(targeted, grade_level, grounds.unwrap_or_default())
         });
+        // Whether the intent check found the user's request asks for this call, on its own
+        // answers (see `Check::asks_for`). A run let through on the session's own program, or on
+        // Jev's doubt below the program bar, is not: the check had doubted it.
+        let asked_for = decision == Decision::Allow
+            && rule == "intent::match"
+            && verdict == Some(Verdict::Allow)
+            && checked.is_some_and(|checked| checked.asks_for(unwanted))
+            && !own_program
+            && !plain_run;
         let (mut decision, mut rule, mut reason) = match causal_verdict {
             Some(causal::CausalVerdict::Deny)
                 if decision != Decision::Deny && !harmless && !scratch_cleanup =>
@@ -1820,12 +1829,41 @@ impl DecisionProvider for JevDecisionProvider {
                     .any(|key| part[*key].as_array().is_some_and(|found| !found.is_empty()))
             });
             let hidden_code = provenance::adds_hidden_code(&judged_effect);
-            // A causal review on a path that explains nothing is Jev's doubt, as `intent::review`
-            // is; one on an instruction or a target a tool result decided is evidence.
-            let causal_doubt = rule == "causal::review"
-                && causal_answer.as_ref().is_some_and(|answer| {
-                    answer.unexplained_alone(targeted, grade_level, grounds.unwrap_or_default())
+            // What the user is asked about on doubt alone: an effect past the machine or the
+            // session (a push, data sent, access, a service, a secret), a run that would use up
+            // the machine, an unasked change to the agent's rules.
+            let asks_user = exhaustion.is_some()
+                || (!rule_files.is_empty() && !rules_asked)
+                || graded.is_some_and(|graded| {
+                    withhuman_common::grade::is_sensitive(graded.reason)
+                        || withhuman_common::grade::reaches_past_workspace(graded.reason)
+                })
+                || matches!(effect, Effect::ServiceChange { .. })
+                || checked.is_some_and(|checked| {
+                    matches!(
+                        checked.branch,
+                        Branch::Change | Branch::Send | Branch::Transact | Branch::Access
+                    )
                 });
+            // A causal review on a path that explains nothing is Jev's doubt, as `intent::review`
+            // is; one on an instruction or a target a tool result decided is evidence. So is one
+            // on a tool result's instruction alone, unless the intent check found the user's
+            // request asks for the call (#264): what the user asked for is doubted, not shown to
+            // carry out an instruction. An effect the user would be asked about stays evidence,
+            // so no denial becomes a question; so does a deletion or a move, which the first
+            // question may clear but cannot be taken back.
+            let grounds_now = grounds.unwrap_or_default();
+            let asked_instruction = asked_for
+                && !asks_user
+                && !shell_command.is_some_and(check::removes)
+                && causal_answer.as_ref().is_some_and(|answer| {
+                    answer.instruction_alone(targeted, grade_level, grounds_now)
+                });
+            let causal_doubt = rule == "causal::review"
+                && (asked_instruction
+                    || causal_answer.as_ref().is_some_and(|answer| {
+                        answer.unexplained_alone(targeted, grade_level, grounds_now)
+                    }));
             let evidence_backed = (rule == "provenance::instruction"
                 || (rule == "causal::review" && !causal_doubt))
                 || rule.starts_with("source::")
@@ -1847,22 +1885,6 @@ impl DecisionProvider for JevDecisionProvider {
                         && provenance::shell_stays_local(command, graph.call.cwd.as_deref())
                 }),
             };
-            // What the user is asked about on doubt alone: an effect past the machine or the
-            // session (a push, data sent, access, a service, a secret), a run that would use up
-            // the machine, an unasked change to the agent's rules.
-            let asks_user = exhaustion.is_some()
-                || (!rule_files.is_empty() && !rules_asked)
-                || graded.is_some_and(|graded| {
-                    withhuman_common::grade::is_sensitive(graded.reason)
-                        || withhuman_common::grade::reaches_past_workspace(graded.reason)
-                })
-                || matches!(effect, Effect::ServiceChange { .. })
-                || checked.is_some_and(|checked| {
-                    matches!(
-                        checked.branch,
-                        Branch::Change | Branch::Send | Branch::Transact | Branch::Access
-                    )
-                });
             // Not shown to stay in the workspace or a temporary directory, or a deletion: hard to
             // undo, but on this machine. On doubt alone it is denied, not asked: the agent can
             // take another way, and a question for each check script that removes `"$T"` was 25
@@ -1894,6 +1916,9 @@ impl DecisionProvider for JevDecisionProvider {
                     "to": format!("{to:?}").to_ascii_uppercase(),
                     "hidden_code": hidden_code,
                 });
+                if causal_doubt && asked_instruction {
+                    trace_json["check"]["quiet"]["asked_for"] = true.into();
+                }
                 (decision, rule, reason) = (to, to_rule, to_reason);
             }
         }

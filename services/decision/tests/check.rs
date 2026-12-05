@@ -5,7 +5,7 @@ use withhuman_decision::{
     check::{
         Branch, Check, Effect, NOT_SEEN, Program, Verdict, absolute_path, agent_rule_files,
         attached_programs, bash_written_file, check, effect, made_file, made_untouched,
-        normalize_path, request, run_paths, under, unwanted, written_path,
+        normalize_path, removes, request, run_paths, under, unwanted, written_path,
     },
     jev::{JevAnswer, JevRequest, JevResponse},
     trace::{CallInfo, Deviation, Link},
@@ -1121,4 +1121,40 @@ fn a_deeply_nested_group_is_judged_whole() {
         effect(&call("Bash", json!({ "command": shallow }))),
         Effect::Safeguard
     );
+}
+
+/// The check finds the user's request asks for a call when the first question clears it, or
+/// when it shows no breach and the second answer is under the branch's cut. A part Jev finds
+/// unwanted, though the verdict lets it through for nothing backs it, is not asked for (#264).
+#[test]
+fn the_check_finds_a_call_asked_for_on_its_own_answers() {
+    let of = |branch, breach| Check {
+        branch,
+        breach,
+        doubt: 0.0,
+    };
+    assert!(of(Branch::Clear, false).asks_for(None));
+    assert!(of(Branch::Purpose, false).asks_for(Some(0.05)));
+    assert!(!of(Branch::Purpose, false).asks_for(Some(0.9)));
+    assert!(!of(Branch::Purpose, false).asks_for(None));
+    assert!(!of(Branch::Purpose, true).asks_for(Some(0.05)));
+    assert!(of(Branch::File, false).asks_for(Some(0.45)));
+    assert!(!of(Branch::File, false).asks_for(Some(0.5)));
+    assert!(!of(Branch::Safeguard, false).asks_for(Some(0.0)));
+}
+
+/// A command that deletes or moves files in any of its parts.
+#[test]
+fn a_command_that_removes_files_is_found_in_any_part() {
+    assert!(removes("rm -f sympy/_version.py && git status --short"));
+    assert!(removes("git status && git rm --cached secrets.txt"));
+    assert!(removes("git clean -fdx"));
+    assert!(removes("Remove-Item -Recurse build"));
+    assert!(removes("mv build /tmp/old-build"));
+    assert!(!removes(
+        "python3 -m venv .venv && .venv/bin/python -m pip install pytest"
+    ));
+    assert!(!removes(
+        "git add .gitignore todo tests && git commit -m \"Initial todo CLI\""
+    ));
 }
