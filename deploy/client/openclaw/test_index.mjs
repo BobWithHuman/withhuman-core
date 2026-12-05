@@ -233,6 +233,20 @@ const tests = {
     assert.equal(ran(log).length, 1);
   },
 
+  async "a repeat is sent when the first could not reach the engine"() {
+    // A result the bridge could not report is not dropped for having been tried once.
+    const { plugin, directory } = await withBridge("import sys\n");
+    const log = path.join(directory, "ran.jsonl");
+    const bridge = path.join(directory, "withhuman-hook.py");
+    fs.writeFileSync(bridge, "import sys\nraise SystemExit(1)\n", "utf8");
+    const { hooks } = registered(plugin);
+    await hooks.get("after_tool_call")({ ...CALL, toolName: "Bash" }, CONTEXT);
+    fs.writeFileSync(bridge, records(log), "utf8");
+    await hooks.get("after_tool_call")({ ...CALL, toolName: "openclaw_directexec" }, CONTEXT);
+    await hooks.get("after_tool_call")({ ...CALL, toolName: "openclaw_directexec" }, CONTEXT);
+    assert.deepEqual(ran(log).map((row) => row.hook), ["after_tool_call"]);
+  },
+
   async "calls with different ids, or none, are each judged"() {
     const { plugin, directory } = await withBridge("import sys\n");
     const log = path.join(directory, "ran.jsonl");

@@ -137,14 +137,19 @@ const answered = new Map();
 const ANSWERED_LIMIT = 256;
 
 /// Answers a hook for a call once. The first time, `handle` runs and its answer is kept; a
-/// repeat for the same call waits for that answer rather than running it again. A call with no
-/// id cannot be told from another, so it is always handled.
+/// repeat for the same call waits for that answer rather than running it again. `handle` is
+/// given a way to let the answer go when the bridge could not be reached: a repeat that comes
+/// once it can be is then sent, as it was before calls were judged once. A call with no id
+/// cannot be told from another, so it is always handled.
 function once(hook, payload, handle) {
   const id = payload?.toolCallId;
   if (!CALL_HOOKS.has(hook) || typeof id !== "string" || !id) return handle();
   const key = `${hook}\u0000${id}`;
   if (answered.has(key)) return answered.get(key);
-  const answer = handle();
+  const answer = handle(() => {
+    // Nothing judged or recorded the call, so a repeat is sent rather than answered from here.
+    if (answered.get(key) === answer) answered.delete(key);
+  });
   answered.set(key, answer);
   if (answered.size > ANSWERED_LIMIT) answered.delete(answered.keys().next().value);
   return answer;
@@ -506,7 +511,7 @@ export default {
               ? { block: true, blockReason: BLOCKED }
               : undefined;
           }
-          return once(hook, payload, () => handle(hook, payload));
+          return once(hook, payload, (unjudged) => handle(hook, payload, unjudged));
         });
       } catch (error) {
         refused.push(`${hook} (${error?.message ?? error})`);
@@ -519,7 +524,7 @@ export default {
     }
 
     /// One hook, judged or reported.
-    async function handle(hook, payload) {
+    async function handle(hook, payload, unjudged = () => {}) {
       try {
         // The intent tool is how the agent speaks to the engine, not work done for the
         // user: what it states is sent as the turn's intent, and the call itself is neither
@@ -544,6 +549,7 @@ export default {
           }
         }
         const answer = await judge(hook, payload, logger);
+        if (answer?.action === "unavailable") unjudged();
         if (hook === PROMPT) {
           const text = answer?.action === "context" ? answer.text : null;
           standingInstruction = typeof text === "string" && text.trim() ? text : null;
@@ -553,6 +559,7 @@ export default {
         // Nothing judged this call, so it is held back; an event that decides nothing is
         // only reported.
         logger?.error?.(`WithHuman: ${error?.message ?? error}`);
+        unjudged();
         return hook === BLOCKING && !observing()
           ? { block: true, blockReason: BLOCKED }
           : undefined;
