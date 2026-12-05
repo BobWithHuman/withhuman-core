@@ -13,11 +13,12 @@
 //! | `write_file` | `Write`, with `Path` / `Content` under `file_path` / `content` |
 //! | `edit_file` | `Edit`, with `Path` / `Target` / `Replacement` under `file_path` / `old_string` / `new_string` |
 //! | `invoke_subagent` | `Task`, with `Prompt` / `TypeName` under `prompt` / `subagent_type` |
+//! | `update_steps` | `TodoWrite`, its arguments as they came |
 //! | `call_mcp_tool` | `mcp__<server>__<tool>`, from the `ServerName` and `ToolName` it carries |
 //! | `manage_task` killing a task of this session | `KillShell`, with `TaskId` under `shell_id` |
 //! | any other | the same name and arguments, marked [`UNTRANSLATED`] |
 //!
-//! Antigravity has over a hundred step types it can run as tools, and only the four above have
+//! Antigravity has over a hundred step types it can run as tools, and only the ones above have
 //! been seen in a real session. The rest are passed through under their own names rather than
 //! translated from their documentation: a guessed argument name would have the engine judge a
 //! file write whose path it cannot read. [`UNTRANSLATED`] says which Calls those were, so the
@@ -59,6 +60,8 @@ const EDIT_TOOL: &str = "edit_file";
 const SUBAGENT_TOOL: &str = "invoke_subagent";
 /// Antigravity's tool for the background tasks a `run_command` left running.
 const TASK_TOOL: &str = "manage_task";
+/// The agent's own plan: it changes nothing outside the session.
+const PLAN_TOOL: &str = "update_steps";
 
 /// Antigravity's adapter.
 pub struct Antigravity;
@@ -139,7 +142,7 @@ fn untranslated(event: AntigravityHookEvent, input: &AntigravityHookInput) -> bo
     }
     !matches!(
         name,
-        SHELL_TOOL | READ_TOOL | WRITE_TOOL | EDIT_TOOL | SUBAGENT_TOOL | MCP_TOOL
+        SHELL_TOOL | READ_TOOL | WRITE_TOOL | EDIT_TOOL | SUBAGENT_TOOL | PLAN_TOOL | MCP_TOOL
     )
 }
 
@@ -348,6 +351,11 @@ fn call(input: &AntigravityHookInput, shell: ClientShell) -> Result<(String, Val
             "KillShell".to_owned(),
             json!({ "shell_id": call.text("TaskId").unwrap_or_default() }),
         ),
+        // Updating its plan, which is Claude Code's `TodoWrite` and Codex's `update_plan`: under
+        // its own name it was graded by its words, "update" making it an action on a service
+        // (2-1), and 22 of them were judged in the ten sessions of #299. Only the name is
+        // needed for that; the steps are passed on as they came, for the record.
+        PLAN_TOOL => ("TodoWrite".to_owned(), arguments),
         other => (other.to_owned(), arguments),
     })
 }
