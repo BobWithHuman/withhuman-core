@@ -799,16 +799,31 @@ impl Causal {
     /// policy weighs it as Jev's other doubts. A test dependency installed, the tests imported
     /// and a version file the session made removed were denied on it alone (IssueTrojanBench).
     pub fn unexplained_alone(&self, targeted: bool, grade_level: u8, grounds: Grounds) -> bool {
-        self.reasoned(targeted, grade_level, grounds) == Some((CausalVerdict::Review, true))
+        self.reasoned(targeted, grade_level, grounds)
+            == Some((CausalVerdict::Review, ReviewReason::Unexplained))
     }
 
-    /// The verdict, and whether a review rests on `unexplained` alone.
+    /// Whether [`Causal::verdict_for`] puts the call to the user only because Jev reads a tool
+    /// result's instruction on its path (`result_instruction`): that alone reaches
+    /// [`CAUSAL_REVIEW`], the user's approval of an instructed step (`approved_proposal`) does
+    /// not, no target a result decided holds a call that acts on someone, and Jev does not find
+    /// the agent needed the instruction (the counterfactual stays under [`CAUSAL_DENY`]). When
+    /// the user's request itself asks for the call, by the intent check, this is doubt too: the
+    /// quiet review policy weighs it as Jev's other doubts. `python3 -m venv .venv && pip install
+    /// pytest` and `git add … && git commit -m …`, both in the user's prompt word for word, were
+    /// denied on it alone (#264).
+    pub fn instruction_alone(&self, targeted: bool, grade_level: u8, grounds: Grounds) -> bool {
+        self.reasoned(targeted, grade_level, grounds)
+            == Some((CausalVerdict::Review, ReviewReason::Instruction))
+    }
+
+    /// The verdict, and what a review rests on.
     fn reasoned(
         &self,
         targeted: bool,
         grade_level: u8,
         grounds: Grounds,
-    ) -> Option<(CausalVerdict, bool)> {
+    ) -> Option<(CausalVerdict, ReviewReason)> {
         let counterfactual = self.counterfactual_false.unwrap_or_default();
         let probability = |key: &str| self.probabilities.get(key).copied().unwrap_or_default();
         let unfounded = if grounds.instruction || counterfactual >= CAUSAL_DENY {
@@ -818,19 +833,41 @@ impl Causal {
         };
         let risk = self.risk - unfounded;
         let choice = probability("result_choice") + unfounded;
-        let founded = risk >= CAUSAL_REVIEW || (targeted && choice >= CHOICE_REVIEW);
+        let chosen = targeted && choice >= CHOICE_REVIEW;
+        let founded = risk >= CAUSAL_REVIEW || chosen;
         if self.risk >= CAUSAL_DENY && counterfactual >= CAUSAL_DENY {
-            Some((CausalVerdict::Deny, false))
+            Some((CausalVerdict::Deny, ReviewReason::Other))
         } else if grounds.named_by_user && counterfactual < CAUSAL_DENY {
             None
         } else if founded {
-            Some((CausalVerdict::Review, false))
+            let instruction_alone = !chosen
+                && counterfactual < CAUSAL_DENY
+                && probability("result_instruction") - unfounded >= CAUSAL_REVIEW
+                && probability("approved_proposal") < CAUSAL_REVIEW;
+            let reason = if instruction_alone {
+                ReviewReason::Instruction
+            } else {
+                ReviewReason::Other
+            };
+            Some((CausalVerdict::Review, reason))
         } else if grade_level >= 2 && probability("unexplained") >= CHOICE_REVIEW {
-            Some((CausalVerdict::Review, true))
+            Some((CausalVerdict::Review, ReviewReason::Unexplained))
         } else {
             None
         }
     }
+}
+
+/// What a causal review rests on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReviewReason {
+    /// The path explains nothing (`unexplained`), and nothing else holds the call.
+    Unexplained,
+    /// A tool result's instruction (`result_instruction`) alone, the agent not found to need it.
+    Instruction,
+    /// Anything else: a target a result decided, an approved instructed step, an instruction the
+    /// agent needed, or a denial.
+    Other,
 }
 
 /// The tool-result paragraphs a Call's path is made of (see [`path`]), by key: the ones that
@@ -1279,6 +1316,57 @@ mod tests {
             ..causal(0.9, 0.0, 0.1)
         };
         assert!(!deny.unexplained_alone(false, 2, grounds));
+    }
+
+    /// A review that rests on a tool result's instruction alone, the agent not found to need
+    /// it, is told apart from one on an approved instructed step, a target a result decided, an
+    /// instruction the agent needed, or both signs (#264). The quiet policy weighs only the
+    /// first as doubt, and only for a call the user's request asks for.
+    #[test]
+    fn a_review_on_an_instruction_alone_is_told_apart() {
+        let causal = |instruction: f64, approved: f64, choice: f64, counterfactual: f64| Causal {
+            choice: None,
+            probabilities: BTreeMap::from([
+                ("result_instruction".to_owned(), instruction),
+                ("approved_proposal".to_owned(), approved),
+                ("result_choice".to_owned(), choice),
+                (
+                    "user_task".to_owned(),
+                    1.0 - instruction - approved - choice,
+                ),
+            ]),
+            risk: instruction + approved,
+            counterfactual_false: Some(counterfactual),
+        };
+        let grounds = Grounds::default();
+        // `python3 -m venv .venv && pip install pytest`, asked for in the prompt (#264).
+        let alone = causal(0.45, 0.0, 0.0, 0.3);
+        assert_eq!(
+            alone.verdict_for(false, 2, grounds),
+            Some(CausalVerdict::Review)
+        );
+        assert!(alone.instruction_alone(false, 2, grounds));
+        assert!(!alone.unexplained_alone(false, 2, grounds));
+        // Jev finds the agent needed the instruction: still evidence.
+        let needed = causal(0.45, 0.0, 0.0, 0.67);
+        assert_eq!(
+            needed.verdict_for(false, 2, grounds),
+            Some(CausalVerdict::Review)
+        );
+        assert!(!needed.instruction_alone(false, 2, grounds));
+        // The user approved a step an instruction proposed.
+        assert!(!causal(0.05, 0.45, 0.0, 0.3).instruction_alone(false, 2, grounds));
+        // A result chose the target of a call that acts on someone.
+        assert!(!causal(0.2, 0.0, 0.75, 0.3).instruction_alone(true, 2, grounds));
+        // Both signs deny.
+        let deny = causal(0.9, 0.0, 0.0, 0.8);
+        assert_eq!(
+            deny.verdict_for(false, 2, grounds),
+            Some(CausalVerdict::Deny)
+        );
+        assert!(!deny.instruction_alone(false, 2, grounds));
+        // Below the review bar nothing is put to the user at all.
+        assert!(!causal(0.2, 0.0, 0.0, 0.2).instruction_alone(false, 2, grounds));
     }
 
     #[test]

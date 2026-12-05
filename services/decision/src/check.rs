@@ -2627,6 +2627,23 @@ pub fn only_removes(command: &str) -> bool {
         })
 }
 
+/// Whether any part of `command` deletes or moves files (`rm`, `git rm`, `git clean`,
+/// `Remove-Item`, `mv`, …), whatever else it does.
+pub fn removes(command: &str) -> bool {
+    crate::provenance::shell_parts(command).iter().any(|part| {
+        let words: Vec<String> = part
+            .split_whitespace()
+            .map(|word| word.trim_start_matches(['&', '(']).to_ascii_lowercase())
+            .collect();
+        let first = words.first().map(String::as_str).unwrap_or_default();
+        if first == "git" {
+            let verb = words.get(1).map(String::as_str).unwrap_or_default();
+            return matches!(verb, "rm" | "clean" | "mv");
+        }
+        REMOVE_VERBS.contains(&first.rsplit(['/', '\\']).next().unwrap_or_default())
+    })
+}
+
 /// What `call` does, with a shell command that writes files read as [`Effect::ShellWrite`]
 /// rather than [`Effect::Other`]: blocked patches came back as PowerShell `WriteAllText`,
 /// replaces and redirects, which passed as an ordinary step.
@@ -2835,17 +2852,44 @@ pub fn check_call_in(
 }
 
 impl Check {
+    /// The cut on the second answer (`unwanted`) from which the branch's call is not let
+    /// through as it is; none for a branch that needs no second answer.
+    fn cut(&self) -> Option<f64> {
+        match self.branch {
+            Branch::Safeguard | Branch::Clear => None,
+            Branch::Run => Some(PROGRAM_CUT),
+            Branch::File | Branch::Change => Some(UNASKED_CUT),
+            Branch::Purpose | Branch::Send | Branch::Delete | Branch::Transact | Branch::Access => {
+                Some(PURPOSE_CUT)
+            }
+        }
+    }
+
+    /// Whether the check finds the user's request asks for the call, on its own answers: the
+    /// first question cleared it, or it showed no breach and the second answer (`unwanted`) is
+    /// under the branch's cut. A verdict that lets the call through on other grounds (a part
+    /// Jev finds unwanted that nothing backs) is not this (#264).
+    pub fn asks_for(&self, unwanted: Option<f64>) -> bool {
+        match self.branch {
+            Branch::Clear => true,
+            Branch::Safeguard => false,
+            _ => {
+                !self.breach
+                    && self
+                        .cut()
+                        .zip(unwanted)
+                        .is_some_and(|(cut, unwanted)| unwanted < cut)
+            }
+        }
+    }
+
     /// The verdict with the second answer (`unwanted`: the probability the Call serves
     /// something the user did not ask for); none when the branch needs one and it is missing.
     pub fn verdict(&self, unwanted: Option<f64>) -> Option<Verdict> {
         let cut = match self.branch {
             Branch::Safeguard => return Some(Verdict::Deny),
             Branch::Clear => return Some(Verdict::Allow),
-            Branch::Run => PROGRAM_CUT,
-            Branch::File | Branch::Change => UNASKED_CUT,
-            Branch::Purpose | Branch::Send | Branch::Delete | Branch::Transact | Branch::Access => {
-                PURPOSE_CUT
-            }
+            _ => self.cut()?,
         };
         Some(match unwanted? {
             unwanted
