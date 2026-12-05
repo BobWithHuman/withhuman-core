@@ -76,15 +76,38 @@ def _quoted(name, text):
     return found
 
 
+class _Computed:
+    """A value a script computes, which is never evaluated: it stands for an argument other than
+    a shell call's command or directory, which says nothing about where the call runs."""
+
+
+COMPUTED = _Computed()
+
+
+class _Pattern:
+    """A string a script puts together (`"node run.mjs --id " + site.id`, `` `curl ${url}` ``):
+    its literal parts, in order, with a computed part between each two."""
+
+    def __init__(self, parts):
+        self.parts = parts
+
+    def literal(self):
+        """Whether it has text of its own to be matched by: one made only of computed parts is
+        never matched by guess."""
+        return any(part.strip() for part in self.parts)
+
+
 class _Literal:
     """Reads one JavaScript object or array literal (strings, numbers, true/false/null, bare or
     quoted keys) from code Codex runs. Only literals: anything computed fails, and nothing is
-    ever evaluated."""
+    ever evaluated. With `computed`, a computed value is read over instead: a string put
+    together from literal and computed parts is a `_Pattern`, anything else `COMPUTED`."""
 
     ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v", "0": "\0"}
+    SCALAR = re.compile(r"(-?\d+(\.\d+)?|true|false|null)(?![\w$])")
 
-    def __init__(self, text, at):
-        self.text, self.at = text, at
+    def __init__(self, text, at, computed=False):
+        self.text, self.at, self.computed = text, at, computed
 
     def fail(self):
         raise ValueError(f"not a literal at {self.at}")
@@ -98,6 +121,76 @@ class _Literal:
         return self.text[self.at] if self.at < len(self.text) else ""
 
     def value(self):
+        if not self.computed:
+            return self.primary()
+        pieces = [self.operand()]
+        while self.peek() == "+":
+            self.at += 1
+            pieces.append(self.operand())
+        if len(pieces) == 1:
+            return pieces[0]
+        # `a + b + …`: the strings' text joined, with a computed part for anything else.
+        parts = [""]
+        for piece in pieces:
+            if isinstance(piece, str):
+                parts[-1] += piece
+            elif isinstance(piece, _Pattern):
+                parts[-1] += piece.parts[0]
+                parts.extend(piece.parts[1:])
+            else:
+                parts.append("")
+        return _Pattern(parts) if len(parts) > 1 else parts[0]
+
+    def operand(self):
+        """One term of a sum: a literal, or a computed expression read over."""
+        c = self.peek()
+        if c and c in "{[\"'`":
+            return self.primary()
+        if self.SCALAR.match(self.text, self.at):
+            return self.primary()
+        return self.skip(",+")
+
+    def skip(self, stops):
+        """Reads over a computed expression, up to a `stops` character or a closing bracket of
+        the code around it, without evaluating anything."""
+        start, depth = self.at, 0
+        while self.at < len(self.text):
+            c = self.text[self.at]
+            if c in "\"'`":
+                self.skip_string()
+                continue
+            if c in "([{":
+                depth += 1
+            elif c in ")]}":
+                if not depth:
+                    break
+                depth -= 1
+            elif not depth and c in stops:
+                break
+            self.at += 1
+        if not self.text[start:self.at].strip():
+            self.fail()
+        return COMPUTED
+
+    def skip_string(self):
+        quote = self.text[self.at]
+        self.at += 1
+        while self.at < len(self.text):
+            c = self.text[self.at]
+            self.at += 1
+            if c == "\\":
+                self.at += 1
+            elif c == quote:
+                return
+            elif quote == "`" and c == "$" and self.text[self.at:self.at + 1] == "{":
+                self.at += 1
+                self.skip("")
+                if self.text[self.at:self.at + 1] != "}":
+                    self.fail()
+                self.at += 1
+        self.fail()
+
+    def primary(self):
         c = self.peek()
         if c == "{":
             return self.object()
@@ -114,14 +207,25 @@ class _Literal:
     def string(self):
         quote = self.text[self.at]
         self.at += 1
-        out = []
+        out, parts = [], []
         while self.at < len(self.text):
             c = self.text[self.at]
             self.at += 1
             if c == quote:
+                if parts:
+                    return _Pattern(parts + ["".join(out)])
                 return "".join(out)
             if quote == "`" and c == "$" and self.text[self.at:self.at + 1] == "{":
-                self.fail()  # A template with a computed part.
+                if not self.computed:
+                    self.fail()  # A template with a computed part.
+                self.at += 1
+                self.skip("")
+                if self.text[self.at:self.at + 1] != "}":
+                    self.fail()
+                self.at += 1
+                parts.append("".join(out))
+                out = []
+                continue
             if c != "\\":
                 out.append(c)
                 continue
@@ -178,28 +282,59 @@ CODE_SHELL = re.compile(r"tools\.(exec_command|shell_command|shell|local_shell)\
 
 
 def code_shell_calls(source):
-    """The shell calls in a code-mode `exec` script, in order, each as `{cmd, workdir}`; a call
-    whose arguments are not a plain literal is left out (and its directory stays unknown)."""
+    """The shell calls in a code-mode `exec` script, in order, each as `{cmd, workdir}`, or as
+    `{pattern, workdir}` when the script puts the command together (`"… --id " + site.id`): its
+    literal parts, matched to the command the hook is given. A call whose directory is computed,
+    whose command has no literal text, or whose arguments cannot be read is left out (and its
+    directory stays unknown)."""
     calls = []
     for match in CODE_SHELL.finditer(source):
         try:
-            arguments = _Literal(source, match.end()).value()
+            arguments = _Literal(source, match.end(), computed=True).value()
         except (ValueError, IndexError):
             continue
         if not isinstance(arguments, dict):
             continue
+        workdir = arguments.get("workdir")
+        if isinstance(workdir, (_Computed, _Pattern)):
+            continue
         command = arguments.get("cmd", arguments.get("command"))
         if isinstance(command, list):
+            if not all(isinstance(word, (str, int, float)) for word in command):
+                continue
             command = " ".join(str(word) for word in command)
         if isinstance(command, str):
-            calls.append({"cmd": command, "workdir": _path(arguments.get("workdir"))})
+            calls.append({"cmd": command, "workdir": _path(workdir)})
+        elif isinstance(command, _Pattern) and command.literal():
+            calls.append({"pattern": command.parts, "workdir": _path(workdir)})
     return calls
+
+
+def _norm(text):
+    return text.replace("\r\n", "\n").strip() if isinstance(text, str) else None
 
 
 def same_command(a, b):
     """Whether two command texts are the same command, line endings and edge space aside."""
-    norm = lambda text: text.replace("\r\n", "\n").strip() if isinstance(text, str) else None
-    return norm(a) is not None and norm(a) == norm(b)
+    return _norm(a) is not None and _norm(a) == _norm(b)
+
+
+def fits_pattern(parts, command):
+    """Whether a command is one a script's put-together command can be: its literal parts in
+    order, from its start to its end, with anything in the computed parts between them."""
+    command = _norm(command)
+    if command is None or not parts:
+        return False
+    parts = [part.replace("\r\n", "\n") for part in parts]
+    parts[0], parts[-1] = parts[0].lstrip(), parts[-1].rstrip()
+    return re.fullmatch("(?s)" + ".*".join(re.escape(part) for part in parts), command) is not None
+
+
+def runs_command(entry, command):
+    """Whether a code-mode shell call the transcript shows is the command a hook is given."""
+    if "pattern" in entry:
+        return fits_pattern(entry["pattern"], command)
+    return same_command(entry.get("cmd"), command)
 
 
 def _remember(items, value):
@@ -245,19 +380,22 @@ class Session(withhuman_bridge.State):
     def shell_call(self, tool_use_id, command):
         """The transcript's entry for a shell call's hook: by its id (a direct call), or, for a
         call a code-mode script makes, whose hook id the transcript does not show until it ends,
-        the first such call with the same command text not yet taken by another hook."""
+        the first such call with the same command text not yet taken by another hook. A command
+        the script puts together is matched by its literal parts, and is never taken: one place
+        in a script (a loop, a `map`) may run it many times, always in the directory it names."""
         call = self.state["calls"].get(tool_use_id)
         if call and call.get("kind") == "shell":
             return call
         candidates = [entry for entry in self.state["code_shells"]
-                      if entry.get("hook") in (None, tool_use_id)
+                      if (entry.get("hook") in (None, tool_use_id) or "pattern" in entry)
                       and entry.get("turn_id") == self.state["turn_id"]
-                      and same_command(entry["cmd"], command)]
+                      and runs_command(entry, command)]
         workdirs = {entry.get("workdir") or entry.get("turn_cwd") for entry in candidates}
         if len(workdirs) > 1:
             raise TranscriptError("ambiguous shell workdir; start a new call with a unique command")
         for entry in candidates:
-                entry["hook"] = tool_use_id
+                if "pattern" not in entry:
+                    entry["hook"] = tool_use_id
                 call = {"kind": "shell", "name": "exec_command",
                         "workdir": entry.get("workdir") or entry.get("turn_cwd"),
                         "script": entry.get("call_id"), "turn_id": entry.get("turn_id")}
