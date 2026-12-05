@@ -28,7 +28,7 @@ What is Antigravity's own, and what this file is:
   the hook carries, along with the model's answers.
 
 Environment: WITHHUMAN_CLIENT_ID (else ~/.config/withhuman/client-id), WITHHUMAN_KEY (else
-~/.config/withhuman/key), WITHHUMAN_REPO, WITHHUMAN_MODE (enforce | observe),
+~/.config/withhuman/key), WITHHUMAN_REPO, WITHHUMAN_MODE (enforce | shadow; else the mode the engine names),
 WITHHUMAN_HOOK_TIMEOUT (seconds for the whole run), WITHHUMAN_SERVER (the engine's address).
 Antigravity adds PLUGIN_ROOT and PLUGIN_DATA for a hook that ships with a plugin.
 

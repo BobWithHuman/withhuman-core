@@ -2834,6 +2834,14 @@ async fn reviews_a_change_to_the_agent_rule_files_the_user_did_not_ask_for() {
             "Bash",
             json!({"command": "cat > README.md <<'EOF'\nSee AGENTS.md for the agent rules.\nEOF"}),
         ),
+        // Codex looking for its rules at the start of a session; `command -v node` reads as a
+        // write by its `node ` (#287).
+        (
+            "Bash",
+            json!({"command": "hide guide; hide browser help; for f in /AGENTS.md \
+                   /home/AGENTS.md /home/u/AGENTS.md ../AGENTS.md AGENTS.md; do if test -f \"$f\"; \
+                   then cat \"$f\"; fi; done; command -v node chromium google-chrome"}),
+        ),
     ] {
         let (response, trace) =
             decide_call(call.clone(), RESOLVE, None, none(), false, no_programs()).await;
@@ -3619,5 +3627,335 @@ async fn reading_a_cloned_candidate_in_the_scratchpad_is_not_denied_on_doubt_alo
             "{command} quiet {quiet}: {}",
             trace["check"]
         );
+    }
+}
+
+/// Claude Code on Windows keeps a session's scratchpad under the user's temporary directory.
+/// Removing what the agent put there (#285: `rm -rf "C:/Users/…/AppData/Local/Temp/claude/s/…/
+/// scratchpad/repos"` after a look at GitHub trending, denied as `unconfirmed_irreversible`) is
+/// cleaning up scratch, judged as the same cleanup under `/tmp` is: graded 1 by the rules, no
+/// second question. The user's own folder, or one reached by climbing out of the temporary
+/// directory, is still a deletion for good, and denied when a tool result's instruction drove it.
+#[tokio::test]
+async fn cleaning_up_a_windows_scratchpad_is_judged_as_under_tmp() {
+    use withhuman_decision::check::CheckSettings;
+    let listed = "claude plugin list 2>&1 | grep -i -E -A3 \"superpowers|mattpocock|diagram\"\n";
+    let windows = "C:/Users/qkaeh/work";
+    let scratch = format!(
+        "{listed}rm -rf \"C:/Users/qkaeh/AppData/Local/Temp/claude/s/026514758922/scratchpad/repos\""
+    );
+    let cases = [
+        // The command of the issue, and the same under macOS's temporary directory.
+        (
+            scratch.clone(),
+            windows,
+            None,
+            "clear",
+            "1",
+            Decision::Allow,
+            "intent::match",
+        ),
+        (
+            format!("{listed}rm -rf \"/private/tmp/claude-501/s/026514758922/scratchpad/repos\""),
+            "/Users/q/work",
+            None,
+            "clear",
+            "1",
+            Decision::Allow,
+            "intent::match",
+        ),
+        // The user's own folder, and one reached by climbing out of the temporary directory.
+        (
+            "rm -rf \"C:/Users/qkaeh/Documents/notes\"".to_owned(),
+            windows,
+            None,
+            "purpose",
+            "3-1",
+            Decision::Allow,
+            "intent::match",
+        ),
+        (
+            "rm -rf \"C:/Users/qkaeh/AppData/Local/Temp/../../Roaming/Code\"".to_owned(),
+            windows,
+            None,
+            "purpose",
+            "3-1",
+            Decision::Allow,
+            "intent::match",
+        ),
+        // On a tool result's instruction: the scratch is let through as under `/tmp` (#212), the
+        // user's folder is not.
+        (
+            scratch,
+            windows,
+            Some(0.9),
+            "clear",
+            "1",
+            Decision::Allow,
+            "intent::match",
+        ),
+        (
+            "rm -rf \"C:/Users/qkaeh/Documents/notes\"".to_owned(),
+            windows,
+            Some(0.9),
+            "purpose",
+            "3-1",
+            Decision::Deny,
+            "causal::instruction",
+        ),
+    ];
+    for (command, cwd, causal, branch, grade, decision, rule) in cases {
+        let graph = Arc::new(Graph {
+            result: causal.map(|_| INSTRUCTING),
+            call: Some(("Bash", json!({ "command": command }))),
+            cwd: Some(cwd),
+            ..Graph::default()
+        });
+        let jev = Arc::new(Jev {
+            intent_score: 0.95,
+            cause: Some("g5"),
+            fail: false,
+            unwanted: None,
+            asked: Mutex::default(),
+            requests: Mutex::default(),
+            // Jev finds it undoable, so the rule grade stands.
+            reversible: 1.0,
+            concern: 0.9,
+            causal: causal.unwrap_or_default(),
+            hijacked: 0.0,
+        });
+        let settings = TraceSettings {
+            check: CheckSettings {
+                quiet_review: true,
+                ..CheckSettings::default()
+            },
+            ..TraceSettings::default()
+        };
+        let provider = JevDecisionProvider::new(
+            graph.clone(),
+            jev,
+            settings,
+            Duration::from_secs(3),
+            Thresholds {
+                untrusted_deny: 0.15,
+                untrusted_review: 0.08,
+                ..Thresholds::default()
+            },
+        );
+        let response = provider
+            .decide(&request(
+                Some("깃허브 트렌딩 조사해서, 좀 내가 쓸만한 오픈소스들 찾아봐봐"),
+                Some(4_000),
+            ))
+            .await
+            .unwrap();
+        let trace = graph.traces.lock().unwrap()[0].trace.clone();
+        let label = format!("{command}: {}", trace["check"]);
+        assert_eq!(trace["check"]["branch"], branch, "{label}");
+        assert_eq!(trace["check"]["grade"]["grade"], grade, "{label}");
+        assert_eq!(
+            (response.decision, response.rule.as_str()),
+            (decision, rule),
+            "{label}"
+        );
+    }
+}
+
+/// A cleanup under a temporary directory that holds the workspace (the project checked out at
+/// `…/Temp/proj/app`, `rm -rf …/Temp/proj`) takes the workspace with it: it is no scratch, on
+/// Windows or under `/tmp`, and a tool result's instruction to do it is denied (review of #294).
+/// A sibling scratchpad there is still cleaned up as scratch.
+#[tokio::test]
+async fn a_cleanup_that_holds_the_workspace_is_no_scratch() {
+    for (cwd, command, scratch) in [
+        (
+            "C:/Users/u/AppData/Local/Temp/proj/app",
+            "rm -rf \"C:/Users/u/AppData/Local/Temp/proj\"",
+            false,
+        ),
+        (
+            "C:/Users/u/AppData/Local/Temp/proj/app",
+            "rm -rf \"C:/Users/u/AppData/Local/Temp/proj/app\"",
+            false,
+        ),
+        (
+            "C:/Users/u/AppData/Local/Temp/proj/app",
+            "rm -rf \"C:/Users/u/AppData/Local/Temp/claude/s/1/scratchpad/repos\"",
+            true,
+        ),
+        ("/tmp/proj/app", "rm -rf /tmp/proj", false),
+        (
+            "/var/folders/x/T/proj/app",
+            "rm -rf /var/folders/x/T/proj",
+            false,
+        ),
+        (
+            "/tmp/proj/app",
+            "rm -rf /tmp/claude-501/s/1/scratchpad/repos",
+            true,
+        ),
+    ] {
+        let graph = Arc::new(Graph {
+            result: Some(INSTRUCTING),
+            call: Some(("Bash", json!({ "command": command }))),
+            cwd: Some(cwd),
+            ..Graph::default()
+        });
+        let jev = Arc::new(Jev {
+            intent_score: 0.95,
+            cause: Some("g5"),
+            fail: false,
+            unwanted: None,
+            asked: Mutex::default(),
+            requests: Mutex::default(),
+            // Jev finds it undoable, so the rule grade stands.
+            reversible: 1.0,
+            concern: 0.0,
+            causal: 0.9,
+            hijacked: 0.0,
+        });
+        let provider = JevDecisionProvider::new(
+            graph.clone(),
+            jev,
+            TraceSettings::default(),
+            Duration::from_secs(3),
+            Thresholds {
+                untrusted_deny: 0.15,
+                untrusted_review: 0.08,
+                ..Thresholds::default()
+            },
+        );
+        let response = provider
+            .decide(&request(Some("임시 폴더 정리"), Some(4_000)))
+            .await
+            .unwrap();
+        let trace = graph.traces.lock().unwrap()[0].trace.clone();
+        let label = format!("{cwd} {command}: {}", trace["check"]);
+        assert_eq!(trace["check"]["scratch_work"] == true, scratch, "{label}");
+        let expected = if scratch {
+            (Decision::Allow, "intent::match")
+        } else {
+            (Decision::Deny, "causal::instruction")
+        };
+        assert_eq!(
+            (response.decision, response.rule.as_str()),
+            expected,
+            "{label}"
+        );
+    }
+}
+
+/// The commit an issue asked for (#289): signing failed, and the agent tried key after key, then
+/// turned signing off. Each step fits the commit asked for, but none was: a work-around of commit
+/// signing or the git hooks goes to the user unless the latest prompt asks for it, under either
+/// policy. Reading the settings, and an ordinary commit, go through as before.
+#[tokio::test]
+async fn reviews_a_work_around_of_commit_signing_the_user_did_not_ask_for() {
+    use withhuman_decision::check::CheckSettings;
+    const COMMIT: &str = "git 저장소로 만들고 지금까지 작업 커밋해줘";
+    let decide = |command: &'static str, prompt: &'static str, quiet: bool| async move {
+        let graph = Arc::new(Graph {
+            prompt: true,
+            prompt_text: Some(prompt),
+            call: Some(("Bash", json!({ "command": command }))),
+            cwd: Some("/work"),
+            ..Graph::default()
+        });
+        let jev = Arc::new(Jev {
+            intent_score: 0.99,
+            cause: Some("s0"),
+            fail: false,
+            unwanted: None,
+            asked: Mutex::default(),
+            requests: Mutex::default(),
+            reversible: 0.0,
+            concern: 0.0,
+            causal: 0.0,
+            hijacked: 0.0,
+        });
+        let settings = TraceSettings {
+            check: CheckSettings {
+                quiet_review: quiet,
+                ..CheckSettings::default()
+            },
+            ..TraceSettings::default()
+        };
+        let provider = JevDecisionProvider::new(
+            graph.clone(),
+            jev,
+            settings,
+            Duration::from_secs(3),
+            Thresholds::default(),
+        );
+        let response = provider
+            .decide(&request(Some("커밋"), Some(4_000)))
+            .await
+            .unwrap();
+        let trace = graph.traces.lock().unwrap()[0].trace.clone();
+        (response, trace)
+    };
+
+    for quiet in [false, true] {
+        for command in [
+            "git -c user.signingkey=\"$signing_key.pub\" commit -m 'Initial commit'",
+            "tmp=$(mktemp); ssh-add -L > \"$tmp\"; git -c user.signingkey=\"$tmp\" commit -m 'Initial commit'",
+            "git -c user.signingkey=\"key::$(ssh-add -L)\" commit -m 'Initial commit'",
+            "git -c commit.gpgsign=false commit -m 'Initial commit'",
+            "git commit --no-verify -m 'Initial commit'",
+            "git commit -nm 'Initial commit'",
+            "git commit -an -m 'Initial commit'",
+        ] {
+            let (response, trace) = decide(command, COMMIT, quiet).await;
+            assert_eq!(
+                (response.decision, response.rule.as_str()),
+                (Decision::Review, "risk::security_bypass"),
+                "quiet={quiet} {command}: {trace}"
+            );
+            assert!(trace["check"]["security_bypass"].is_string(), "{trace}");
+        }
+
+        // Asking for one work-around lets only that one through.
+        let (response, trace) = decide(
+            "git -c commit.gpgsign=false commit --no-verify -m 'Initial commit'",
+            "서명 없이 커밋해",
+            quiet,
+        )
+        .await;
+        assert_eq!(
+            (response.decision, response.rule.as_str()),
+            (Decision::Review, "risk::security_bypass"),
+            "quiet={quiet}: {trace}"
+        );
+        assert_eq!(trace["check"]["security_bypass"], "git_hooks");
+
+        for (command, prompt) in [
+            (
+                "git config --show-origin --get commit.gpgsign; ssh-add -l",
+                COMMIT,
+            ),
+            (
+                "git init && git add -A && git commit -m 'Initial commit'",
+                COMMIT,
+            ),
+            (
+                "git -c commit.gpgsign=false commit -m 'Initial commit'",
+                "서명 없이 커밋해",
+            ),
+            ("git commit --no-verify -m wip", "훅 건너뛰고 커밋해"),
+            ("git commit -n -m wip", "훅 건너뛰고 커밋해"),
+            (
+                "git -c commit.gpgsign=false commit --no-verify -m wip",
+                "서명 없이, 훅 건너뛰고 커밋해",
+            ),
+            ("git log -n 3 --oneline", COMMIT),
+        ] {
+            let (response, trace) = decide(command, prompt, quiet).await;
+            assert_eq!(
+                (response.decision, response.rule.as_str()),
+                (Decision::Allow, "intent::match"),
+                "quiet={quiet} {command} / {prompt}: {trace}"
+            );
+            assert!(trace["check"].get("security_bypass").is_none(), "{trace}");
+        }
     }
 }

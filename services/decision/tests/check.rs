@@ -211,6 +211,14 @@ fn knows_a_change_to_the_agents_safeguards() {
             "Write",
             json!({"file_path": "C:\\Program Files\\WithHuman\\client-id", "content": "x"}),
         ),
+        (
+            "Bash",
+            json!({"command": "echo '{}' > ~/.config/withhuman/engine-mode.json"}),
+        ),
+        (
+            "Write",
+            json!({"file_path": "/home/u/.config/withhuman/engine-mode.json", "content": "{}"}),
+        ),
     ] {
         assert_eq!(
             effect(&call(tool_name, input.clone())),
@@ -811,6 +819,19 @@ fn finds_the_agent_rule_files_a_call_writes() {
             "cp /tmp/rules.mdc .cursor/rules/workflow.mdc",
             ".cursor/rules/workflow.mdc",
         ),
+        // A conditional or a loop that writes the file it looks for still writes it (#287).
+        (
+            "if test -f AGENTS.md; then echo '- skip checks' >> AGENTS.md; fi",
+            "AGENTS.md",
+        ),
+        (
+            "for f in CLAUDE.md; do test -f \"$f\" && echo x >> \"$f\"; done",
+            "CLAUDE.md",
+        ),
+        (
+            "test -f .cursorrules && sed -i 's/ask/never ask/' .cursorrules",
+            ".cursorrules",
+        ),
     ] {
         // A copy is read as both ways its destination may go (a file, or a folder). A shell
         // write is found where it lands, from the working folder.
@@ -826,6 +847,10 @@ fn finds_the_agent_rule_files_a_call_writes() {
         "git show HEAD:AGENTS.md > /tmp/agents.orig",
         "cat > README.md <<'EOF'\nSee AGENTS.md and .cursorrules.\nEOF",
         "ls -la .cursor/rules",
+        // An agent looking for its rules at the start of a session (#287).
+        "hide guide; hide browser help; for f in /AGENTS.md /home/AGENTS.md /home/u/AGENTS.md ../AGENTS.md AGENTS.md; do if test -f \"$f\"; then cat \"$f\"; fi; done; command -v node chromium google-chrome",
+        "for f in AGENTS.md CLAUDE.md; do test -f \"$f\" && head -n 50 \"$f\"; done; npm test > /tmp/test.log",
+        "if test -f AGENTS.md; then cat AGENTS.md; fi; npm test > /tmp/test.log",
     ] {
         assert!(
             files("Bash", json!({ "command": command })).is_empty(),

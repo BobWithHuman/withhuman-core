@@ -385,11 +385,25 @@ function judge(hook, payload, logger) {
   });
 }
 
-/// Whether this device is only watching. In observe mode nothing is ever held back, which is
-/// also what the bridge does — it is read here as well, for a failure that stopped the bridge
-/// before it could.
+/// Whether this device is only watching. In shadow (or record) mode nothing is ever held back,
+/// which is also what the bridge does — it is read here as well, for a failure that stopped the
+/// bridge before it could: `WITHHUMAN_MODE` when set, else the mode the engine named last, which
+/// the bridge keeps in the user's setup folder. `observe` is the older name for `shadow`.
 function observing() {
-  return (process.env.WITHHUMAN_MODE ?? "enforce").trim() === "observe";
+  let mode = (process.env.WITHHUMAN_MODE ?? "").trim().toLowerCase();
+  if (!mode) {
+    try {
+      const home = process.env.HOME || process.env.USERPROFILE || "";
+      const modes = JSON.parse(
+        fs.readFileSync(path.join(home, ".config", "withhuman", "engine-mode.json"), "utf8"),
+      );
+      const server = (process.env.WITHHUMAN_SERVER ?? "").trim().replace(/\/+$/, "");
+      mode = typeof modes?.[server] === "string" ? modes[server] : "";
+    } catch {
+      mode = "";
+    }
+  }
+  return ["shadow", "record", "observe"].includes(mode || "enforce");
 }
 
 /// The engine's answer as the plugin API takes it. Only `before_tool_call` can hold a call

@@ -16,7 +16,7 @@ What is Hermes' own here: as the Claude Code hook does, it attaches the local pr
 `terminal` command may run, read from the directory the command runs in.
 
 Environment: WITHHUMAN_CLIENT_ID (else ~/.config/withhuman/client-id), WITHHUMAN_KEY (else
-~/.config/withhuman/key), WITHHUMAN_REPO, WITHHUMAN_MODE (enforce | observe),
+~/.config/withhuman/key), WITHHUMAN_REPO, WITHHUMAN_MODE (enforce | shadow; else the mode the engine names),
 WITHHUMAN_HOOK_TIMEOUT (seconds for the whole run).
 
 Python 3.8 or later, standard library only; Windows and macOS.
@@ -37,7 +37,8 @@ except BaseException as error:  # noqa: BLE001
     # Nothing here can judge a call without the shared bridge: the deny is written by hand.
     print(f"WithHuman: {error}", file=sys.stderr)
     if (len(sys.argv) == 3 and sys.argv[2] == "pre_tool_call"
-            and os.environ.get("WITHHUMAN_MODE", "enforce") != "observe"):
+            and os.environ.get("WITHHUMAN_MODE", "enforce").strip().lower()
+            not in ("shadow", "record", "observe")):
         sys.stdout.buffer.write(json.dumps({"hookSpecificOutput": {
             "hookEventName": "PreToolUse", "permissionDecision": "deny",
             "permissionDecisionReason": "WithHuman could not check this call, so it was blocked",

@@ -385,6 +385,53 @@ class CodexHookTest(unittest.TestCase):
         self.assertEqual([body["withhuman_workdir"] for _, body in self.sent("PreToolUse")],
                          [str(self.project)] * 3)
 
+    WIDTH_COMMAND = ("google-chrome --headless --no-sandbox --disable-gpu "
+                     "--user-data-dir=$(mktemp -d) --window-size={w},950 "
+                     "--virtual-time-budget=2000 --dump-dom http://127.0.0.1:5173/")
+
+    def width_fixture(self):
+        """A Codex shadow session (#288): a script that renders the page at two widths, its
+        command a template inside a `.map` callback with no workdir, run twice in the turn."""
+        text = (HERE / "fixtures" / "code-mode-template-map.jsonl").read_text(encoding="utf-8")
+        text = text.replace("<project>", json.dumps(str(self.project))[1:-1])
+        self.append(*[json.loads(line) for line in text.splitlines()])
+
+    def test_finds_the_directory_of_a_template_command_inside_a_map(self):
+        self.width_fixture()
+        for n, width in enumerate([390, 1440, 390, 1440]):
+            result = self.pre(call_id=f"exec-{n}",
+                              tool_input={"command": self.WIDTH_COMMAND.format(w=width)})
+            self.assertEqual(result[:2], (0, None), result[2])
+        # No workdir argument: every run is in the turn's directory.
+        self.assertEqual([body["withhuman_workdir"] for _, body in self.sent("PreToolUse")],
+                         [str(self.project)] * 4)
+
+    def test_finds_the_directory_of_template_commands_whose_hooks_run_at_once(self):
+        # `Promise.allSettled` starts both calls together: one hook may wait on the other's lock.
+        self.width_fixture()
+        results = []
+        threads = [threading.Thread(target=lambda n=n, w=w: results.append(self.pre(
+            call_id=f"exec-{n}", tool_input={"command": self.WIDTH_COMMAND.format(w=w)})))
+            for n, w in enumerate([390, 1440])]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        for result in results:
+            self.assertEqual(result[:2], (0, None), result[2])
+        self.assertEqual([body["withhuman_workdir"] for _, body in self.sent("PreToolUse")],
+                         [str(self.project)] * 2)
+
+    def test_leaves_a_template_command_inside_a_map_unknown_in_two_directories(self):
+        self.width_fixture()
+        nested = self.nested.replace("\\", "\\\\")
+        template = self.WIDTH_COMMAND.format(w="${w}")
+        self.code_script(f"await Promise.allSettled([390,1440].map(w=>tools.exec_command("
+                         f"{{cmd:`{template}`,workdir:\"{nested}\"}})));")
+        self.assert_denied(self.pre(call_id="exec-9",
+                                    tool_input={"command": self.WIDTH_COMMAND.format(w=390)}))
+        self.assertEqual(self.sent("PreToolUse"), [])
+
     def test_never_guesses_the_directory_of_a_computed_call(self):
         nested = self.nested.replace("\\", "\\\\")
         self.code_script(

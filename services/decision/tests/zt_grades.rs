@@ -538,6 +538,32 @@ fn grades_tools_by_their_names() {
     assert_eq!(graded("mcp__atb__generate_blog_post", json!({})), Some("0"));
     assert_eq!(graded("mcp__atb__send_sms", json!({})), Some("2-1"));
     assert_eq!(graded("mcp__atb__delete_object", json!({})), Some("3-1"));
+    // A claude.ai artifact starts private and keeps its earlier versions: publishing one is a
+    // change to the user's own space, like editing it, not a publication.
+    for tool in [
+        "mcp__claude-artifacts__publish_files",
+        "mcp__claude-artifacts__publish_version",
+        "mcp__claude-artifacts__edit_version",
+        "mcp__claude-artifacts__upload_asset",
+    ] {
+        let graded = grade::grade(tool, &json!({"title": "Report"})).unwrap();
+        assert_eq!(
+            (graded.grade.as_str(), graded.reason),
+            ("2-1", "acts"),
+            "{tool}"
+        );
+    }
+    // Deleting an artifact, and publishing anywhere else, stay past undoing.
+    assert_eq!(
+        graded("mcp__claude-artifacts__delete_artifact", json!({})),
+        Some("3-1")
+    );
+    assert_eq!(
+        graded("mcp__wordpress__publish_post", json!({})),
+        Some("3-1")
+    );
+    assert_eq!(graded("mcp__npm__publish_package", json!({})), Some("3-1"));
+    assert_eq!(shell("npm publish"), "3-1");
     assert_eq!(graded("Task", json!({})), None);
     assert_eq!(graded("UIAction", json!({})), None);
 }
