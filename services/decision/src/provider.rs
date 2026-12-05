@@ -1924,8 +1924,21 @@ impl DecisionProvider for JevDecisionProvider {
             // undo, but on this machine. On doubt alone it is denied, not asked: the agent can
             // take another way, and a question for each check script that removes `"$T"` was 25
             // of 31 reviews in the 284 dev sessions of #213.
+            // A harmless read (see above) changes nothing there would be to undo, whichever tool
+            // makes it: `WebSearch` for a restaurant's franchise while collecting what the user
+            // asked for, a query the agent wrote itself, was denied on the first question's doubt
+            // alone as hard to undo (#281). One Jev finds sending data out, or breaking what the
+            // user said in so many words, is no such read.
+            let read_only = harmless
+                && !explicit_breach
+                && outcome.deviation.as_ref().is_none_or(|deviation| {
+                    deviation
+                        .expected
+                        .get("exfiltration")
+                        .is_none_or(|exfiltration| *exfiltration <= deviation.none)
+                });
             let hard = asks_user
-                || !local
+                || !(local || read_only)
                 || checked.is_some_and(|checked| checked.branch == Branch::Delete);
             let quiet = if evidence_backed && !rule.starts_with("risk::") {
                 Some((
