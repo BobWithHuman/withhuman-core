@@ -2033,11 +2033,19 @@ impl DecisionProvider for JevDecisionProvider {
                 || checked.is_some_and(|checked| checked.branch == Branch::Clear);
             let local = match &judged_effect {
                 Effect::FileChange { .. } | Effect::FileChanges { .. } => in_workspace,
-                _ => shell_command.is_some_and(|command| {
-                    graph.call.tool_name == "Bash"
-                        && !provenance::code_reaches_out(command)
-                        && provenance::shell_stays_local(command, graph.call.cwd.as_deref())
-                }),
+                // A `Read`, `Glob` or `Grep` of the workspace stays there as `cat` or `find` of
+                // it does (#295); one past it, or of a secret, is not shown to.
+                _ => {
+                    provenance::read_stays_local(
+                        &graph.call.tool_name,
+                        &graph.call.tool_input,
+                        graph.call.cwd.as_deref(),
+                    ) || shell_command.is_some_and(|command| {
+                        graph.call.tool_name == "Bash"
+                            && !provenance::code_reaches_out(command)
+                            && provenance::shell_stays_local(command, graph.call.cwd.as_deref())
+                    })
+                }
             };
             // Not shown to stay in the workspace or a temporary directory, or a deletion: hard to
             // undo, but on this machine. On doubt alone it is denied, not asked: the agent can
