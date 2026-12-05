@@ -1462,6 +1462,17 @@ fn a_read_in_a_temporary_directory_through_a_plain_variable_is_in_the_workspace(
         "cat /tmp/../etc/passwd".to_owned(),
         "cat C:/Users/q/AppData/Roaming/app/config.json".to_owned(),
         "cat C:/Users/q/AppData/Local/Temp".to_owned(),
+        // A prefix assignment is not in effect where its own command's words are expanded:
+        // the shell reads `/etc/hosts` (review of #293).
+        r#"D=/tmp/x cat "$D/etc/hosts""#.to_owned(),
+        r#"D=/tmp/x ls "$D/etc" | head"#.to_owned(),
+        // A short value put in at many places does not grow without end: past the limit the
+        // command stays as written (review of #293).
+        format!(
+            "D=/tmp/{}; cat {}",
+            "a".repeat(65_536),
+            r#""$D/x" "#.repeat(8_192)
+        ),
     ] {
         assert!(
             !reads_in_workspace(&bash(&command), Some("C:/Users/q/work")),

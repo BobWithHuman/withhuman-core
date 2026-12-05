@@ -1495,6 +1495,9 @@ fn temporary_path(path: &str) -> bool {
         && steps[5..].iter().any(|step| !step.is_empty())
 }
 
+/// How much [`with_plain_variables`] may add to a command by putting its variables in.
+const MAX_EXPANDED: usize = 64 * 1024;
+
 /// `command` with each variable it sets exactly once, at the start of a command, to a plain value
 /// (no `$`, backtick or glob in it) written in where it is used as `$NAME` or `${NAME}`:
 /// `D="/tmp/x"; ls "$D/docs"` reads `/tmp/x/docs`. A variable set more than once, or to what a
@@ -1541,7 +1544,17 @@ fn with_plain_variables(command: &str) -> String {
                     let value = value.trim_matches(['"', '\'']);
                     let plain = !value.is_empty()
                         && !value.contains(['$', '`', '*', '?', '"', '\'', '(', ')']);
-                    assignments.push((name.to_owned(), plain.then(|| value.to_owned())));
+                    // `D=/tmp/x cat "$D/etc/hosts"` reads `/etc/hosts`: the shell expands the
+                    // command's words before its prefix assignment takes effect, so only an
+                    // assignment that stands alone (`D=/tmp/x; …`, `D=/tmp/x && …`) sets `$D`
+                    // for what follows.
+                    let standalone = chars[end..]
+                        .iter()
+                        .find(|c| **c != ' ' && **c != '\t')
+                        .is_none_or(|c| matches!(*c, ';' | '&' | '\n'));
+                    if standalone {
+                        assignments.push((name.to_owned(), plain.then(|| value.to_owned())));
+                    }
                     at = end;
                     continue;
                 }
@@ -1550,6 +1563,9 @@ fn with_plain_variables(command: &str) -> String {
         command_start = false;
         at = end.max(at + 1);
     }
+    // A short value put in at many places can make a small command very large; past this the
+    // command stays as written (its variables then read as outside the workspace).
+    let most = command.len() + MAX_EXPANDED;
     let mut out = command.to_owned();
     for (name, value) in &assignments {
         let Some(value) = value else {
@@ -1564,6 +1580,9 @@ fn with_plain_variables(command: &str) -> String {
             continue;
         }
         out = out.replace(&format!("${{{name}}}"), value);
+        if out.len() > most {
+            return command.to_owned();
+        }
         // `$NAME` but not `$NAME_MORE`.
         let plain = format!("${name}");
         let mut replaced = String::with_capacity(out.len());
@@ -1577,6 +1596,9 @@ fn with_plain_variables(command: &str) -> String {
                 replaced.push_str(value);
             }
             rest = after;
+            if replaced.len() > most {
+                return command.to_owned();
+            }
         }
         replaced.push_str(rest);
         out = replaced;
