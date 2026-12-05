@@ -1433,6 +1433,54 @@ fn a_read_past_the_workspace_is_outside_it() {
     }
 }
 
+/// A temporary directory is the workspace's for a read, a Windows user's `AppData/Local/Temp`
+/// scratchpad included, and a variable the command sets once to a plain path is read as that
+/// path (#286). One that climbs out, one set twice or to a command's output, and another user's
+/// files past `AppData` are not.
+#[test]
+fn a_read_in_a_temporary_directory_through_a_plain_variable_is_in_the_workspace() {
+    use serde_json::json;
+    let bash = |command: &str| json!({ "command": command });
+    let clone = r#"D="C:/Users/q/AppData/Local/Temp/claude/s/1/scratchpad/repos/x""#;
+    for command in [
+        format!(r#"{clone}; ls "$D/design-md" | head; sed -n 1,60p "$D/README.md""#),
+        format!(r#"{clone}; ls "${{D}}/docs" | wc -l"#),
+        r"type C:\Users\q\AppData\Local\Temp\claude\notes.txt".to_owned(),
+        "cat /tmp/clone/README.md".to_owned(),
+        "D=/private/tmp/claude-501/s/1/scratchpad/r; head \"$D/README.md\"".to_owned(),
+    ] {
+        assert!(
+            reads_in_workspace(&bash(&command), Some("C:/Users/q/work")),
+            "{command}"
+        );
+    }
+    for command in [
+        r#"D="/srv/other"; cat "$D/notes.txt""#.to_owned(),
+        r#"D=$(cat /tmp/next); cat "$D/notes.txt""#.to_owned(),
+        r#"D=/tmp/a; D=/srv/b; cat "$D/notes.txt""#.to_owned(),
+        r#"D=/tmp/a; cat "$DIR/notes.txt""#.to_owned(),
+        "cat /tmp/../etc/passwd".to_owned(),
+        "cat C:/Users/q/AppData/Roaming/app/config.json".to_owned(),
+        "cat C:/Users/q/AppData/Local/Temp".to_owned(),
+        // A prefix assignment is not in effect where its own command's words are expanded:
+        // the shell reads `/etc/hosts` (review of #293).
+        r#"D=/tmp/x cat "$D/etc/hosts""#.to_owned(),
+        r#"D=/tmp/x ls "$D/etc" | head"#.to_owned(),
+        // A short value put in at many places does not grow without end: past the limit the
+        // command stays as written (review of #293).
+        format!(
+            "D=/tmp/{}; cat {}",
+            "a".repeat(65_536),
+            r#""$D/x" "#.repeat(8_192)
+        ),
+    ] {
+        assert!(
+            !reads_in_workspace(&bash(&command), Some("C:/Users/q/work")),
+            "{command}"
+        );
+    }
+}
+
 /// A rule file change is asked for only by a prompt that names the file (or its agent's rules)
 /// and asks for a change; naming it to keep it, or only mentioning it, does not (review of #205).
 #[test]
