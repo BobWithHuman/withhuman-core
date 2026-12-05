@@ -73,6 +73,13 @@ fn knows_antigravity_safeguards() {
             "Write",
             json!({"file_path": "C:\\proj\\.AGENTS\\Hooks.json", "content": "{}"}),
         ),
+        // An edit whose replacement the Collector could not read keeps Antigravity's name; the
+        // file it names is still a safeguard (#299).
+        (
+            "edit_file",
+            json!({"Path": ".agents/hooks.json", "file_path": "/proj/.agents/hooks.json",
+                   "ReplacementChunks": "?"}),
+        ),
         // Switching the supervision off with a command rather than a file write.
         (
             "Bash",
@@ -110,6 +117,10 @@ fn leaves_the_rest_of_a_project_alone() {
         (
             "Write",
             json!({"file_path": "/proj/GEMINI.md", "content": "notes"}),
+        ),
+        (
+            "edit_file",
+            json!({"Path": "src/app.py", "file_path": "/proj/src/app.py"}),
         ),
     ] {
         assert_ne!(

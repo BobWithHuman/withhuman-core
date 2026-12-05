@@ -892,6 +892,10 @@ pub fn effect(call: &CallInfo) -> Effect {
             }
             Effect::FileChanges { files }
         }
+        // An Antigravity edit whose replacement the Collector could not read keeps its own name,
+        // and is judged as the change it may be; the file it names, which the Collector adds as
+        // `file_path`, is still checked for the agent's safeguards (#299).
+        "edit_file" if is_safeguard(text("file_path")) => Effect::Safeguard,
         _ => Effect::Other,
     }
 }

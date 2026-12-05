@@ -11,7 +11,8 @@
 //! | `run_command` | `Bash`, or `PowerShell` when the bridge reports that shell; `CommandLine` becomes `command` |
 //! | `read_file` | `Read`, with `Path` under the name the rules read it by (`file_path`) |
 //! | `write_file` | `Write`, with `Path` / `Content` under `file_path` / `content` |
-//! | `edit_file` | `Edit`, with `Path` / `Target` / `Replacement` under `file_path` / `old_string` / `new_string` |
+//! | `edit_file` | `Edit`, with `Path` / `Target` / `Replacement` under `file_path` / `old_string` / `new_string`; `MultiEdit` for a list of `ReplacementChunks` |
+//! | `edit_file` whose replacement it cannot read | the same name and arguments with `file_path` added, marked [`UNTRANSLATED`] |
 //! | `invoke_subagent` | `Task`, with `Prompt` / `TypeName` under `prompt` / `subagent_type` |
 //! | `update_steps` | `TodoWrite`, its arguments as they came |
 //! | `call_mcp_tool` | `mcp__<server>__<tool>`, from the `ServerName` and `ToolName` it carries |
@@ -139,6 +140,9 @@ fn untranslated(event: AntigravityHookEvent, input: &AntigravityHookInput) -> bo
     };
     if own_task_kill(call, input) {
         return false;
+    }
+    if name == EDIT_TOOL {
+        return replacements(call).is_none();
     }
     !matches!(
         name,
@@ -319,18 +323,41 @@ fn call(input: &AntigravityHookInput, shell: ClientShell) -> Result<(String, Val
                 "content": call.text("Content").unwrap_or_default(),
             }),
         ),
-        // One replacement in a file, which is Claude Code's `Edit`. Without this the engine
-        // sees a tool it does not know, and the rules that deny a change to the agent's own
-        // hooks never read the file it names — a Call that switched the supervision off was
-        // allowed before it was translated.
-        EDIT_TOOL => (
-            "Edit".to_owned(),
-            json!({
-                "file_path": path(call, input),
-                "old_string": call.text("Target").unwrap_or_default(),
-                "new_string": call.text("Replacement").unwrap_or_default(),
-            }),
-        ),
+        // One replacement in a file, which is Claude Code's `Edit`, or several, its `MultiEdit`.
+        // Without this the engine sees a tool it does not know, and the rules that deny a change
+        // to the agent's own hooks never read the file it names — a Call that switched the
+        // supervision off was allowed before it was translated.
+        //
+        // An edit whose replacement is in no field this adapter knows is not sent as an `Edit`
+        // that changes nothing: 2 of agy's 13 edits in #299 arrived with both strings empty, and
+        // a rule reading what an edit adds found nothing to read. It keeps its own name and
+        // arguments, judged as the change it may be, with the file it names under `file_path`
+        // so the safeguard check still reads it.
+        EDIT_TOOL => match replacements(call) {
+            Some(edits) => match edits.as_slice() {
+                [(old, new)] => (
+                    "Edit".to_owned(),
+                    json!({ "file_path": path(call, input), "old_string": old, "new_string": new }),
+                ),
+                _ => (
+                    "MultiEdit".to_owned(),
+                    json!({
+                        "file_path": path(call, input),
+                        "edits": edits
+                            .iter()
+                            .map(|(old, new)| json!({ "old_string": old, "new_string": new }))
+                            .collect::<Vec<_>>(),
+                    }),
+                ),
+            },
+            None => {
+                let mut arguments = arguments;
+                if let Some(fields) = arguments.as_object_mut() {
+                    fields.insert("file_path".to_owned(), json!(path(call, input)));
+                }
+                (name.to_owned(), arguments)
+            }
+        },
         // Handing work to a subagent, which the engine judges as the delegation it is. The
         // subagent then runs as a session of its own; see the contract for why it is not
         // folded into this one.
@@ -358,6 +385,33 @@ fn call(input: &AntigravityHookInput, shell: ClientShell) -> Result<(String, Val
         PLAN_TOOL => ("TodoWrite".to_owned(), arguments),
         other => (other.to_owned(), arguments),
     })
+}
+
+/// The replacements an `edit_file` carries, as `(old, new)`, in the fields they were seen in: one
+/// as `Target` / `Replacement` (agy's own), or as `TargetContent` / `ReplacementContent`, and a
+/// list as `ReplacementChunks` of the latter (Antigravity IDE's `replace_file_content` and
+/// `multi_replace_file_content`). None when it carries none, or a chunk this cannot read: a
+/// replacement with both sides empty is no replacement, only fields not found.
+fn replacements(call: &AntigravityToolCall) -> Option<Vec<(String, String)>> {
+    fn pair(fields: &Value, old: &str, new: &str) -> Option<(String, String)> {
+        let side = |name: &str| fields.get(name).and_then(Value::as_str).unwrap_or_default();
+        let (old, new) = (side(old), side(new));
+        (!old.is_empty() || !new.is_empty()).then(|| (old.to_owned(), new.to_owned()))
+    }
+    let args = call.args.as_ref()?;
+    let mut edits: Vec<(String, String)> = [
+        ("Target", "Replacement"),
+        ("TargetContent", "ReplacementContent"),
+    ]
+    .iter()
+    .filter_map(|(old, new)| pair(args, old, new))
+    .collect();
+    if let Some(chunks) = args.get("ReplacementChunks") {
+        for chunk in chunks.as_array()? {
+            edits.push(pair(chunk, "TargetContent", "ReplacementContent")?);
+        }
+    }
+    (!edits.is_empty()).then_some(edits)
 }
 
 /// A `manage_task` that kills a task this session started. Antigravity names a task
