@@ -1,6 +1,7 @@
 use serde_json::{Value, json};
 use withhuman_common::origin::{
-    Origin, OriginContext, downloaded_paths, looks_rendered, tool_origin, tool_output,
+    Origin, OriginContext, downloaded_paths, is_own_plan_tool, looks_rendered, tool_origin,
+    tool_output,
 };
 
 fn origin(tool: &str, input: Value) -> Origin {
@@ -13,6 +14,26 @@ fn origin(tool: &str, input: Value) -> Origin {
             ..Default::default()
         },
     )
+}
+
+/// The agent's own plan tools echo what it wrote, MCP tools by name or not (#300).
+#[test]
+fn the_agents_own_plan_tools_are_local() {
+    for tool in [
+        "TodoWrite",
+        "mcp__ccd_turn__update_plan",
+        "mcp__ccd_turn__wrap_up",
+    ] {
+        assert!(is_own_plan_tool(tool), "{tool}");
+        assert_eq!(origin(tool, json!({})), Origin::Local, "{tool}");
+    }
+    for tool in ["mcp__ccd_turn__fetch", "mcp__notes__update_plan", "Bash"] {
+        assert!(!is_own_plan_tool(tool), "{tool}");
+    }
+    assert_eq!(
+        origin("mcp__notes__update_plan", json!({})),
+        Origin::External
+    );
 }
 
 #[test]

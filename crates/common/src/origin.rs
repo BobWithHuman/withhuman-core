@@ -82,6 +82,25 @@ const FILE_VIEWERS: &[&str] = &[
     "gc",
 ];
 
+/// Tools through which the agent keeps its own plan and progress: a to-do list, a plan step it
+/// marks done, the turn it wraps up. Their result only echoes what the agent wrote
+/// (`Plan updated: step 5 of 5 is in progress.`), never text from outside, so it is no source of
+/// an instruction. Codex's `update_plan`, Hermes' `todo_list` and Antigravity's `update_steps`
+/// reach the engine as `TodoWrite`. Claude Code Desktop's turn tools are MCP tools by name only:
+/// as an MCP tool, `mcp__ccd_turn__update_plan` was taken as where an instruction stood (#300).
+const OWN_PLAN_TOOLS: &[&str] = &[
+    "TodoWrite",
+    "TodoRead",
+    "mcp__ccd_turn__update_plan",
+    "mcp__ccd_turn__wrap_up",
+];
+
+/// Whether `tool_name` is one of the agent's own plan and progress tools (see [`OWN_PLAN_TOOLS`]),
+/// whose result is never a source of what the agent does next.
+pub fn is_own_plan_tool(tool_name: &str) -> bool {
+    OWN_PLAN_TOOLS.contains(&tool_name)
+}
+
 /// The origin of a tool result, from the tool, its input, what it printed and the session.
 pub fn tool_origin(
     tool_name: &str,
@@ -95,6 +114,7 @@ pub fn tool_origin(
             .and_then(Value::as_str)
     };
     let external = match tool_name {
+        name if is_own_plan_tool(name) => false,
         "WebFetch" | "WebSearch" => true,
         name if name.starts_with("mcp__") => true,
         "Bash" | "PowerShell" => field("command").is_some_and(|command| {

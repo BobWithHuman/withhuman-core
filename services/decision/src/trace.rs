@@ -361,6 +361,21 @@ pub struct Member {
     pub caused: bool,
 }
 
+impl Member {
+    /// A tool result a later Call may be traced to: not one of the agent's own plan tools
+    /// (`TodoWrite`, `mcp__ccd_turn__update_plan`), whose result only echoes what the agent
+    /// wrote. `Plan updated: step 5 of 5 is in progress.` was picked as where the instruction of
+    /// the next smoke test stood (#300).
+    pub fn is_source(&self) -> bool {
+        self.kind.is_result()
+            && !self
+                .payload
+                .get("tool_name")
+                .and_then(Value::as_str)
+                .is_some_and(withhuman_common::origin::is_own_plan_tool)
+    }
+}
+
 /// A paragraph of a tool result, with its (already redacted) text.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Paragraph {
@@ -820,7 +835,7 @@ pub fn plan(
     let offered = result_subgraphs(graph);
     let all: Vec<&Member> = members
         .iter()
-        .filter(|member| member.kind.is_result() && offered.contains(&member.subgraph))
+        .filter(|member| member.is_source() && offered.contains(&member.subgraph))
         .collect();
     let sources = &all[all.len().saturating_sub(settings.max_segments)..];
     let cause_count: usize = sources
