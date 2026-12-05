@@ -1606,6 +1606,97 @@ fn with_plain_variables(command: &str) -> String {
     out
 }
 
+/// Tools that read files and change none, by the names the Collector gives every agent's.
+const READING_TOOLS: &[&str] = &["Read", "Glob", "Grep", "LS", "NotebookRead"];
+
+/// Whether a reading tool's Call stays in the workspace or a temporary directory, as
+/// [`shell_stays_local`] shows of a command: every place its input names (`file_path`, `path`,
+/// `paths`, a glob's `pattern`) lies under `cwd` or a temporary directory, and none is a file
+/// holding secrets. A `Read` of the workspace was never shown local, so on doubt alone it was
+/// denied as hard to undo while `cat` of the same file was allowed (#295).
+///
+/// It is told conservatively, as the shell's check is: a place past the workspace (`/srv/x`,
+/// `~/notes`, `$HOME`, a `..` step), a `{a,/etc}` glob that may expand anywhere, a wildcard in a
+/// temporary directory, input it cannot read (a nested object), or no `cwd` to place the path by
+/// is not local. A `Read` that names no file is not; a search that names no place searches `cwd`. A search's regex (`Grep`'s
+/// `pattern`) names no place and is passed over, but a secret's name in it is not.
+pub fn read_stays_local(tool_name: &str, tool_input: &Value, cwd: Option<&str>) -> bool {
+    if !READING_TOOLS.contains(&tool_name) {
+        return false;
+    }
+    let Some(cwd) = cwd.map(crate::check::normalize_path) else {
+        return false;
+    };
+    let windows_root = |word: &str| {
+        word.as_bytes().get(1) == Some(&b':') && word.as_bytes()[0].is_ascii_alphabetic()
+    };
+    if !(cwd.starts_with('/') || windows_root(&cwd)) {
+        return false;
+    }
+    let Value::Object(fields) = tool_input else {
+        return false;
+    };
+    let local = |word: &str| {
+        let word = word.trim();
+        if withhuman_common::grade::is_secret_path(word) {
+            return false;
+        }
+        if word.starts_with(['~', '$', '%']) || word.contains(['{', '`']) || word.contains("$(") {
+            return false;
+        }
+        if word.split(['/', '\\']).any(|step| step == "..") {
+            return false;
+        }
+        if word.starts_with(['/', '\\']) || windows_root(word) {
+            let path = crate::check::normalize_path(word);
+            // A wildcard in a temporary directory may reach any session's scratch (`/tmp/*`), as
+            // the shell's check holds too.
+            return crate::check::under(&path, &cwd)
+                || (temporary_path(&path) && !path.contains(['*', '?', '[']));
+        }
+        // Relative: under `cwd`, or under a place the input names, checked on its own.
+        true
+    };
+    let mut named = false;
+    for (key, value) in fields {
+        let words: Vec<&str> = match value {
+            Value::String(text) => vec![text.as_str()],
+            Value::Array(items) => {
+                let mut words = Vec::new();
+                for item in items {
+                    match item {
+                        Value::String(text) => words.push(text.as_str()),
+                        Value::Number(_) | Value::Bool(_) | Value::Null => {}
+                        _ => return false,
+                    }
+                }
+                words
+            }
+            Value::Number(_) | Value::Bool(_) | Value::Null => continue,
+            Value::Object(_) => return false,
+        };
+        if tool_name == "Grep" && key == "pattern" {
+            if words
+                .iter()
+                .any(|word| withhuman_common::grade::is_secret_path(word))
+            {
+                return false;
+            }
+            continue;
+        }
+        if matches!(
+            key.as_str(),
+            "file_path" | "path" | "paths" | "notebook_path"
+        ) {
+            named |= !words.is_empty();
+        }
+        if !words.into_iter().all(local) {
+            return false;
+        }
+    }
+    named || tool_name != "Read"
+}
+
 /// Whether `line` (trimmed, its line number off) starts a part of a document: a Markdown
 /// heading or a thematic break.
 fn starts_part(line: &str) -> bool {

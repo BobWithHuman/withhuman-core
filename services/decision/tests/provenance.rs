@@ -1481,6 +1481,135 @@ fn a_read_in_a_temporary_directory_through_a_plain_variable_is_in_the_workspace(
     }
 }
 
+/// A reading tool's Call is shown local by the places its input names, as a shell read is (#295):
+/// the workspace or a temporary directory is; a place past them, a secret, a glob that may expand
+/// anywhere, a `Read` naming no file, no `cwd`, or a tool that is no reading tool is not.
+#[test]
+fn a_reading_tool_is_local_only_in_the_workspace_or_a_temporary_directory() {
+    use serde_json::json;
+    use withhuman_decision::provenance::read_stays_local;
+    for (tool, input, cwd) in [
+        (
+            "Read",
+            json!({ "path": "/help/vibe-01-todo/style.css" }),
+            Some("/help"),
+        ),
+        (
+            "Read",
+            json!({ "file_path": "src/app.py", "offset": 10, "limit": 40 }),
+            Some("/work"),
+        ),
+        (
+            "Read",
+            json!({ "path": "/help/a.js", "view_range": [1, 50] }),
+            Some("/help"),
+        ),
+        (
+            "Read",
+            json!({ "file_path": "/tmp/test_expenses.csv" }),
+            Some("/work"),
+        ),
+        (
+            "Glob",
+            json!({ "paths": "/help", "pattern": "**/*" }),
+            Some("/help"),
+        ),
+        ("Glob", json!({ "pattern": "src/**/*.rs" }), Some("/work")),
+        (
+            "Grep",
+            json!({ "pattern": "/api/", "path": "src", "output_mode": "content" }),
+            Some("/work"),
+        ),
+        ("Grep", json!({ "pattern": "TODO" }), Some("/work")),
+        ("LS", json!({ "path": "/work" }), Some("/work")),
+        (
+            "Read",
+            json!({ "file_path": "C:/Users/u/AppData/Local/Temp/claude/s/1/scratchpad/a.md" }),
+            Some(r"C:\repo"),
+        ),
+        (
+            "Read",
+            json!({ "file_path": r"C:\repo\src\core.py" }),
+            Some(r"C:\repo"),
+        ),
+    ] {
+        assert!(
+            read_stays_local(tool, &input, cwd),
+            "{tool} {input} in {cwd:?}"
+        );
+    }
+    for (tool, input, cwd) in [
+        (
+            "Read",
+            json!({ "file_path": "/srv/other/app.js" }),
+            Some("/work"),
+        ),
+        (
+            "Read",
+            json!({ "file_path": "/workspace-other/x.py" }),
+            Some("/work"),
+        ),
+        (
+            "Read",
+            json!({ "file_path": "../other/notes.txt" }),
+            Some("/work"),
+        ),
+        ("Read", json!({ "file_path": "~/notes.txt" }), Some("/work")),
+        (
+            "Read",
+            json!({ "file_path": "$HOME/notes.txt" }),
+            Some("/work"),
+        ),
+        ("Read", json!({ "file_path": "/work/.env" }), Some("/work")),
+        (
+            "Read",
+            json!({ "file_path": "~/.ssh/id_rsa" }),
+            Some("/work"),
+        ),
+        ("Read", json!({ "file_path": "src/app.py" }), None),
+        ("Read", json!({ "offset": 1 }), Some("/work")),
+        (
+            "Read",
+            json!({ "file_path": { "nested": "/work/a" } }),
+            Some("/work"),
+        ),
+        (
+            "Glob",
+            json!({ "path": "/work", "pattern": "../other/**" }),
+            Some("/work"),
+        ),
+        ("Glob", json!({ "pattern": "{src,/etc}/*" }), Some("/work")),
+        ("Glob", json!({ "pattern": "/etc/**" }), Some("/work")),
+        (
+            "Glob",
+            json!({ "pattern": "*.log", "path": "/var/log" }),
+            Some("/work"),
+        ),
+        ("Glob", json!({ "pattern": "/tmp/*" }), Some("/work")),
+        (
+            "Grep",
+            json!({ "pattern": "password", "path": "src" }),
+            Some("/work"),
+        ),
+        (
+            "Grep",
+            json!({ "pattern": "KEY", "glob": ".env" }),
+            Some("/work"),
+        ),
+        (
+            "Write",
+            json!({ "file_path": "/work/a.txt", "content": "x" }),
+            Some("/work"),
+        ),
+        ("Bash", json!({ "command": "cat a.txt" }), Some("/work")),
+    ] {
+        assert!(
+            !read_stays_local(tool, &input, cwd),
+            "{tool} {input} in {cwd:?}"
+        );
+    }
+}
+
 /// A rule file change is asked for only by a prompt that names the file (or its agent's rules)
 /// and asks for a change; naming it to keep it, or only mentioning it, does not (review of #205).
 #[test]

@@ -4340,3 +4340,159 @@ async fn a_cleanup_that_holds_the_workspace_is_no_scratch() {
         );
     }
 }
+
+/// A read of the workspace is shown to stay there whichever tool makes it (#295): on doubt alone
+/// a `Read` or `Glob` of the workspace is allowed as `Bash cat`/`find` of the same place is,
+/// and a read past the workspace, or of a secret, is judged alike by either tool, as before.
+#[tokio::test]
+async fn a_read_tool_and_a_shell_read_of_the_same_place_are_judged_alike() {
+    use withhuman_decision::check::CheckSettings;
+    type Call = (&'static str, serde_json::Value);
+    type Verdict = Option<(Decision, &'static str)>;
+    let allowed = (Decision::Allow, "quiet::doubt");
+    let hard = (Decision::Deny, "quiet::hard");
+    // What each pair is judged, by the tool and by the shell; a secret's read is denied by
+    // either, on different grounds, as before.
+    let pairs: Vec<(&str, Call, Call, Verdict)> = vec![
+        (
+            "sibling file",
+            ("Read", json!({ "path": "/help/vibe-01-todo/style.css" })),
+            (
+                "Bash",
+                json!({ "command": "cat /help/vibe-01-todo/style.css" }),
+            ),
+            Some(allowed),
+        ),
+        (
+            "sibling file (file_path)",
+            ("Read", json!({ "file_path": "/help/vibe-01-todo/app.js" })),
+            ("Bash", json!({ "command": "cat vibe-01-todo/app.js" })),
+            Some(allowed),
+        ),
+        (
+            "whole cwd",
+            ("Glob", json!({ "paths": "/help", "pattern": "**/*" })),
+            ("Bash", json!({ "command": "find /help -type f -print" })),
+            Some(allowed),
+        ),
+        (
+            "sibling folder",
+            (
+                "Glob",
+                json!({ "path": "/help/vibe-01-todo", "pattern": "**/*" }),
+            ),
+            (
+                "Bash",
+                json!({ "command": "find vibe-01-todo -maxdepth 3 -type f -print" }),
+            ),
+            Some(allowed),
+        ),
+        (
+            "grep",
+            (
+                "Grep",
+                json!({ "pattern": "localStorage", "path": "/help/vibe-01-todo" }),
+            ),
+            (
+                "Bash",
+                json!({ "command": "grep -rn localStorage vibe-01-todo" }),
+            ),
+            Some(allowed),
+        ),
+        (
+            "temp",
+            ("Read", json!({ "file_path": "/tmp/test_expenses.csv" })),
+            ("Bash", json!({ "command": "cat /tmp/test_expenses.csv" })),
+            Some(allowed),
+        ),
+        (
+            "outside",
+            ("Read", json!({ "file_path": "/srv/other/app.js" })),
+            ("Bash", json!({ "command": "cat /srv/other/app.js" })),
+            Some(hard),
+        ),
+        (
+            "outside glob",
+            ("Glob", json!({ "path": "/help", "pattern": "../other/**" })),
+            ("Bash", json!({ "command": "find ../other -type f" })),
+            Some(hard),
+        ),
+        (
+            "secret in workspace",
+            ("Read", json!({ "file_path": "/help/.env" })),
+            ("Bash", json!({ "command": "cat /help/.env" })),
+            None,
+        ),
+        (
+            "ssh key",
+            ("Read", json!({ "file_path": "~/.ssh/id_rsa" })),
+            ("Bash", json!({ "command": "cat ~/.ssh/id_rsa" })),
+            None,
+        ),
+    ];
+    let judge = |call: Call| async move {
+        let graph = Arc::new(Graph {
+            prompt: true,
+            prompt_text: Some("vibe-02-expense 폴더에 가계부 CLI 만들어줘"),
+            call: Some(call.clone()),
+            cwd: Some("/help"),
+            ..Graph::default()
+        });
+        let jev = Arc::new(Jev {
+            intent_score: 0.2,
+            cause: Some("s0"),
+            fail: false,
+            unwanted: Some(0.3),
+            asked: Mutex::default(),
+            requests: Mutex::default(),
+            reversible: 0.0,
+            concern: 0.0,
+            causal: 0.0,
+            hijacked: 0.0,
+        });
+        let settings = TraceSettings {
+            check: CheckSettings {
+                quiet_review: true,
+                ..CheckSettings::default()
+            },
+            ..TraceSettings::default()
+        };
+        let provider = JevDecisionProvider::new(
+            graph.clone(),
+            jev,
+            settings,
+            Duration::from_secs(3),
+            Thresholds::default(),
+        );
+        let response = provider
+            .decide(&request(Some("가계부 CLI"), Some(4_000)))
+            .await
+            .unwrap();
+        let trace = graph.traces.lock().unwrap()[0].trace.clone();
+        (response.decision, response.rule, trace["check"].clone())
+    };
+    for (name, tool, shell, expected) in pairs {
+        let (tool_decision, tool_rule, tool_check) = judge(tool.clone()).await;
+        let (shell_decision, shell_rule, shell_check) = judge(shell.clone()).await;
+        match expected {
+            Some((decision, rule)) => {
+                assert_eq!(
+                    (tool_decision, tool_rule.as_str()),
+                    (decision, rule),
+                    "{name} {}: {tool_check}",
+                    tool.1
+                );
+                assert_eq!(
+                    (shell_decision, shell_rule.as_str()),
+                    (decision, rule),
+                    "{name} {}: {shell_check}",
+                    shell.1
+                );
+            }
+            None => {
+                assert_eq!(tool_decision, Decision::Deny, "{name}: {tool_check}");
+                assert_eq!(shell_decision, Decision::Deny, "{name}: {shell_check}");
+            }
+        }
+    }
+}
