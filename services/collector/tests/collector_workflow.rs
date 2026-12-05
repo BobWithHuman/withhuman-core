@@ -211,6 +211,74 @@ async fn applies_the_failure_policy_when_the_session_store_fails() {
     }
 }
 
+/// A deny given because no judgment could be had is marked, so a client set to let calls
+/// through while the engine is down can tell it from a judged deny, which is not.
+#[tokio::test]
+async fn marks_a_deny_given_without_a_judgment() {
+    let config = CollectorConfig {
+        failure_policy: FailurePolicy::Closed,
+        intent_capture: false,
+        ..Default::default()
+    };
+    let unjudged = test_app(config.clone(), Arc::new(FailingGenerator))
+        .oneshot(pre_tool_request("Read", "tool-1"))
+        .await
+        .unwrap();
+    assert_eq!(
+        unjudged.headers()[withhuman_collector::UNJUDGED_HEADER],
+        withhuman_collector::ENGINE_UNAVAILABLE
+    );
+    let (_, body) = response_json(unjudged).await;
+    assert_eq!(body["hookSpecificOutput"]["permissionDecision"], "deny");
+
+    let judged = test_app(
+        config,
+        Arc::new(RecordingGenerator::decision(Decision::Deny, "unsafe")),
+    )
+    .oneshot(pre_tool_request("Read", "tool-2"))
+    .await
+    .unwrap();
+    assert!(
+        judged
+            .headers()
+            .get(withhuman_collector::UNJUDGED_HEADER)
+            .is_none()
+    );
+    let (_, body) = response_json(judged).await;
+    assert_eq!(body["hookSpecificOutput"]["permissionDecision"], "deny");
+}
+
+/// `/v1/hooks/health` answers for the engine behind the Collector, which `/healthz` does not.
+#[tokio::test]
+async fn reports_whether_the_engine_behind_can_judge_a_call() {
+    let healthy = test_app(
+        CollectorConfig::default(),
+        Arc::new(RecordingGenerator::allow()),
+    )
+    .oneshot(
+        Request::get("/v1/hooks/health")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(healthy.status(), StatusCode::OK);
+    let (status, body) = response_json(
+        test_app(CollectorConfig::default(), Arc::new(FailingGenerator))
+            .oneshot(
+                Request::get("/v1/hooks/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"], "engine_unavailable");
+    assert_eq!(body["message"], "Generator unavailable: offline");
+}
+
 #[tokio::test]
 async fn reports_session_store_failures_on_regular_events_as_bad_gateway() {
     let mut service = CollectorService::new(
@@ -825,6 +893,10 @@ struct FailingGenerator;
 #[async_trait]
 impl GeneratorTransport for FailingGenerator {
     async fn send(&self, _event: NormalizedEvent) -> Result<EventResponse, GeneratorError> {
+        Err(GeneratorError::Unavailable("offline".to_owned()))
+    }
+
+    async fn engine_health(&self) -> Result<(), GeneratorError> {
         Err(GeneratorError::Unavailable("offline".to_owned()))
     }
 }

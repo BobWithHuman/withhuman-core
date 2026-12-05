@@ -467,12 +467,29 @@ class CodexHookTest(unittest.TestCase):
         self.assertEqual(len(self.sent("MessageDisplay")), 1)
         self.assertGreater(json.loads(state_path.read_text())["offset"], 0)
 
-    def test_an_unconfirmed_server_error_requires_a_new_session(self):
+    def test_a_server_error_is_resent_under_the_same_delivery_id(self):
+        # The engine behind the Collector was down: the event stays in the outbox, and once the
+        # engine is back it goes again under its ID (the engine tells a 409 when it had applied
+        # part of it) and the call is judged.
         self.append(message("m1", INTENT), shell_call("call_1", "Get-ChildItem", str(self.project)))
         Collector.status = 502
         self.assert_denied(self.pre())
         Collector.status = 200
+        self.assertEqual(self.pre()[:2], (0, None))
+        ids = [headers.get("x-withhuman-event")
+               for event, headers, _ in Collector.received if event == "MessageDisplay"]
+        self.assertEqual(len(ids), 2)
+        self.assertEqual(ids[0], ids[1])
+        self.assertEqual(len(self.sent("PreToolUse")), 1)
+
+    def test_an_unfinished_receipt_requires_a_new_session(self):
+        self.append(message("m1", INTENT), shell_call("call_1", "Get-ChildItem", str(self.project)))
+        Collector.status = 409
         self.assert_denied(self.pre())
+        Collector.status = 200
+        _, out, _ = self.pre()
+        self.assertIn("start a new Codex session",
+                      out["hookSpecificOutput"]["permissionDecisionReason"])
         self.assertEqual(self.sent("PreToolUse"), [])
         self.assertEqual(len(self.sent("MessageDisplay")), 1)
 

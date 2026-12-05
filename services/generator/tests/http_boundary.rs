@@ -82,6 +82,46 @@ async fn health_reflects_graph_store_readiness() {
 }
 
 #[tokio::test]
+async fn engine_health_reports_the_graph_store_and_decision() {
+    let decision = |fail| {
+        Arc::new(RecordingDecisionClient {
+            requests: Arc::default(),
+            fail,
+        })
+    };
+    let ask = |service| async move {
+        let response = app(service)
+            .oneshot(Request::get("/v1/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        (status, serde_json::from_slice::<Value>(&body).unwrap())
+    };
+
+    let (status, _) = ask(GeneratorService::from_shared_with_decision(
+        Arc::new(RecordingRepository::default()),
+        decision(false),
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = ask(GeneratorService::from_shared_with_decision(
+        Arc::new(UnavailableRepository),
+        decision(false),
+    ))
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"], "graph_store_unavailable");
+    let (status, body) = ask(GeneratorService::from_shared_with_decision(
+        Arc::new(RecordingRepository::default()),
+        decision(true),
+    ))
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"], "decision_unavailable");
+}
+
+#[tokio::test]
 async fn serves_generator_openapi_and_swagger_ui() {
     let router = app(GeneratorService::new(RecordingRepository::default()));
     let specification = router
@@ -435,5 +475,12 @@ impl DecisionClient for RecordingDecisionClient {
                 error: None,
             }),
         })
+    }
+
+    async fn health(&self) -> Result<(), DecisionError> {
+        match self.fail {
+            true => Err(DecisionError::Unavailable("offline".to_owned())),
+            false => Ok(()),
+        }
     }
 }

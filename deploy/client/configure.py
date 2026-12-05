@@ -1387,8 +1387,8 @@ def main():
                              "user and folder of the device (managed; needs administrator rights)")
     parser.add_argument("--on-unreachable", choices=["deny", "allow"], default="deny",
                         help="with --scope user: what a tool call gets while the engine cannot be "
-                             "reached; deny (default), or allow for a person's own engine on their "
-                             "own machine")
+                             "reached or cannot judge it (its Generator or Decision is down); deny "
+                             "(default), or allow for a person's own engine on their own machine")
     parser.add_argument("--reset", nargs="*", metavar="FOLDER",
                         help="take every WithHuman setup out: the managed one, this user's, and "
                              "the project ones of the folders named; client IDs are kept")

@@ -151,7 +151,7 @@ class CopilotBridge(bridge.Bridge):
                 # Parallel calls each run a hook of their own, at the same time.
                 raise bridge.BridgeError("session lock unavailable")
             if session.state.get("resync_required"):
-                raise bridge.BridgeError(
+                raise bridge.ResyncRequired(
                     "session resync required; start a new Copilot session")
             self.drain(session, collector)
             confirmed = copy.deepcopy(session.state)

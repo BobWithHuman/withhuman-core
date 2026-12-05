@@ -19,13 +19,17 @@ HOOK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pre-tool-use.py
 class Collector(http.server.BaseHTTPRequestHandler):
     received = []
     answer = b""
+    status = 200
+    headers_out = {}
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
         # Header names are compared without case, as HTTP has them.
         headers = {name.lower(): value for name, value in self.headers.items()}
         Collector.received.append((headers, json.loads(body)))
-        self.send_response(200)
+        self.send_response(Collector.status)
+        for name, value in Collector.headers_out.items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(Collector.answer)
 
@@ -47,6 +51,8 @@ class PreToolUseHookTest(unittest.TestCase):
     def setUp(self):
         Collector.received.clear()
         Collector.answer = b""
+        Collector.status = 200
+        Collector.headers_out = {}
         self.workspace = tempfile.mkdtemp()
         self.write("scripts/run.py", "print('run')\n")
         self.write("skill/tool.sh", "echo tool\n")
@@ -274,6 +280,39 @@ class PreToolUseHookTest(unittest.TestCase):
         # A reachable engine still judges the call.
         self.run_hook(self.bash("ls"), home=home, hook=hook)
         self.assertEqual(Collector.received[-1][1]["tool_name"], "Bash")
+
+    def unjudged_deny(self, status=200):
+        """The Collector denies because the engine behind it could not judge the call."""
+        Collector.status = status
+        Collector.headers_out = {"x-withhuman-unjudged": "engine_unavailable"}
+        Collector.answer = json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse", "permissionDecision": "deny",
+            "permissionDecisionReason": "Generator unavailable: connection refused"}}).encode()
+
+    def test_a_user_setup_that_allows_lets_an_unjudged_deny_through(self):
+        home, hook = self.user_setup()
+        for status in (200, 503):
+            self.unjudged_deny(status)
+            result = self.run_hook(self.bash("ls"), home=home, hook=hook)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, b"", status)
+            self.assertIn(b"could not judge", result.stderr)
+
+    def test_an_unjudged_deny_still_blocks_a_setup_that_denies(self):
+        home, hook = self.user_setup(marker=b"deny\n")
+        self.unjudged_deny()
+        result = self.run_hook(self.bash("ls"), home=home, hook=hook)
+        output = json.loads(result.stdout)["hookSpecificOutput"]
+        self.assertEqual(output["permissionDecision"], "deny")
+
+    def test_a_judged_deny_blocks_a_setup_that_allows(self):
+        home, hook = self.user_setup()
+        Collector.answer = json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse", "permissionDecision": "deny",
+            "permissionDecisionReason": "blocked by policy"}}).encode()
+        result = self.run_hook(self.bash("ls"), home=home, hook=hook)
+        output = json.loads(result.stdout)["hookSpecificOutput"]
+        self.assertEqual(output["permissionDecisionReason"], "blocked by policy")
 
     def test_a_marker_that_is_not_text_denies(self):
         home, hook = self.user_setup(marker=b"\xff\xfe allow")

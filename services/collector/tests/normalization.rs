@@ -502,7 +502,7 @@ async fn reports_an_unreadable_generator_cursor() {
         )
         .await;
 
-    assert!(matches!(result, Err(NormalizeError::History(_))));
+    assert!(matches!(result, Err(NormalizeError::Cursor(_))));
 }
 
 /// The cwd, prompt id and remembered tool inputs of a session the Collector lost come back from

@@ -279,6 +279,28 @@ class AntigravityHookTest(unittest.TestCase):
                 self.assertEqual(code, 0, label)
                 self.assertEqual(out, {"decision": "deny", "reason": BLOCKED}, label)
 
+    def test_a_conversation_is_judged_again_once_the_engine_is_back(self):
+        """A 502 while the engine behind the Collector is down does not end the conversation:
+        the event it failed goes again, under its ID, once the engine answers."""
+        Collector.status = 502
+        self.assertEqual(self.hook("SessionStart")[:2], (0, None))
+        Collector.status = 200
+        Collector.answers["PreToolUse"] = decision("deny", "judged")
+        self.assertEqual(self.call()[1], {"decision": "deny", "reason": "judged"})
+        ids = [headers.get("x-withhuman-event")
+               for event, headers, _ in Collector.received if event == "SessionStart"]
+        self.assertEqual(len(ids), 2)
+        self.assertEqual(ids[0], ids[1])
+
+    def test_a_conversation_the_engine_lost_says_to_start_a_new_one(self):
+        Collector.status = 409
+        self.assertEqual(self.hook("SessionStart")[:2], (0, None))
+        Collector.status = 200
+        _, out, _ = self.call()
+        self.assertEqual(out["decision"], "deny")
+        self.assertIn("start a new Antigravity session", out["reason"])
+        self.assertEqual(self.sent("PreToolUse"), [])
+
     def test_an_event_that_blocks_nothing_reports_a_failure_without_blocking(self):
         Collector.status = 500
         code, out, stderr = self.hook("PostToolUse", {

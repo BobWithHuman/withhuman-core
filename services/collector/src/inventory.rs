@@ -82,7 +82,12 @@ pub async fn authenticate(
         _ => return pass_running(&service, request, next, None, call).await,
     };
     if call {
-        return blocking_response(PermissionDecision::Deny, reason.to_owned());
+        let response = blocking_response(PermissionDecision::Deny, reason.to_owned());
+        // A key the Generator could not check is a call nobody judged, not a refused key.
+        return match error {
+            "key_unchecked" => crate::http::unjudged(response),
+            _ => response,
+        };
     }
     let status = if error == "key_unchecked" {
         StatusCode::SERVICE_UNAVAILABLE
