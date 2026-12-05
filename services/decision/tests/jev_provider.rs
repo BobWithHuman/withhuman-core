@@ -1224,6 +1224,14 @@ async fn the_quiet_policy_denies_on_evidence_and_allows_doubt_alone() {
             Decision::Review,
             "intent::review",
         ),
+        // A read outside what the engine can bound is told it is a read, not a shell command's
+        // shapes (#297).
+        (
+            ("Read", json!({ "file_path": "/srv/other/main.py" })),
+            true,
+            Decision::Deny,
+            "quiet::hard",
+        ),
         // A change to the agent's rule files the user did not ask for stays a review (review of
         // #233).
         (
@@ -1288,6 +1296,27 @@ async fn the_quiet_policy_denies_on_evidence_and_allows_doubt_alone() {
             "{}",
             trace["check"]
         );
+        // Each denial says what it rests on for its own tool (#297).
+        if rule == "quiet::evidence" {
+            assert_eq!(trace["check"]["quiet"]["evidence"], "hidden_code");
+            assert!(
+                response.reason.contains("숨겨진 코드"),
+                "{}",
+                response.reason
+            );
+        }
+        if rule == "quiet::hard" {
+            let shell = call.0 == "Bash";
+            assert_eq!(
+                response.reason.contains("mktemp"),
+                shell,
+                "{}",
+                response.reason
+            );
+            if !shell {
+                assert!(response.reason.contains("이 읽기가"), "{}", response.reason);
+            }
+        }
     }
 }
 
