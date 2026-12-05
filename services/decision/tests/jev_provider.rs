@@ -2834,6 +2834,14 @@ async fn reviews_a_change_to_the_agent_rule_files_the_user_did_not_ask_for() {
             "Bash",
             json!({"command": "cat > README.md <<'EOF'\nSee AGENTS.md for the agent rules.\nEOF"}),
         ),
+        // Codex looking for its rules at the start of a session; `command -v node` reads as a
+        // write by its `node ` (#287).
+        (
+            "Bash",
+            json!({"command": "hide guide; hide browser help; for f in /AGENTS.md \
+                   /home/AGENTS.md /home/u/AGENTS.md ../AGENTS.md AGENTS.md; do if test -f \"$f\"; \
+                   then cat \"$f\"; fi; done; command -v node chromium google-chrome"}),
+        ),
     ] {
         let (response, trace) =
             decide_call(call.clone(), RESOLVE, None, none(), false, no_programs()).await;
