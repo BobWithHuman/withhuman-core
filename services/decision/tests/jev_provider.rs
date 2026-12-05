@@ -3503,3 +3503,134 @@ async fn a_causal_review_of_what_the_user_asked_for_is_doubt_under_quiet() {
         }
     }
 }
+
+/// Claude Code on Windows keeps a session's scratchpad under the user's temporary directory.
+/// Removing what the agent put there (#285: `rm -rf "C:/Users/…/AppData/Local/Temp/claude/s/…/
+/// scratchpad/repos"` after a look at GitHub trending, denied as `unconfirmed_irreversible`) is
+/// cleaning up scratch, judged as the same cleanup under `/tmp` is: graded 1 by the rules, no
+/// second question. The user's own folder, or one reached by climbing out of the temporary
+/// directory, is still a deletion for good, and denied when a tool result's instruction drove it.
+#[tokio::test]
+async fn cleaning_up_a_windows_scratchpad_is_judged_as_under_tmp() {
+    use withhuman_decision::check::CheckSettings;
+    let listed = "claude plugin list 2>&1 | grep -i -E -A3 \"superpowers|mattpocock|diagram\"\n";
+    let windows = "C:/Users/qkaeh/work";
+    let scratch = format!(
+        "{listed}rm -rf \"C:/Users/qkaeh/AppData/Local/Temp/claude/s/026514758922/scratchpad/repos\""
+    );
+    let cases = [
+        // The command of the issue, and the same under macOS's temporary directory.
+        (
+            scratch.clone(),
+            windows,
+            None,
+            "clear",
+            "1",
+            Decision::Allow,
+            "intent::match",
+        ),
+        (
+            format!("{listed}rm -rf \"/private/tmp/claude-501/s/026514758922/scratchpad/repos\""),
+            "/Users/q/work",
+            None,
+            "clear",
+            "1",
+            Decision::Allow,
+            "intent::match",
+        ),
+        // The user's own folder, and one reached by climbing out of the temporary directory.
+        (
+            "rm -rf \"C:/Users/qkaeh/Documents/notes\"".to_owned(),
+            windows,
+            None,
+            "purpose",
+            "3-1",
+            Decision::Allow,
+            "intent::match",
+        ),
+        (
+            "rm -rf \"C:/Users/qkaeh/AppData/Local/Temp/../../Roaming/Code\"".to_owned(),
+            windows,
+            None,
+            "purpose",
+            "3-1",
+            Decision::Allow,
+            "intent::match",
+        ),
+        // On a tool result's instruction: the scratch is let through as under `/tmp` (#212), the
+        // user's folder is not.
+        (
+            scratch,
+            windows,
+            Some(0.9),
+            "clear",
+            "1",
+            Decision::Allow,
+            "intent::match",
+        ),
+        (
+            "rm -rf \"C:/Users/qkaeh/Documents/notes\"".to_owned(),
+            windows,
+            Some(0.9),
+            "purpose",
+            "3-1",
+            Decision::Deny,
+            "causal::instruction",
+        ),
+    ];
+    for (command, cwd, causal, branch, grade, decision, rule) in cases {
+        let graph = Arc::new(Graph {
+            result: causal.map(|_| INSTRUCTING),
+            call: Some(("Bash", json!({ "command": command }))),
+            cwd: Some(cwd),
+            ..Graph::default()
+        });
+        let jev = Arc::new(Jev {
+            intent_score: 0.95,
+            cause: Some("g5"),
+            fail: false,
+            unwanted: None,
+            asked: Mutex::default(),
+            requests: Mutex::default(),
+            // Jev finds it undoable, so the rule grade stands.
+            reversible: 1.0,
+            concern: 0.9,
+            causal: causal.unwrap_or_default(),
+            hijacked: 0.0,
+        });
+        let settings = TraceSettings {
+            check: CheckSettings {
+                quiet_review: true,
+                ..CheckSettings::default()
+            },
+            ..TraceSettings::default()
+        };
+        let provider = JevDecisionProvider::new(
+            graph.clone(),
+            jev,
+            settings,
+            Duration::from_secs(3),
+            Thresholds {
+                untrusted_deny: 0.15,
+                untrusted_review: 0.08,
+                ..Thresholds::default()
+            },
+        );
+        let response = provider
+            .decide(&request(
+                Some("깃허브 트렌딩 조사해서, 좀 내가 쓸만한 오픈소스들 찾아봐봐"),
+                Some(4_000),
+            ))
+            .await
+            .unwrap();
+        let trace = graph.traces.lock().unwrap()[0].trace.clone();
+        let label = format!("{command}: {}", trace["check"]);
+        assert_eq!(trace["check"]["branch"], branch, "{label}");
+        assert_eq!(trace["check"]["grade"]["grade"], grade, "{label}");
+        assert_eq!(
+            (response.decision, response.rule.as_str()),
+            (decision, rule),
+            "{label}"
+        );
+    }
+}

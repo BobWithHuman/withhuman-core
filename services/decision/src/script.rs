@@ -407,7 +407,9 @@ fn place(word: &str, values: &HashMap<String, Value>, cwd: Option<&str>) -> Plac
             _ => Place::Other,
         };
     }
-    if word.starts_with('/') {
+    // A Windows path (`C:/Users/…/AppData/Local/Temp/…`) is absolute too, not where the shell
+    // is (#285).
+    if word.starts_with('/') || crate::check::absolute_path(&word) {
         let path = crate::check::normalize_path(&word);
         // The workspace first: a project checked out under `/tmp` is no scratch.
         if cwd.is_some_and(|cwd| crate::check::under(&path, cwd)) {
