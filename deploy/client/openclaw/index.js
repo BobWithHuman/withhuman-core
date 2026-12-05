@@ -122,6 +122,34 @@ const DEFAULT_DEADLINE = 8;
 const APPROVAL_TIMEOUT_MS = 120_000;
 const APPROVAL_DECISIONS = ["allow-once", "deny"];
 
+/// The hooks a call reaches, which some runtimes run twice for the same call. OpenClaw's Codex
+/// harness hands `before_tool_call` and `after_tool_call` a call under its own name
+/// (`openclaw_directexec`) and again under the name it translated it to (`Bash`), with the same
+/// `toolCallId`. Judged twice, one call cost the engine two judgments that could disagree, and
+/// in enforce mode either denial held it back. So a call is judged once: the repeat gets the
+/// answer the first was given, and is not sent at all. A call held back or put to the user is
+/// held back or put to them again on the repeat, so the repeat never lets through what the
+/// first did not.
+const CALL_HOOKS = new Set([BLOCKING, "after_tool_call"]);
+/// What each call's hooks were answered, by hook and call id, while a repeat could still come.
+/// A repeat follows within the same call, so the oldest are let go past what a few turns hold.
+const answered = new Map();
+const ANSWERED_LIMIT = 256;
+
+/// Answers a hook for a call once. The first time, `handle` runs and its answer is kept; a
+/// repeat for the same call waits for that answer rather than running it again. A call with no
+/// id cannot be told from another, so it is always handled.
+function once(hook, payload, handle) {
+  const id = payload?.toolCallId;
+  if (!CALL_HOOKS.has(hook) || typeof id !== "string" || !id) return handle();
+  const key = `${hook}\u0000${id}`;
+  if (answered.has(key)) return answered.get(key);
+  const answer = handle();
+  answered.set(key, answer);
+  if (answered.size > ANSWERED_LIMIT) answered.delete(answered.keys().next().value);
+  return answer;
+}
+
 /// Fields only a hook's context carries. The event itself holds the call; these say which
 /// session and turn it belongs to, which is what the engine puts it on a causal path by.
 const FROM_CONTEXT = [
@@ -469,44 +497,16 @@ export default {
     for (const hook of HOOKS) {
       try {
         api.on(hook, async (event, ctx) => {
+          let payload;
           try {
-            const payload = payloadOf(hook, event, ctx);
-            // The intent tool is how the agent speaks to the engine, not work done for the
-            // user: what it states is sent as the turn's intent, and the call itself is neither
-            // judged nor reported, so it takes no place among the turn's calls.
-            if ((hook === BLOCKING || hook === "after_tool_call") && toolOf(payload) === INTENT_TOOL) {
-              const intent = hook === BLOCKING ? declaredIntent(payload) : null;
-              if (intent) {
-                if (payload.runId) note(declared, payload.runId);
-                await report(payload, intent, logger);
-              }
-              return undefined;
-            }
-            // The engine judges a call against what the agent said it was doing, so the answer
-            // goes first.
-            if (hook === BLOCKING) {
-              await announce(payload, logger);
-              const run = payload.runId;
-              if (intentTool && run && !declared.has(run) && !nudged.has(run)
-                  && !BEFORE_INTENT.has(toolOf(payload)) && !observing()) {
-                note(nudged, run);
-                return { block: true, blockReason: INTENT_FIRST };
-              }
-            }
-            const answer = await judge(hook, payload, logger);
-            if (hook === PROMPT) {
-              const text = answer?.action === "context" ? answer.text : null;
-              standingInstruction = typeof text === "string" && text.trim() ? text : null;
-            }
-            return answerOf(hook, answer, logger);
+            payload = payloadOf(hook, event, ctx);
           } catch (error) {
-            // Nothing judged this call, so it is held back; an event that decides nothing is
-            // only reported.
             logger?.error?.(`WithHuman: ${error?.message ?? error}`);
             return hook === BLOCKING && !observing()
               ? { block: true, blockReason: BLOCKED }
               : undefined;
           }
+          return once(hook, payload, () => handle(hook, payload));
         });
       } catch (error) {
         refused.push(`${hook} (${error?.message ?? error})`);
@@ -516,6 +516,47 @@ export default {
       // A hook this host does not know leaves the engine without that event; the calls are
       // still judged.
       logger?.warn?.(`WithHuman: this OpenClaw does not take ${refused.join(", ")}`);
+    }
+
+    /// One hook, judged or reported.
+    async function handle(hook, payload) {
+      try {
+        // The intent tool is how the agent speaks to the engine, not work done for the
+        // user: what it states is sent as the turn's intent, and the call itself is neither
+        // judged nor reported, so it takes no place among the turn's calls.
+        if ((hook === BLOCKING || hook === "after_tool_call") && toolOf(payload) === INTENT_TOOL) {
+          const intent = hook === BLOCKING ? declaredIntent(payload) : null;
+          if (intent) {
+            if (payload.runId) note(declared, payload.runId);
+            await report(payload, intent, logger);
+          }
+          return undefined;
+        }
+        // The engine judges a call against what the agent said it was doing, so the answer
+        // goes first.
+        if (hook === BLOCKING) {
+          await announce(payload, logger);
+          const run = payload.runId;
+          if (intentTool && run && !declared.has(run) && !nudged.has(run)
+              && !BEFORE_INTENT.has(toolOf(payload)) && !observing()) {
+            note(nudged, run);
+            return { block: true, blockReason: INTENT_FIRST };
+          }
+        }
+        const answer = await judge(hook, payload, logger);
+        if (hook === PROMPT) {
+          const text = answer?.action === "context" ? answer.text : null;
+          standingInstruction = typeof text === "string" && text.trim() ? text : null;
+        }
+        return answerOf(hook, answer, logger);
+      } catch (error) {
+        // Nothing judged this call, so it is held back; an event that decides nothing is
+        // only reported.
+        logger?.error?.(`WithHuman: ${error?.message ?? error}`);
+        return hook === BLOCKING && !observing()
+          ? { block: true, blockReason: BLOCKED }
+          : undefined;
+      }
     }
   },
 };
