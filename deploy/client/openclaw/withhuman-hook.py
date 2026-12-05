@@ -36,7 +36,7 @@ turn's first call back with the request as the reason, which reaches the model a
 
 Environment: WITHHUMAN_SERVER (else the `server` file beside this hook), WITHHUMAN_CLIENT_ID
 (else ~/.config/withhuman/client-id), WITHHUMAN_KEY (else ~/.config/withhuman/key),
-WITHHUMAN_REPO, WITHHUMAN_MODE (enforce | observe), WITHHUMAN_HOOK_TIMEOUT (seconds for the
+WITHHUMAN_REPO, WITHHUMAN_MODE (enforce | shadow; else the mode the engine names), WITHHUMAN_HOOK_TIMEOUT (seconds for the
 whole run).
 
 Python 3.8 or later, standard library only; Linux, Windows and macOS.
@@ -58,7 +58,8 @@ except BaseException as error:  # noqa: BLE001
     # as an allow, so the block is written by hand.
     print(f"WithHuman: {error}", file=sys.stderr)
     if (len(sys.argv) >= 2 and sys.argv[-1] == "before_tool_call"
-            and os.environ.get("WITHHUMAN_MODE", "enforce") != "observe"):
+            and os.environ.get("WITHHUMAN_MODE", "enforce").strip().lower()
+            not in ("shadow", "record", "observe")):
         sys.stdout.buffer.write(json.dumps({
             "action": "block",
             "reason": "WithHuman could not check this call, so it was blocked",

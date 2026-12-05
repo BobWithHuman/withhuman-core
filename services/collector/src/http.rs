@@ -46,6 +46,10 @@ pub(crate) const REPOSITORY_HEADER: &str = "x-withhuman-repo";
 pub const UNJUDGED_HEADER: &str = "x-withhuman-unjudged";
 /// [`UNJUDGED_HEADER`]'s value.
 pub const ENGINE_UNAVAILABLE: &str = "engine_unavailable";
+/// The engine's enforcement mode (`record`, `shadow` or `enforce`), on every Hook answer. A
+/// client bridge keeps the last one it saw, so that a failure of its own (the engine
+/// unreachable, an event the Collector rejected) blocks a Call only when the engine enforces.
+pub const MODE_HEADER: &str = "x-withhuman-mode";
 /// Display content for a flush that is all intent line: a zero-width space, since Claude Code
 /// shows the original text for an empty one.
 const HIDDEN_LINE: &str = "\u{200B}";
@@ -147,6 +151,10 @@ pub fn app_with_transport(service: CollectorService) -> Router {
         .route_layer(axum::middleware::from_fn_with_state(
             service.clone(),
             inventory::authenticate,
+        ))
+        .layer(axum::middleware::map_response_with_state(
+            service.config.enforcement_mode,
+            with_mode,
         ));
     Router::new()
         .route("/healthz", get(health))
@@ -567,6 +575,8 @@ pub(crate) async fn submit_prompt(
     request: UserPromptSubmitRequest,
     tag: Option<&Tag<'_>>,
 ) -> Response {
+    // A task notification is no prompt of the user's, so it asks for no intent line.
+    let notification = crate::normalize::is_task_notification(&request.prompt);
     let response = match service
         .normalizer
         .user_prompt_submit(context, request, now())
@@ -575,7 +585,7 @@ pub(crate) async fn submit_prompt(
         Ok(event) => send_regular(service, tagged(event, tag)).await,
         Err(error) => normalize_failure(error),
     };
-    if response.status() != StatusCode::OK || !service.config.intent_capture {
+    if response.status() != StatusCode::OK || !service.config.intent_capture || notification {
         return response;
     }
     Json(HookSpecificResponse {
@@ -920,16 +930,12 @@ fn hook_failure(
     graded: Option<withhuman_common::grade::Graded>,
     error: impl fmt::Display,
 ) -> Response {
-    // Record and shadow modes observe only: a failure must not block either. (Record mode never
-    // waits for a decision, so a missing one is expected there.) The personal engine's shadow is
-    // the exception: with no gateway behind it, a Call it could not judge (an error, no answer in
-    // time) gets the failure policy, a deny by default, though a judged deny still runs.
-    let observes = match service.config.enforcement_mode {
-        EnforcementMode::Enforce => false,
-        EnforcementMode::Record => true,
-        EnforcementMode::Shadow => !service.config.profile.is_personal(),
-    };
-    if observes {
+    // Record and shadow modes observe only: a failure must not block either, on the personal
+    // engine as on the enterprise one. Shadow is how a person sees where enforce would stop a
+    // Call; a Call it could not judge runs and is reported as one (`x-withhuman-unjudged` is
+    // not sent, as nothing was denied). (Record mode never waits for a decision, so a missing
+    // one is expected there.)
+    if service.config.enforcement_mode != EnforcementMode::Enforce {
         return StatusCode::OK.into_response();
     }
     match policy.failure {
@@ -974,6 +980,19 @@ fn hook_failure(
             unjudged(response)
         }
     }
+}
+
+/// `response`, carrying the engine's enforcement mode ([`MODE_HEADER`]).
+async fn with_mode(State(mode): State<EnforcementMode>, mut response: Response) -> Response {
+    let value = match mode {
+        EnforcementMode::Record => "record",
+        EnforcementMode::Shadow => "shadow",
+        EnforcementMode::Enforce => "enforce",
+    };
+    response
+        .headers_mut()
+        .insert(MODE_HEADER, axum::http::HeaderValue::from_static(value));
+    response
 }
 
 /// `response`, marked as a deny given for want of a judgment ([`UNJUDGED_HEADER`]).
@@ -1111,6 +1130,11 @@ where
             .map_err(|rejection| {
                 if rejection.status() == StatusCode::UNSUPPORTED_MEDIA_TYPE {
                     StrictJsonRejection::UnsupportedMediaType
+                } else if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                    // Told apart from invalid JSON: the event was well formed, only too large
+                    // (a tool result carrying an image, say), and a client drops it, not the
+                    // session.
+                    StrictJsonRejection::TooLarge
                 } else {
                     StrictJsonRejection::InvalidJson
                 }
@@ -1121,6 +1145,7 @@ where
 pub(crate) enum StrictJsonRejection {
     InvalidJson,
     UnsupportedMediaType,
+    TooLarge,
 }
 
 impl IntoResponse for StrictJsonRejection {
@@ -1130,6 +1155,7 @@ impl IntoResponse for StrictJsonRejection {
             Self::UnsupportedMediaType => {
                 (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type")
             }
+            Self::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
         };
         (status, Json(ErrorResponse { error })).into_response()
     }

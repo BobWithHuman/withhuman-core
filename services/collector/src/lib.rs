@@ -27,14 +27,15 @@ mod serve;
 pub use config::{CollectorConfig, FailurePolicy, ReviewPolicy};
 pub use ext_authz::ExtAuthzService;
 pub use http::{
-    CollectorService, ENGINE_UNAVAILABLE, HookPolicy, TrustedHookContext, UNJUDGED_HEADER, app,
-    app_with_transport,
+    CollectorService, ENGINE_UNAVAILABLE, HookPolicy, MODE_HEADER, TrustedHookContext,
+    UNJUDGED_HEADER, app, app_with_transport,
 };
 pub use intent::{INTENT_INSTRUCTION, INTENT_REMINDER, INTENT_REQUIRED};
 pub use inventory::USER_HEADER;
 pub use normalize::{
     MAX_INSTRUCTION_BYTES, MAX_INSTRUCTIONS, MAX_PROGRAM_BYTES, MAX_PROGRAMS,
     MESSAGE_INCOMPLETE_FLAG, NormalizeError, NormalizedEvent, Normalizer, RESUME_ORDER_GAP,
+    is_task_notification,
 };
 pub use serve::serve;
 pub use state::{

@@ -164,9 +164,15 @@ pub struct UserDocumentReference {
     pub additional_fields: AdditionalFields,
 }
 
+/// The [`UserPromptSubmitPayload::kind`] of a prompt the agent put into the conversation when a
+/// background task finished (Claude Code's `<task-notification>`): recorded, but not the user's
+/// request and no turn of its own.
+pub const TASK_NOTIFICATION_KIND: &str = "task_notification";
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, ToSchema)]
 pub struct UserPromptSubmitPayload {
     pub prompt: String,
+    /// `user` for a prompt the user submitted, [`TASK_NOTIFICATION_KIND`] for a task notification.
     pub kind: String,
     #[serde(default)]
     pub user_docs: Vec<UserDocumentReference>,

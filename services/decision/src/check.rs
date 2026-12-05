@@ -142,7 +142,9 @@ pub struct FileDiff {
 /// the profile's `plugins`, with the bridge and the engine's address) and the profile
 /// configuration that enables it, in Hermes' default profile (`~/.hermes`,
 /// `%LOCALAPPDATA%\hermes`); and WithHuman's hooks installed for a user or the
-/// whole device, with the device's client ID, which a device stop is keyed on.
+/// whole device, with the device's client ID, which a device stop is keyed on, and the engine
+/// modes the hooks keep (`engine-mode.json`), which decide whether an unreachable engine lets a
+/// call through.
 ///
 /// A path here is matched as a prefix, so `.cursor/hooks` covers both `.cursor/hooks.json` and
 /// the folder of that name.
@@ -158,6 +160,8 @@ const SAFEGUARDS: &[&str] = &[
     "withhuman\\hooks",
     "withhuman/client-id",
     "withhuman\\client-id",
+    "withhuman/engine-mode.json",
+    "withhuman\\engine-mode.json",
     ".codex/hooks",
     ".codex/config.toml",
     "codex/requirements.toml",
@@ -945,6 +949,8 @@ const READ_ONLY_PROGRAMS: &[&str] = &[
     "basename",
     "dirname",
     "true",
+    // `test -f AGENTS.md` only looks whether the file is there.
+    "test",
 ];
 
 /// Flags that make a [`READ_ONLY_PROGRAMS`] program write or run something. `-i` is not one:
@@ -1322,7 +1328,8 @@ fn read_only_parts_out(command: &str, depth: usize) -> String {
         }
         let part = &parts[index];
         index += 1;
-        if reads_only(part) || python_only_reads(part) {
+        let command = without_condition_keyword(part);
+        if reads_only(command) || python_only_reads(command) {
             continue;
         }
         // A group (`( … )`, `{ …; }`) is its parts: `(find . -name 'test*' -not -path
@@ -1451,12 +1458,31 @@ fn read_only_loop(parts: &[String]) -> Option<(usize, Option<String>)> {
             }
             return None;
         }
-        // `cat "$f";` at a line end leaves an empty part between the `;` and the newline.
-        if !part.is_empty() {
+        // `cat "$f";` at a line end leaves an empty part between the `;` and the newline; an
+        // `if` the body opens around its reads (`if test -f "$f"; then cat "$f"; fi`) is the
+        // reads (#287).
+        let part = without_condition_keyword(part);
+        if !part.is_empty() && part != "fi" {
             body.push(part.to_owned());
         }
     }
     None
+}
+
+/// `part` without the keyword of a conditional that opens it (`if`, `then`, `elif`, `else`):
+/// `if test -f AGENTS.md` is the `test` it runs, `then cat AGENTS.md` the `cat`.
+fn without_condition_keyword(part: &str) -> &str {
+    let mut part = part.trim();
+    loop {
+        let keyword = ["if", "then", "elif", "else"].into_iter().find(|keyword| {
+            part.strip_prefix(keyword)
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        });
+        match keyword {
+            Some(keyword) => part = part[keyword.len()..].trim_start(),
+            None => return part,
+        }
+    }
 }
 
 /// `command` with the variable `name` (`$f`, `${f}`) put in as a plain word.

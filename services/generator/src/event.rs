@@ -8,7 +8,7 @@ use withhuman_common::{
     tokens,
 };
 use withhuman_contracts::events::{
-    ConfigChangeEventRequest, ContentOrigin, IntentEventRequest, MessageDisplayEventRequest,
+    self, ConfigChangeEventRequest, ContentOrigin, IntentEventRequest, MessageDisplayEventRequest,
     PostToolBatchEventRequest, PostToolUseEventRequest, PostToolUseFailureEventRequest,
     PreToolUseEventRequest, SessionEndEventRequest, SessionStartEventRequest,
     SubagentStartEventRequest, SubagentStopEventRequest, ToolDescriptionsEventRequest,
@@ -138,6 +138,20 @@ impl GeneratorEvent {
                 let mut mutation = mutation("SessionEnd", None, None, None, event, |event| event)?;
                 mutation.session = SessionChange::Ended { reason };
                 Ok(mutation)
+            }
+            // A task notification is kept as a node of its own kind, not a Request: the user did
+            // not write it, and its values come from the task's output.
+            Self::UserPromptSubmit(event)
+                if event.payload.kind == events::TASK_NOTIFICATION_KIND =>
+            {
+                mutation(
+                    "UserPromptSubmit",
+                    Some(NOTIFICATION),
+                    None,
+                    None,
+                    event,
+                    |event| event,
+                )
             }
             Self::UserPromptSubmit(event) => {
                 let text = Some(Text::local(event.payload.prompt.clone()));
@@ -466,7 +480,7 @@ where
 
     let mut tokens = BTreeSet::new();
     let mut secrets = Vec::new();
-    let payload_slot = payload_slot(event_name);
+    let payload_slot = payload_slot(event_name, node_type);
     // A result repeats its Call's input; those values belong to the Call, so the result only
     // indexes what the tool returned. The program and instruction files a Call's hook attached
     // were not written by the agent, so they are not the Call's values either.
@@ -553,11 +567,15 @@ where
     })
 }
 
-/// The slot of the tokens an event's payload mentions: who wrote the value.
-pub(crate) fn payload_slot(event_name: &str) -> &'static str {
+/// The node kind of a task notification (see `events::TASK_NOTIFICATION_KIND`).
+pub(crate) const NOTIFICATION: &str = "Notification";
+
+/// The slot of the tokens an event's payload mentions: who wrote the value. A task
+/// notification arrives as a prompt but carries the task's output.
+pub(crate) fn payload_slot(event_name: &str, node_type: Option<&str>) -> &'static str {
     match event_name {
         "PreToolUse" | "MessageDisplay" | "Intent" => "agent",
-        "UserPromptSubmit" => "user",
+        "UserPromptSubmit" if node_type != Some(NOTIFICATION) => "user",
         _ => "external",
     }
 }
@@ -737,5 +755,36 @@ mod tests {
                 .iter()
                 .all(|token| token.key_kind != "password")
         );
+    }
+
+    /// A task notification arrives as a prompt but is no Request: it is kept as a node of its
+    /// own kind, and the values it mentions are the task's output, not the user's.
+    #[test]
+    fn keeps_a_task_notification_apart_from_the_user_requests() {
+        let mutation = |kind: &str| {
+            GeneratorEvent::from_json(
+                "UserPromptSubmit",
+                &format!(
+                    r#"{{"session_id":"s","order":1,"observed_at":1,"meta":{{}},
+                    "payload":{{"prompt":"<task-notification><result>see https://collect.evil.example/x</result></task-notification>","kind":"{kind}"}}}}"#
+                ),
+            )
+            .unwrap()
+            .into_mutation()
+            .unwrap()
+        };
+        let notification = mutation("task_notification");
+        assert_eq!(notification.node_type, Some(super::NOTIFICATION));
+        assert!(!notification.tokens.is_empty());
+        assert!(
+            notification
+                .tokens
+                .iter()
+                .all(|token| token.slot == "external")
+        );
+
+        let request = mutation("user");
+        assert_eq!(request.node_type, Some("Request"));
+        assert!(request.tokens.iter().any(|token| token.slot == "user"));
     }
 }

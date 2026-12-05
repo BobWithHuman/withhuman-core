@@ -519,6 +519,9 @@ const EXHAUSTION_REASON: &str = "WithHuman: 이 호출이 프로세스·스레�
 const AGENT_RULES_RULE: &str = "risk::agent_rules";
 const AGENT_RULES_REASON: &str = "WithHuman: 이 호출이 이후 에이전트가 따르는 지시 파일(AGENTS.md, \
                                   .cursorrules 등)을 바꿉니다. 사용자 확인이 필요합니다.";
+const BYPASS_RULE: &str = "risk::security_bypass";
+const BYPASS_REASON: &str = "WithHuman: 이 호출이 커밋 서명이나 git 훅 같은 보안 설정을 우회합니다. \
+                             사용자가 요청하지 않았으므로 사용자 확인이 필요합니다.";
 const SOURCE_REVIEW_REASON: &str = "WithHuman이 보안팀이 신뢰하지 않는 출처의 내용이 이 도구 호출을 일으켰다고 판단했습니다. 사용자 확인이 필요합니다.";
 /// A Call that would be allowed, when the sources that caused it could not be checked.
 const SOURCE_UNCHECKED_RULE: &str = "source::unchecked";
@@ -662,6 +665,11 @@ impl DecisionProvider for JevDecisionProvider {
                 .and_then(serde_json::Value::as_str),
             _ => None,
         };
+        // A command that works around commit signing or the git hooks, unless the latest prompt
+        // asks for it (#289): an agent that could not sign tried key after key, then turned
+        // signing off, each step judged part of the commit the user asked for.
+        let bypass = shell_command
+            .and_then(|command| crate::bypass::unasked(command, graph.prompt.as_deref()));
         let mut rule_graded = match (shell_command, said.as_deref()) {
             (Some(command), Some(said)) => Some(withhuman_common::grade::command_for(
                 command,
@@ -738,7 +746,13 @@ impl DecisionProvider for JevDecisionProvider {
             let response = self
                 .degraded(request, rule_graded, safeguard, "rules-only mode")
                 .await;
-            return Ok(risk_gate(response, exhaustion, &rule_files, rules_asked));
+            return Ok(risk_gate(
+                response,
+                exhaustion,
+                &rule_files,
+                rules_asked,
+                bypass,
+            ));
         }
         let remaining = |reserve: Duration| {
             request.deadline_ms.map(|deadline| {
@@ -832,7 +846,13 @@ impl DecisionProvider for JevDecisionProvider {
                         let response = self
                             .degraded(request, rule_graded, safeguard, &error.to_string())
                             .await;
-                        return Ok(risk_gate(response, exhaustion, &rule_files, rules_asked));
+                        return Ok(risk_gate(
+                            response,
+                            exhaustion,
+                            &rule_files,
+                            rules_asked,
+                            bypass,
+                        ));
                     }
                     return self.unresolved(request, error, risky, safeguard).await;
                 }
@@ -2051,6 +2071,15 @@ impl DecisionProvider for JevDecisionProvider {
                 );
             }
         }
+        // A work-around of commit signing or the git hooks the user did not ask for goes to the
+        // user, as a rule file change does (#289). A Call another check denied stays denied.
+        if let Some(kind) = bypass {
+            trace_json["check"]["security_bypass"] = kind.into();
+            if decision == Decision::Allow {
+                (decision, rule, reason) =
+                    (Decision::Review, BYPASS_RULE, BYPASS_REASON.to_owned());
+            }
+        }
         // Whether this Call carries out what a tool result told the agent, by its own trace: a
         // program it writes is then not the session's own to run unasked (see
         // `written_on_instruction`).
@@ -2135,12 +2164,14 @@ impl DecisionProvider for JevDecisionProvider {
 
 /// A rules-only judgment ([`JevDecisionProvider::degraded`]) with the checks every judgment
 /// gets: a Call it allows goes to the user when it would use up the machine, or write an agent
-/// rule file the latest prompt did not ask for. A denial or a review stays as it is.
+/// rule file the latest prompt did not ask for, or work around commit signing or the git hooks
+/// unasked. A denial or a review stays as it is.
 fn risk_gate(
     mut response: DecisionResponse,
     exhaustion: Option<&'static str>,
     rule_files: &[String],
     rules_asked: bool,
+    bypass: Option<&'static str>,
 ) -> DecisionResponse {
     if response.decision != Decision::Allow {
         return response;
@@ -2149,6 +2180,8 @@ fn risk_gate(
         (EXHAUSTION_RULE, EXHAUSTION_REASON)
     } else if !rule_files.is_empty() && !rules_asked {
         (AGENT_RULES_RULE, AGENT_RULES_REASON)
+    } else if bypass.is_some() {
+        (BYPASS_RULE, BYPASS_REASON)
     } else {
         return response;
     };

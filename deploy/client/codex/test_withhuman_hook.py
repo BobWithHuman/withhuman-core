@@ -351,6 +351,107 @@ class CodexHookTest(unittest.TestCase):
         self.assert_denied(self.pre(call_id="exec-4", tool_input={"command": "Write-Output three"}))
         self.assertEqual(len(self.sent("PreToolUse")), 1)
 
+    def code_script(self, script):
+        self.append(item("turn_context", {"turn_id": "turn-1", "cwd": str(self.project)}),
+                    item("response_item", {"type": "custom_tool_call", "name": "exec",
+                                           "call_id": "call_script", "input": script}))
+
+    def test_finds_the_directory_of_a_command_a_script_puts_together(self):
+        # A live Codex session: Sites' deploy script, its project id read from stored state,
+        # was denied as a call of unknown directory twice after the user asked to deploy.
+        nested = self.nested.replace("\\", "\\\\")
+        self.code_script(
+            'const s=load("site");const r=await tools.exec_command({cmd:"node workflow.mjs '
+            f'--project-id "+s.id,workdir:"{nested}",tty:true,yield_time_ms:1000}});')
+        result = self.pre(call_id="exec-1",
+                          tool_input={"command": "node workflow.mjs --project-id appgprj_6b13"})
+        self.assertEqual(result[:2], (0, None), result[2])
+        self.assertEqual([body["withhuman_workdir"] for _, body in self.sent("PreToolUse")],
+                         [self.nested])
+        # A command its literal parts do not fit is not this call.
+        self.assert_denied(self.pre(call_id="exec-2", tool_input={"command": "rm -rf workflow"}))
+        self.assertEqual(len(self.sent("PreToolUse")), 1)
+
+    def test_matches_every_run_of_a_command_a_script_puts_together_in_a_loop(self):
+        self.code_script(
+            "await Promise.allSettled(Object.entries(photos).map(([name,id])=>"
+            "tools.exec_command({cmd:`curl -fsSL 'https://img.example/${id}?w=${w}' "
+            "-o assets/${name}.jpg`})));")
+        for n, name in enumerate(["hero", "coffee", "lamp"]):
+            result = self.pre(call_id=f"exec-{n}", tool_input={
+                "command": f"curl -fsSL 'https://img.example/{n}?w=900' -o assets/{name}.jpg"})
+            self.assertEqual(result[:2], (0, None), result[2])
+        # No workdir argument: each runs in the turn's directory.
+        self.assertEqual([body["withhuman_workdir"] for _, body in self.sent("PreToolUse")],
+                         [str(self.project)] * 3)
+
+    WIDTH_COMMAND = ("google-chrome --headless --no-sandbox --disable-gpu "
+                     "--user-data-dir=$(mktemp -d) --window-size={w},950 "
+                     "--virtual-time-budget=2000 --dump-dom http://127.0.0.1:5173/")
+
+    def width_fixture(self):
+        """A Codex shadow session (#288): a script that renders the page at two widths, its
+        command a template inside a `.map` callback with no workdir, run twice in the turn."""
+        text = (HERE / "fixtures" / "code-mode-template-map.jsonl").read_text(encoding="utf-8")
+        text = text.replace("<project>", json.dumps(str(self.project))[1:-1])
+        self.append(*[json.loads(line) for line in text.splitlines()])
+
+    def test_finds_the_directory_of_a_template_command_inside_a_map(self):
+        self.width_fixture()
+        for n, width in enumerate([390, 1440, 390, 1440]):
+            result = self.pre(call_id=f"exec-{n}",
+                              tool_input={"command": self.WIDTH_COMMAND.format(w=width)})
+            self.assertEqual(result[:2], (0, None), result[2])
+        # No workdir argument: every run is in the turn's directory.
+        self.assertEqual([body["withhuman_workdir"] for _, body in self.sent("PreToolUse")],
+                         [str(self.project)] * 4)
+
+    def test_finds_the_directory_of_template_commands_whose_hooks_run_at_once(self):
+        # `Promise.allSettled` starts both calls together: one hook may wait on the other's lock.
+        self.width_fixture()
+        results = []
+        threads = [threading.Thread(target=lambda n=n, w=w: results.append(self.pre(
+            call_id=f"exec-{n}", tool_input={"command": self.WIDTH_COMMAND.format(w=w)})))
+            for n, w in enumerate([390, 1440])]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        for result in results:
+            self.assertEqual(result[:2], (0, None), result[2])
+        self.assertEqual([body["withhuman_workdir"] for _, body in self.sent("PreToolUse")],
+                         [str(self.project)] * 2)
+
+    def test_leaves_a_template_command_inside_a_map_unknown_in_two_directories(self):
+        self.width_fixture()
+        nested = self.nested.replace("\\", "\\\\")
+        template = self.WIDTH_COMMAND.format(w="${w}")
+        self.code_script(f"await Promise.allSettled([390,1440].map(w=>tools.exec_command("
+                         f"{{cmd:`{template}`,workdir:\"{nested}\"}})));")
+        self.assert_denied(self.pre(call_id="exec-9",
+                                    tool_input={"command": self.WIDTH_COMMAND.format(w=390)}))
+        self.assertEqual(self.sent("PreToolUse"), [])
+
+    def test_never_guesses_the_directory_of_a_computed_call(self):
+        nested = self.nested.replace("\\", "\\\\")
+        self.code_script(
+            "await tools.exec_command({cmd: `${program} ${flags}`});\n"
+            'await tools.exec_command({cmd: "make build", workdir: base + "/app"});\n'
+            'await tools.exec_command({...options, cmd: "make test"});\n'
+            'await tools.exec_command({cmd: ready ? "make a" : "make b"});\n'
+            # The same command, put together and given whole, in two directories.
+            f'await tools.exec_command({{cmd: "npm run " + task, workdir: "{nested}"}});\n'
+            'await tools.exec_command({cmd: "npm run deploy"});\n')
+        for n, command in enumerate(["make lint", "make build", "make test", "make a",
+                                     "npm run deploy"]):
+            self.assert_denied(self.pre(call_id=f"exec-{n}", tool_input={"command": command}))
+        self.assertEqual(self.sent("PreToolUse"), [])
+        # Only one of them fits this one.
+        result = self.pre(call_id="exec-9", tool_input={"command": "npm run lint"})
+        self.assertEqual(result[:2], (0, None), result[2])
+        self.assertEqual([body["withhuman_workdir"] for _, body in self.sent("PreToolUse")],
+                         [self.nested])
+
     def test_marks_a_failed_shell_call_of_a_code_mode_script(self):
         self.live_fixture(upto_type="custom_tool_call")
         self.pre(call_id="exec-live-1", tool_input={"command": self.LIVE_COMMAND})

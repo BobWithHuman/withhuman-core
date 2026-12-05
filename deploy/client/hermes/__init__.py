@@ -55,7 +55,17 @@ def settings():
 
 
 def enforcing():
-    return os.environ.get("WITHHUMAN_MODE", "enforce") != "observe"
+    """Whether a call the bridge could not get judged is blocked: `WITHHUMAN_MODE` when set,
+    else the mode the engine named last (kept by the bridge in the user's setup folder)."""
+    mode = os.environ.get("WITHHUMAN_MODE", "").strip().lower()
+    if not mode:
+        try:
+            modes = json.loads((Path.home() / ".config" / "withhuman" / "engine-mode.json")
+                               .read_text(encoding="utf-8"))
+            mode = modes.get((settings() or "").rstrip("/")) if isinstance(modes, dict) else None
+        except (OSError, ValueError):
+            mode = None
+    return (mode if isinstance(mode, str) else "enforce") not in ("shadow", "record", "observe")
 
 
 class Sessions:
