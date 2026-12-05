@@ -2129,6 +2129,41 @@ const SCRIPT_EXTENSIONS: &[&str] = &[
     ".py", ".sh", ".js", ".mjs", ".cjs", ".ts", ".rb", ".pl", ".ps1",
 ];
 
+/// Whether `command` names a script file beyond the `programs` found to run: a second file
+/// handed to the interpreter (`node --test tests/a.test.js tests/b.test.js`, of which only the
+/// first is taken for the program) or one an option loads (`node --import ./setup.mjs`). Such a
+/// file may run unread, so what the programs show says nothing of it. Matched by the word as
+/// written against the end of each program's path, so a word that climbs (`..`) or names
+/// another directory counts as another file.
+pub fn names_other_scripts(command: &str, programs: &[Program]) -> bool {
+    let paths: Vec<String> = programs
+        .iter()
+        .map(|program| program.path.to_lowercase().replace('\\', "/"))
+        .collect();
+    withhuman_common::grade::steps(command)
+        .iter()
+        .flatten()
+        .filter_map(|word| {
+            let file = word
+                .rsplit_once('=')
+                .map_or(word.as_str(), |(_, value)| value);
+            SCRIPT_EXTENSIONS
+                .iter()
+                .any(|extension| file.ends_with(extension))
+                .then(|| file.replace('\\', "/"))
+        })
+        .any(|file| {
+            let file = file.strip_prefix("./").unwrap_or(&file);
+            file.split('/').any(|step| step == "..")
+                || !paths.iter().any(|path| {
+                    path == file
+                        || path
+                            .strip_suffix(file)
+                            .is_some_and(|rest| rest.ends_with('/'))
+                })
+        })
+}
+
 /// The local program files a Bash command runs, each resolved against the directory it runs
 /// in (following a `cd` earlier in the command), in the order they run.
 pub fn run_paths(call: &CallInfo) -> Vec<String> {

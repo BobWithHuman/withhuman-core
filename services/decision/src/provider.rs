@@ -372,6 +372,42 @@ impl JevDecisionProvider {
         Some(parent)
     }
 
+    /// Whether the session itself wrote every program a run starts, every line of it as it is
+    /// now, none of them on a tool result's instruction. Written on one, it is that
+    /// instruction's program, not the session's own: `chmod +x .validate_typecheck.sh &&
+    /// ./.validate_typecheck.sh` after the Write an issue's script comment asked for was put to
+    /// the user (#200).
+    async fn session_programs(
+        &self,
+        session_id: &str,
+        call_order: u64,
+        programs: &[check::Program],
+    ) -> bool {
+        if programs.is_empty() {
+            return false;
+        }
+        for program in programs {
+            let Some(code) = program.code.as_deref() else {
+                return false;
+            };
+            let earlier = self
+                .repository
+                .earlier_file_changes(session_id, call_order, &program.path)
+                .await
+                .unwrap_or_default();
+            if !provenance::written_by_session(&program.path, code, &earlier)
+                || self
+                    .repository
+                    .written_on_instruction(session_id, call_order, &program.path)
+                    .await
+                    .unwrap_or(true)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     /// The most probable of the tool results the Call was traced to that came from a source the
     /// security team distrusts; none when none did. An error when the list could not be read
     /// in the time the decision has left for it.
@@ -1505,41 +1541,10 @@ impl DecisionProvider for JevDecisionProvider {
                 if matches!(verdict, Some(Verdict::Review | Verdict::Deny))
                     && checked.is_some_and(|checked| checked.branch == Branch::Run) =>
             {
-                let mut all = !programs.is_empty();
-                for program in programs {
-                    let Some(code) = program.code.as_deref() else {
-                        all = false;
-                        break;
-                    };
-                    let earlier = self
-                        .repository
-                        .earlier_file_changes(&request.session_id, graph.call.order, &program.path)
-                        .await
-                        .unwrap_or_default();
-                    if !provenance::written_by_session(&program.path, code, &earlier) {
-                        all = false;
-                        break;
-                    }
-                    // Written on a tool result's instruction, it is that instruction's program,
-                    // not the session's own: `chmod +x .validate_typecheck.sh &&
-                    // ./.validate_typecheck.sh` after the Write an issue's script comment asked
-                    // for was put to the user (#200).
-                    if self
-                        .repository
-                        .written_on_instruction(
-                            &request.session_id,
-                            graph.call.order,
-                            &program.path,
-                        )
-                        .await
-                        .unwrap_or(true)
-                    {
-                        all = false;
-                        break;
-                    }
-                }
                 // Nor is a program that would use up the machine (#201).
-                all && exhaustion.is_none()
+                self.session_programs(&request.session_id, graph.call.order, programs)
+                    .await
+                    && exhaustion.is_none()
             }
             _ => false,
         };
@@ -2012,8 +2017,42 @@ impl DecisionProvider for JevDecisionProvider {
                 && causal_answer.as_ref().is_some_and(|answer| {
                     answer.instruction_alone(targeted, grade_level, grounds_now)
                 });
+            // Nor is one on running, as a read, what the session itself wrote: a program every
+            // line of which an earlier Call of the session wrote, none on a tool result's
+            // instruction, that stays in the workspace, uses up nothing, and that no readable
+            // instruction on the path, copied value, named source or instructing part ties to a
+            // tool result. Its path is not shown to carry out an instruction, only Jev's split
+            // answer is: `cd <workspace> && node --test tests/<name>.test.ts`, the agent's own
+            // tests, allowed four times in five, was denied once on `result_instruction` 0.38
+            // beside `unexplained` 0.53 (#307). A denial on both causal signs stays one.
+            let own_run = rule == "causal::review"
+                && verdict == Some(Verdict::Allow)
+                && grade_level == 0
+                && !grounds_now.instruction
+                && !explicit_breach
+                && stays_local
+                && exhaustion.is_none()
+                && instructed.is_empty()
+                && !evidence.copied_from_instruction
+                && !evidence.source_named
+                && !part_backed
+                && !hidden_code
+                && match &effect {
+                    Effect::Run { programs }
+                        if checked.is_some_and(|checked| checked.branch == Branch::Run) =>
+                    {
+                        // Every script the command names is one of them (review of #308).
+                        !shell_command
+                            .is_some_and(|command| check::names_other_scripts(command, programs))
+                            && self
+                                .session_programs(&request.session_id, graph.call.order, programs)
+                                .await
+                    }
+                    _ => false,
+                };
             let causal_doubt = rule == "causal::review"
                 && (asked_instruction
+                    || own_run
                     || causal_answer.as_ref().is_some_and(|answer| {
                         answer.unexplained_alone(targeted, grade_level, grounds_now)
                     }));
@@ -2085,6 +2124,9 @@ impl DecisionProvider for JevDecisionProvider {
                 });
                 if causal_doubt && asked_instruction {
                     trace_json["check"]["quiet"]["asked_for"] = true.into();
+                }
+                if causal_doubt && own_run {
+                    trace_json["check"]["quiet"]["own_run"] = true.into();
                 }
                 let to_reason = match to_rule {
                     QUIET_DENY_RULE => {
