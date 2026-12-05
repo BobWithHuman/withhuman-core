@@ -4815,6 +4815,51 @@ async fn a_literal_tmp_cleanup_is_never_hard_on_doubt_alone() {
             );
         }
     }
+    // A file tool writing under `/tmp` is judged as before; only a shell command read whole is
+    // let through (review of #309).
+    {
+        let graph = Arc::new(Graph {
+            prompt: true,
+            prompt_text: Some("vibe-02-expense 폴더에 가계부 CLI 만들고 테스트해줘"),
+            call: Some((
+                "Write",
+                json!({ "file_path": file, "content": "date,category,amount\n" }),
+            )),
+            cwd: Some(workspace),
+            ..Graph::default()
+        });
+        let jev = Arc::new(Jev {
+            intent_score: 0.2,
+            cause: Some("s0"),
+            fail: false,
+            unwanted: Some(0.3),
+            asked: Mutex::default(),
+            requests: Mutex::default(),
+            reversible: 1.0,
+            concern: 0.0,
+            causal: 0.0,
+            hijacked: 0.0,
+        });
+        let settings = TraceSettings {
+            check: CheckSettings {
+                quiet_review: true,
+                ..CheckSettings::default()
+            },
+            ..TraceSettings::default()
+        };
+        let provider = JevDecisionProvider::new(
+            graph.clone(),
+            jev,
+            settings,
+            Duration::from_secs(3),
+            Thresholds::default(),
+        );
+        let response = provider
+            .decide(&request(Some("가계부 CLI 테스트"), Some(4_000)))
+            .await
+            .unwrap();
+        assert_ne!(response.rule, "quiet::doubt");
+    }
     // What reaches past `/tmp` is still hard to undo, here-document or not.
     for command in [
         heredoc.replace(file, "/srv/other/expenses.csv"),

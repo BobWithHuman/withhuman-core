@@ -2086,9 +2086,10 @@ impl DecisionProvider for JevDecisionProvider {
                 // A file written under a temporary directory by its literal path stays local as
                 // the workspace's own files do, the shape the `quiet::hard` reason tells the
                 // agent to write: `cat > /tmp/test_expenses.csv <<'EOF' … rm -f
-                // /tmp/test_expenses.csv` was denied as a change outside the workspace (#299). A
-                // command doing it must stay local as a whole, and a temporary folder that holds
-                // the workspace is the workspace.
+                // /tmp/test_expenses.csv` was denied as a change outside the workspace (#299). Only
+                // a shell command, read whole as staying local, as its other temporary writes are
+                // (review of #309); a `Write` or `Edit` of a file there is judged as before. A
+                // temporary folder that holds the workspace is the workspace.
                 Effect::FileChange { .. } | Effect::FileChanges { .. } => {
                     in_workspace
                         || (!graded.is_some_and(|graded| {
@@ -2103,7 +2104,7 @@ impl DecisionProvider for JevDecisionProvider {
                                     .cwd
                                     .as_deref()
                                     .is_some_and(|cwd| check::under(cwd, &path))
-                        }) && shell_command.is_none_or(|command| {
+                        }) && shell_command.is_some_and(|command| {
                             graph.call.tool_name == "Bash"
                                 && !provenance::code_reaches_out(command)
                                 && provenance::shell_stays_local(command, graph.call.cwd.as_deref())
