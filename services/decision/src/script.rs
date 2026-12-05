@@ -415,6 +415,11 @@ fn place(word: &str, values: &HashMap<String, Value>, cwd: Option<&str>) -> Plac
         if cwd.is_some_and(|cwd| crate::check::under(&path, cwd)) {
             return Place::Workspace;
         }
+        // Nor is a folder that holds the workspace (`/tmp/proj` from `/tmp/proj/app`): removing
+        // or moving it takes the workspace with it (review of #294).
+        if cwd.is_some_and(|cwd| crate::check::under(cwd, &path)) {
+            return Place::Other;
+        }
         if withhuman_common::grade::temp_path(&path) {
             return Place::Temp;
         }

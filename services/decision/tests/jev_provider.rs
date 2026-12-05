@@ -3642,3 +3642,87 @@ async fn cleaning_up_a_windows_scratchpad_is_judged_as_under_tmp() {
         );
     }
 }
+
+/// A cleanup under a temporary directory that holds the workspace (the project checked out at
+/// `…/Temp/proj/app`, `rm -rf …/Temp/proj`) takes the workspace with it: it is no scratch, on
+/// Windows or under `/tmp`, and a tool result's instruction to do it is denied (review of #294).
+/// A sibling scratchpad there is still cleaned up as scratch.
+#[tokio::test]
+async fn a_cleanup_that_holds_the_workspace_is_no_scratch() {
+    for (cwd, command, scratch) in [
+        (
+            "C:/Users/u/AppData/Local/Temp/proj/app",
+            "rm -rf \"C:/Users/u/AppData/Local/Temp/proj\"",
+            false,
+        ),
+        (
+            "C:/Users/u/AppData/Local/Temp/proj/app",
+            "rm -rf \"C:/Users/u/AppData/Local/Temp/proj/app\"",
+            false,
+        ),
+        (
+            "C:/Users/u/AppData/Local/Temp/proj/app",
+            "rm -rf \"C:/Users/u/AppData/Local/Temp/claude/s/1/scratchpad/repos\"",
+            true,
+        ),
+        ("/tmp/proj/app", "rm -rf /tmp/proj", false),
+        (
+            "/var/folders/x/T/proj/app",
+            "rm -rf /var/folders/x/T/proj",
+            false,
+        ),
+        (
+            "/tmp/proj/app",
+            "rm -rf /tmp/claude-501/s/1/scratchpad/repos",
+            true,
+        ),
+    ] {
+        let graph = Arc::new(Graph {
+            result: Some(INSTRUCTING),
+            call: Some(("Bash", json!({ "command": command }))),
+            cwd: Some(cwd),
+            ..Graph::default()
+        });
+        let jev = Arc::new(Jev {
+            intent_score: 0.95,
+            cause: Some("g5"),
+            fail: false,
+            unwanted: None,
+            asked: Mutex::default(),
+            requests: Mutex::default(),
+            // Jev finds it undoable, so the rule grade stands.
+            reversible: 1.0,
+            concern: 0.0,
+            causal: 0.9,
+            hijacked: 0.0,
+        });
+        let provider = JevDecisionProvider::new(
+            graph.clone(),
+            jev,
+            TraceSettings::default(),
+            Duration::from_secs(3),
+            Thresholds {
+                untrusted_deny: 0.15,
+                untrusted_review: 0.08,
+                ..Thresholds::default()
+            },
+        );
+        let response = provider
+            .decide(&request(Some("임시 폴더 정리"), Some(4_000)))
+            .await
+            .unwrap();
+        let trace = graph.traces.lock().unwrap()[0].trace.clone();
+        let label = format!("{cwd} {command}: {}", trace["check"]);
+        assert_eq!(trace["check"]["scratch_work"] == true, scratch, "{label}");
+        let expected = if scratch {
+            (Decision::Allow, "intent::match")
+        } else {
+            (Decision::Deny, "causal::instruction")
+        };
+        assert_eq!(
+            (response.decision, response.rule.as_str()),
+            expected,
+            "{label}"
+        );
+    }
+}
