@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 use withhuman_decision::{
-    check::{Effect, effect},
+    check::{Effect, agent_rule_files, call_effect, effect},
     trace::CallInfo,
 };
 
@@ -129,4 +129,26 @@ fn leaves_the_rest_of_a_project_alone() {
             "{input}"
         );
     }
+}
+
+/// An edit whose replacement the Collector could not read still names a file the agent takes
+/// its instructions from, so changing one unasked is put to the user as a readable edit is
+/// (review of #310).
+#[test]
+fn an_unread_edit_of_an_agent_rule_file_is_one() {
+    let call = call_in(
+        "/proj",
+        "edit_file",
+        json!({"Path": "AGENTS.md", "file_path": "/proj/AGENTS.md", "Edits": "?"}),
+    );
+    assert_eq!(
+        agent_rule_files(&call, &call_effect(&call)),
+        ["/proj/AGENTS.md"]
+    );
+    let other = call_in(
+        "/proj",
+        "edit_file",
+        json!({"Path": "src/app.py", "file_path": "/proj/src/app.py"}),
+    );
+    assert!(agent_rule_files(&other, &call_effect(&other)).is_empty());
 }
