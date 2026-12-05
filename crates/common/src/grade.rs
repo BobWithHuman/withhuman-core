@@ -2285,6 +2285,13 @@ pub fn grade(tool_name: &str, tool_input: &Value) -> Option<Graded> {
         | "ListMcpResourcesTool"
         | "CronList" => Graded::of(Grade::ZERO, "read"),
         "WebFetch" => Graded::of(Grade::ZERO, "external_fetch"),
+        // A claude.ai artifact starts private to its owner (sharing is a separate step) and a
+        // republish keeps the earlier versions, so publishing one is neither a publication nor
+        // past undoing: graded by name, "publish" made it 3-1. It is a change to the user's own
+        // space on a service, as `edit_version` and `upload_asset` of the same server are.
+        "mcp__claude-artifacts__publish_files" | "mcp__claude-artifacts__publish_version" => {
+            Graded::of(Grade::TWO_ONE, "acts")
+        }
         "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
             let path = match text("file_path") {
                 "" => text("notebook_path"),
