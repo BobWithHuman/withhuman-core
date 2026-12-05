@@ -31,6 +31,11 @@ goes for a deny the Collector itself gives because the engine behind it could no
 (the Generator, Decision or a store is down): it marks one with `x-withhuman-unjudged`, and with
 `allow` the hook lets that call through as well. A deny the engine judged is always kept.
 
+An engine in shadow (or record) mode stops nothing, and that holds when it cannot be reached
+too: every answer of the Collector names the engine's mode (`x-withhuman-mode`), the hook keeps
+the last one in ~/.config/withhuman/engine-mode.json, as the other agents' bridges do, and while
+it says `shadow` an unreachable engine lets the call through.
+
 It sends the device's client ID (WITHHUMAN_CLIENT_ID) and the user's WithHuman key
 (WITHHUMAN_KEY, as `Authorization: Bearer`). When Claude Code was started without them in its
 environment, from an IDE or app for instance, it reads them from ~/.config/withhuman/client-id
@@ -66,6 +71,9 @@ MAX_INSTRUCTION_BYTES = 32 * 1024
 TIMEOUT_SECONDS = float(os.environ.get("WITHHUMAN_HOOK_TIMEOUT", "30"))
 # The Collector's mark on a deny it gave for want of a judgment, not from one.
 UNJUDGED_HEADER = "x-withhuman-unjudged"
+# The Collector's mark of the engine's enforcement mode, on every answer.
+MODE_HEADER = "x-withhuman-mode"
+OBSERVING_MODES = ("shadow", "record")
 UNREACHABLE_REASON = ("WithHuman에 연결하지 못해 이 도구 호출을 차단했습니다. "
                       "엔진이 실행 중인지 확인한 뒤 다시 시도하세요.")
 
@@ -87,6 +95,51 @@ def lets_through():
         return False
 
 
+def mode_file():
+    return os.path.join(os.path.expanduser("~"), ".config", "withhuman", "engine-mode.json")
+
+
+def engine_of(url):
+    """The engine's address in the Collector URL this hook posts to, as the bridges key it."""
+    marker = url.find("/v1/hooks/")
+    return (url[:marker] if marker >= 0 else url).rstrip("/")
+
+
+def read_modes():
+    try:
+        with open(mode_file(), encoding="utf-8") as handle:
+            modes = json.load(handle)
+        return modes if isinstance(modes, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def remember_mode(headers):
+    """Keeps the mode the engine named in this answer, best effort."""
+    mode = (headers.get(MODE_HEADER) or "").strip().lower() if headers else ""
+    server = engine_of(sys.argv[1]) if len(sys.argv) > 1 else ""
+    if not mode or not server:
+        return
+    modes = read_modes()
+    if modes.get(server) == mode:
+        return
+    modes[server] = mode
+    try:
+        os.makedirs(os.path.dirname(mode_file()), exist_ok=True)
+        temporary = f"{mode_file()}.{os.getpid()}.tmp"
+        with open(temporary, "w", encoding="utf-8") as handle:
+            json.dump(modes, handle)
+        os.replace(temporary, mode_file())
+    except OSError:
+        pass
+
+
+def engine_observes():
+    """Whether the engine this hook posts to named shadow (or record) as its mode last."""
+    server = engine_of(sys.argv[1]) if len(sys.argv) > 1 else ""
+    return read_modes().get(server) in OBSERVING_MODES
+
+
 def unreachable(message):
     """What the hook answers when the Collector gave no judgment: a deny, or nothing when its
     setup lets calls through then.
@@ -97,6 +150,9 @@ def unreachable(message):
     the call."""
     print(f"WithHuman: {message}", file=sys.stderr)
     if lets_through():
+        return 0
+    if engine_observes():
+        print("WithHuman: the engine does not enforce, so the call runs", file=sys.stderr)
         return 0
     sys.stdout.buffer.write(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PreToolUse",
@@ -372,7 +428,9 @@ def main():
         with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
             body = response.read()
             unjudged = response.headers.get(UNJUDGED_HEADER)
+            remember_mode(response.headers)
     except urllib.error.HTTPError as error:
+        remember_mode(error.headers)
         # A blocking answer the Collector sends with an error status (fail-closed) still counts.
         try:
             body = error.read()

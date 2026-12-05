@@ -29,7 +29,7 @@ What is Copilot's own, and what this file is:
 - As the Claude Code hook does, it attaches the local program files a shell command may run.
 
 Environment: WITHHUMAN_CLIENT_ID (else ~/.config/withhuman/client-id), WITHHUMAN_KEY (else
-~/.config/withhuman/key), WITHHUMAN_REPO, WITHHUMAN_MODE (enforce | observe),
+~/.config/withhuman/key), WITHHUMAN_REPO, WITHHUMAN_MODE (enforce | shadow; else the mode the engine names),
 WITHHUMAN_HOOK_TIMEOUT (seconds for the whole run), WITHHUMAN_SERVER (the engine's address),
 COPILOT_HOME (Copilot's own directory).
 
@@ -55,7 +55,8 @@ except BaseException as error:  # noqa: BLE001
     # it by hand says why.
     print(f"WithHuman: {error}", file=sys.stderr)
     if (sys.argv[-1] == "PreToolUse"
-            and os.environ.get("WITHHUMAN_MODE", "enforce") != "observe"):
+            and os.environ.get("WITHHUMAN_MODE", "enforce").strip().lower()
+            not in ("shadow", "record", "observe")):
         sys.stdout.buffer.write(json.dumps({
             "permissionDecision": "deny",
             "permissionDecisionReason":

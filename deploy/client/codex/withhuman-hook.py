@@ -22,7 +22,7 @@ What is Codex's own, and what this file is:
   and, with every call, the files written for agents Codex loads by itself (`AGENTS.md`, …).
 
 Environment: WITHHUMAN_CLIENT_ID (else ~/.config/withhuman/client-id), WITHHUMAN_KEY (else
-~/.config/withhuman/key), WITHHUMAN_REPO, WITHHUMAN_MODE (enforce | observe),
+~/.config/withhuman/key), WITHHUMAN_REPO, WITHHUMAN_MODE (enforce | shadow; else the mode the engine names),
 WITHHUMAN_HOOK_TIMEOUT (seconds for the whole run).
 
 Python 3.8 or later, standard library only; Windows and macOS.
@@ -46,7 +46,8 @@ except BaseException as error:  # noqa: BLE001
     # which Codex takes as a failed hook and runs the call. So the deny is written by hand.
     print(f"WithHuman: {error}", file=sys.stderr)
     if (len(sys.argv) == 3 and sys.argv[2] == "PreToolUse"
-            and os.environ.get("WITHHUMAN_MODE", "enforce") != "observe"):
+            and os.environ.get("WITHHUMAN_MODE", "enforce").strip().lower()
+            not in ("shadow", "record", "observe")):
         sys.stdout.buffer.write(json.dumps({"hookSpecificOutput": {
             "hookEventName": "PreToolUse", "permissionDecision": "deny",
             "permissionDecisionReason": "WithHuman could not check this call, so it was blocked",
