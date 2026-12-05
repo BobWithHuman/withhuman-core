@@ -1566,6 +1566,21 @@ fn a_reading_tool_is_local_only_in_the_workspace_or_a_temporary_directory() {
             json!({ "file_path": "~/.ssh/id_rsa" }),
             Some("/work"),
         ),
+        (
+            "Read",
+            json!({ "file_path": ".ssh/id_dsa" }),
+            Some("/home/u"),
+        ),
+        (
+            "Read",
+            json!({ "file_path": "/home/u/.gnupg/secring.gpg" }),
+            Some("/home/u"),
+        ),
+        (
+            "Glob",
+            json!({ "path": "/home/u", "pattern": ".aws/*" }),
+            Some("/home/u"),
+        ),
         ("Read", json!({ "file_path": "src/app.py" }), None),
         ("Read", json!({ "offset": 1 }), Some("/work")),
         (

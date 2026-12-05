@@ -1616,7 +1616,7 @@ const READING_TOOLS: &[&str] = &["Read", "Glob", "Grep", "LS", "NotebookRead"];
 /// denied as hard to undo while `cat` of the same file was allowed (#295).
 ///
 /// It is told conservatively, as the shell's check is: a place past the workspace (`/srv/x`,
-/// `~/notes`, `$HOME`, a `..` step), a `{a,/etc}` glob that may expand anywhere, a wildcard in a
+/// `~/notes`, `$HOME`, a `..` step), a key folder (`.ssh`, `.gnupg`, `.aws`), a `{a,/etc}` glob that may expand anywhere, a wildcard in a
 /// temporary directory, input it cannot read (a nested object), or no `cwd` to place the path by
 /// is not local. A `Read` that names no file is not; a search that names no place searches `cwd`. A search's regex (`Grep`'s
 /// `pattern`) names no place and is passed over, but a secret's name in it is not.
@@ -1644,7 +1644,13 @@ pub fn read_stays_local(tool_name: &str, tool_input: &Value, cwd: Option<&str>) 
         if word.starts_with(['~', '$', '%']) || word.contains(['{', '`']) || word.contains("$(") {
             return false;
         }
-        if word.split(['/', '\\']).any(|step| step == "..") {
+        // `..` climbs out; a key folder holds keys under any name (`.ssh/id_dsa`), relative or not.
+        if word.split(['/', '\\']).any(|step| {
+            step == ".."
+                || [".ssh", ".gnupg", ".aws"]
+                    .iter()
+                    .any(|keys| step.eq_ignore_ascii_case(keys))
+        }) {
             return false;
         }
         if word.starts_with(['/', '\\']) || windows_root(word) {
