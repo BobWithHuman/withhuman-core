@@ -40,6 +40,14 @@ pub const RESUME_ORDER_GAP: u64 = 100;
 /// Set on a MessageDisplay event whose fragments had a missing index below the final one.
 pub const MESSAGE_INCOMPLETE_FLAG: &str = "message_incomplete";
 
+/// Whether a submitted prompt is Claude Code's notice that a background task (a subagent or a
+/// background command) finished: Claude Code puts `<task-notification>…</task-notification>`
+/// into the conversation as a user-role message, but the user did not write it. Its result is
+/// the task's output.
+pub fn is_task_notification(prompt: &str) -> bool {
+    prompt.trim_start().starts_with("<task-notification>")
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum NormalizedEvent {
     SessionStart(SessionStartEventRequest),
@@ -272,20 +280,28 @@ impl Normalizer {
         )))
     }
 
+    /// A prompt the user typed opens a turn. A task notification (see [`is_task_notification`])
+    /// is recorded with its own kind and stays in the turn that is going on: no new SubGraph,
+    /// and the turn keeps its stated intent.
     pub async fn user_prompt_submit(
         &self,
         context: &TrustedHookContext,
         request: UserPromptSubmitRequest,
         observed_at: u64,
     ) -> Result<NormalizedEvent, NormalizeError> {
+        let notification = is_task_notification(&request.prompt);
         let state = self
             .apply(
                 &request.session_id,
                 SessionUpdate {
                     cwd: request.cwd,
                     prompt_id: request.prompt_id,
-                    subgraph_step: SubGraphStep::Request,
-                    clear_intent: true,
+                    subgraph_step: if notification {
+                        SubGraphStep::Join
+                    } else {
+                        SubGraphStep::Request
+                    },
+                    clear_intent: !notification,
                     ..Default::default()
                 },
             )
@@ -301,7 +317,12 @@ impl Normalizer {
             meta,
             UserPromptSubmitPayload {
                 prompt: request.prompt,
-                kind: "user".to_owned(),
+                kind: if notification {
+                    withhuman_contracts::events::TASK_NOTIFICATION_KIND
+                } else {
+                    "user"
+                }
+                .to_owned(),
                 user_docs: Vec::new(),
                 additional_fields: Default::default(),
             },

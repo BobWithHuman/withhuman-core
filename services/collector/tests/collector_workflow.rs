@@ -451,6 +451,26 @@ async fn adds_the_intent_instruction_to_prompts() {
     assert!(body.is_null());
 }
 
+/// A task notification is no prompt of the user's: it asks for no intent line.
+#[tokio::test]
+async fn asks_no_intent_line_for_a_task_notification() {
+    let (status, body) = response_json(
+        test_app(
+            CollectorConfig::default(),
+            Arc::new(RecordingGenerator::allow()),
+        )
+        .oneshot(json_request(
+            "/v1/hooks/UserPromptSubmit",
+            json!({"session_id":"s1","prompt":"<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>\n</task-notification>"}),
+        ))
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.is_null());
+}
+
 #[tokio::test]
 async fn hides_the_intent_line_from_the_user_but_records_it() {
     let generator = Arc::new(RecordingGenerator::allow());
