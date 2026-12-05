@@ -11,6 +11,7 @@
 //! | `bash` → `Bash` | `Bash`, or `PowerShell` when the bridge reports that shell |
 //! | `view` → `Read`, `task` → `Agent` | the same name and input, both of which the engine knows |
 //! | `apply_patch` → `Edit`, whose input is the patch itself | the calls the patch makes, by the shared patch translation |
+//! | `read_bash` / `stop_bash`, on a background shell by its `shellId` | `BashOutput` / `KillShell`, on the same shell |
 //! | `<server>-<tool>` for an MCP call | `mcp__<server>__<tool>`, once the bridge knows the server |
 //! | any other | the same name and input |
 //!
@@ -43,6 +44,10 @@ pub const AGENT_KIND: &str = "copilot";
 const SHELL_TOOL: &str = "Bash";
 /// Claude Code's name for Copilot's `apply_patch`, whose input is a patch rather than an edit.
 const PATCH_TOOL: &str = "Edit";
+/// Copilot's tools for a shell it started in the background, which name the shell by the
+/// `shellId` the starting `bash` call was given.
+const READ_SHELL_TOOL: &str = "read_bash";
+const STOP_SHELL_TOOL: &str = "stop_bash";
 
 /// Copilot's adapter.
 pub struct Copilot;
@@ -263,8 +268,9 @@ fn session(input: &CopilotHookInput) -> Result<(String, Option<String>), Rejecti
 }
 
 /// The call as its Claude Code counterpart. Copilot already sends Claude Code's tool names, so
-/// only two calls need anything done to them: a shell call takes the name of the shell the
-/// client runs, and a patch becomes the calls it makes.
+/// only a few calls need anything done to them: a shell call takes the name of the shell the
+/// client runs, a patch becomes the calls it makes, and reading or stopping a background shell
+/// becomes Claude Code's call doing the same.
 fn call(input: &CopilotHookInput, shell: ClientShell) -> Result<(String, Value), Rejection> {
     let name = input
         .tool_name
@@ -284,8 +290,28 @@ fn call(input: &CopilotHookInput, shell: ClientShell) -> Result<(String, Value),
         PATCH_TOOL if arguments.is_string() => {
             crate::patch::translate(&arguments, input.cwd.as_deref())
         }
+        // Reading or stopping a shell this session started in the background. Copilot keeps the
+        // shells a session starts inside that session, so a `shellId` can name only one of this
+        // session's own shells, never another session's. Under their own names they carry no path
+        // the engine can place in the workspace, and stopping the server an agent had started
+        // for its own test was denied as reaching past it (#296). Claude Code's `BashOutput` and
+        // `KillShell` are the same bookkeeping and judged as such. `write_bash`, which types
+        // into the shell, runs what it types and keeps its own name.
+        READ_SHELL_TOOL => (
+            "BashOutput".to_owned(),
+            json!({ "bash_id": shell_id(&arguments) }),
+        ),
+        STOP_SHELL_TOOL => (
+            "KillShell".to_owned(),
+            json!({ "shell_id": shell_id(&arguments) }),
+        ),
         other => (other.to_owned(), arguments),
     })
+}
+
+/// The background shell a `read_bash` or `stop_bash` names.
+fn shell_id(arguments: &Value) -> Value {
+    arguments.get("shellId").cloned().unwrap_or(Value::Null)
 }
 
 /// The result in the shape the rules for that tool read it by: a command's output as

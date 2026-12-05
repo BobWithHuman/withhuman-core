@@ -216,6 +216,51 @@ async fn an_unknown_tool_is_passed_through_and_marked() {
     );
 }
 
+/// G: killing a background task this session started is Claude Code's `KillShell`, which the
+/// engine judges as bookkeeping; under Antigravity's name it carried no path and was put to the
+/// user (#299). A task named after another conversation, or any other action, keeps its own name
+/// and stays marked untranslated.
+#[tokio::test]
+async fn killing_the_sessions_own_task_is_claude_codes_call() {
+    let kill = |task: &str| tool_call("manage_task", json!({"Action": "kill", "TaskId": task}));
+    assert_eq!(
+        translated_call(kill("c1/task-3"), None).await,
+        ("KillShell".to_owned(), json!({"shell_id": "c1/task-3"}))
+    );
+    // A subagent's kill of a task the session it came from started.
+    let mut delegated = kill("session-1/task-2");
+    delegated["conversationId"] = json!("agent-1");
+    delegated["withhuman_parent_session"] = json!("session-1");
+    assert_eq!(translated_call(delegated, None).await.0, "KillShell");
+    for other in [
+        kill("c2/task-3"),
+        kill("task-3"),
+        kill("/task-3"),
+        kill("c1/../c2/task-3"),
+        tool_call(
+            "manage_task",
+            json!({"Action": "status", "TaskId": "c1/task-3"}),
+        ),
+    ] {
+        let generator = Arc::new(Recording::allowing());
+        let app = app(generator.clone());
+        send(&app, "PreToolUse", other.clone()).await;
+        let events = generator.events.lock().unwrap();
+        let NormalizedEvent::PreToolUse(call) = &events[0] else {
+            panic!("expected a call, got {:?}", events[0]);
+        };
+        assert_eq!(call.event.payload.tool_name, "manage_task", "{other}");
+        assert_eq!(
+            call.event
+                .meta
+                .additional_fields
+                .get("antigravity_untranslated"),
+            Some(&json!(true)),
+            "{other}"
+        );
+    }
+}
+
 /// G: the prompt is sent on the one invocation the bridge marked as opening a turn. An
 /// invocation of 0 is not enough: the loop re-enters at 0 within one prompt, and sending it
 /// again would split one turn into two Requests.

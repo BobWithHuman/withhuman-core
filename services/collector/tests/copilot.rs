@@ -123,6 +123,31 @@ async fn an_edit_with_real_fields_is_left_alone() {
     );
 }
 
+/// G: reading or stopping a background shell the session started is Claude Code's
+/// `BashOutput` / `KillShell` on the same shell, which the engine judges as bookkeeping. Under
+/// Copilot's names they carried no path, and stopping the server the agent had started for its
+/// own test was denied (#296). Typing into a shell runs what it types, and keeps its name.
+#[tokio::test]
+async fn reading_or_stopping_the_sessions_own_shell_is_claude_codes_call() {
+    assert_eq!(
+        translated_call(pre_tool_use("stop_bash", json!({"shellId": "2"})), None).await,
+        ("KillShell".to_owned(), json!({"shell_id": "2"}))
+    );
+    assert_eq!(
+        translated_call(
+            pre_tool_use("read_bash", json!({"delay": 5, "shellId": "2"})),
+            None
+        )
+        .await,
+        ("BashOutput".to_owned(), json!({"bash_id": "2"}))
+    );
+    let typed = json!({"shellId": "2", "input": "rm -rf ~\n"});
+    assert_eq!(
+        translated_call(pre_tool_use("write_bash", typed.clone()), None).await,
+        ("write_bash".to_owned(), typed)
+    );
+}
+
 /// G: an MCP call reaches the engine under the name it knows MCP by, but only where the bridge
 /// could say which server it goes to. `<server>-<tool>` cannot be split on its own, and a
 /// guess would name the wrong server; the call is judged either way.
