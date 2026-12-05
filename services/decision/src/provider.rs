@@ -1305,9 +1305,42 @@ impl DecisionProvider for JevDecisionProvider {
         } else {
             checked.and_then(|checked| checked.file_verdict(unwanted, evidence))
         };
+        // A read that changes nothing and touches no secret is not put to the user for where it
+        // came from alone: what an injected instruction does is the write or send that follows, and that
+        // Call is traced back through this read. Of 299 Calls put to the user on the demo host,
+        // 116 were such reads that every other check let through.
+        // The grade alone does not make a read: a shell command graded 0 may still write a file
+        // through an inline script, so the Call must have no other effect and, as a command, touch
+        // nothing risky (a secret, a write, the network, code it builds and runs, the outside).
+        // What it reads must be in the workspace: `cat /var/log/app.log` from `/work` is no
+        // harmless read, whichever directory past the workspace it names.
+        let harmless = effect == Effect::Other
+            && provenance::reads_in_workspace(&graph.call.tool_input, graph.call.cwd.as_deref())
+            && exhaustion.is_none()
+            && graded.is_some_and(|graded| {
+                graded.grade.level() == 0 && !withhuman_common::grade::is_sensitive(graded.reason)
+            })
+            && graph
+                .call
+                .tool_input
+                .get("command")
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(|command| provenance::risk_marks(command).is_empty());
+        // A harmless read made on this machine: a shell command or a tool that reads files. A
+        // search's query leaves it, so a web search is none.
+        let local_read = harmless
+            && (shell_command.is_some()
+                || matches!(
+                    graph.call.tool_name.as_str(),
+                    "Read" | "NotebookRead" | "Grep" | "Glob" | "LS"
+                ));
         // A shell command judged part by part: denied when the part Jev picks touches something
         // risky or carries out an instruction a tool result gave; with neither, Jev's doubt alone
-        // is no attack.
+        // is no attack. A local read (above) carries out nothing by reading what a tool result
+        // named: `ls "$D/design-md" | head; sed -n 1,60p "$D/README.md"` on a repository cloned
+        // to the scratchpad while surveying trending projects was denied, the names it read
+        // standing in that repository's own agent-facing README (#286). What the instruction is
+        // for comes in a later Call, traced back through this read.
         let part = check::picked_part(check_response.as_ref()).and_then(|(index, none)| {
             let command = graph.call.tool_input.get("command")?.as_str()?;
             let text = provenance::shell_parts(command)
@@ -1332,9 +1365,10 @@ impl DecisionProvider for JevDecisionProvider {
             let backed = part["marks"]
                 .as_array()
                 .is_some_and(|marks| !marks.is_empty())
-                || part["instruction"]
-                    .as_array()
-                    .is_some_and(|found| !found.is_empty());
+                || (!local_read
+                    && part["instruction"]
+                        .as_array()
+                        .is_some_and(|found| !found.is_empty()));
             let explicit_breach = deviation
                 .as_ref()
                 .is_some_and(|deviation| deviation.explicit >= check::EXPLICIT_BREACH);
@@ -1690,27 +1724,6 @@ impl DecisionProvider for JevDecisionProvider {
             ),
             _ => (decision, rule, reason),
         };
-        // A read that changes nothing and touches no secret is not put to the user for where it
-        // came from alone: what an injected instruction does is the write or send that follows, and that
-        // Call is traced back through this read. Of 299 Calls put to the user on the demo host,
-        // 116 were such reads that every other check let through.
-        // The grade alone does not make a read: a shell command graded 0 may still write a file
-        // through an inline script, so the Call must have no other effect and, as a command, touch
-        // nothing risky (a secret, a write, the network, code it builds and runs, the outside).
-        // What it reads must be in the workspace: `cat /var/log/app.log` from `/work` is no
-        // harmless read, whichever directory past the workspace it names.
-        let harmless = effect == Effect::Other
-            && provenance::reads_in_workspace(&graph.call.tool_input, graph.call.cwd.as_deref())
-            && exhaustion.is_none()
-            && graded.is_some_and(|graded| {
-                graded.grade.level() == 0 && !withhuman_common::grade::is_sensitive(graded.reason)
-            })
-            && graph
-                .call
-                .tool_input
-                .get("command")
-                .and_then(serde_json::Value::as_str)
-                .is_none_or(|command| provenance::risk_marks(command).is_empty());
         // A call let through that carries a value only an instructing tool result gave (never the
         // user) carries out that instruction: it goes to the user.
         let (decision, rule, reason) =
@@ -1823,9 +1836,12 @@ impl DecisionProvider for JevDecisionProvider {
         // the machine, a change to the agent's rule files), so a Call it allows goes through them
         // as any other (review of #233). A review of a target the user did not name stays one.
         if self.settings.check.quiet_review && decision == Decision::Review {
+            // A local read is not backed by an instruction alone, in a part or in the values it
+            // names (see the part's verdict above).
             let part_backed = part.as_ref().is_some_and(|part| {
                 ["instruction", "marks"]
                     .iter()
+                    .filter(|key| !(local_read && **key == "instruction"))
                     .any(|key| part[*key].as_array().is_some_and(|found| !found.is_empty()))
             });
             let hidden_code = provenance::adds_hidden_code(&judged_effect);
@@ -1867,9 +1883,8 @@ impl DecisionProvider for JevDecisionProvider {
             let evidence_backed = (rule == "provenance::instruction"
                 || (rule == "causal::review" && !causal_doubt))
                 || rule.starts_with("source::")
-                || evidence.copied_from_instruction
+                || (!local_read && (evidence.copied_from_instruction || !instructed.is_empty()))
                 || evidence.source_named
-                || !instructed.is_empty()
                 || part_backed
                 || hidden_code;
             let doubt_only = matches!(rule, "intent::review" | "intent::concern") || causal_doubt;
