@@ -34,10 +34,24 @@ import uuid
 # What an agent is told when WithHuman could not judge a call. It reaches the model, not a
 # person, so it says nothing of the engine's inner workings.
 BLOCKED = "WithHuman could not check this call, so it was blocked"
+# What it is told when the session can no longer be judged at all: every later call of it is
+# blocked too, and only a new session gets judged again. `{name}` is the agent's.
+RESYNC = ("WithHuman lost track of this session, so it blocks every call in it: "
+          "start a new {name} session")
 
 
 class BridgeError(Exception):
-    """Something kept the event from being judged."""
+    """Something kept the event from being judged. `status` is the Collector's, when it
+    answered with one other than 200."""
+
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
+
+
+class ResyncRequired(BridgeError):
+    """The engine and the session's state file have parted ways: no event of the session can
+    be sent without the risk of applying one twice, so the session is over."""
 
 
 # ---- what the device and the user are ----
@@ -124,11 +138,11 @@ class Collector:
             with urllib.request.urlopen(request, timeout=remaining) as response:
                 status, raw = response.status, response.read()
         except urllib.error.HTTPError as error:
-            raise BridgeError(f"Collector answered {error.code}") from error
+            raise BridgeError(f"Collector answered {error.code}", error.code) from error
         except (urllib.error.URLError, OSError, ValueError) as error:
             raise BridgeError(f"Collector unreachable: {error}") from error
         if status != 200:
-            raise BridgeError(f"Collector answered {status}")
+            raise BridgeError(f"Collector answered {status}", status)
         if not raw.strip():
             return None
         try:
@@ -278,7 +292,11 @@ def drain(session, collector, validate):
     """Commit the candidate cursor only after every event has an engine receipt.
 
     Retrying the exact durable ID retrieves a cached success after a lost reply. A pending
-    server receipt returns 409 and requires a new session; it is never applied twice.
+    server receipt returns 409 and requires a new session; it is never applied twice. Any other
+    failure (the engine unreachable, a 5xx while what is behind the Collector is down) leaves the
+    event in the outbox, to be sent again under the same ID by the next run: the engine answers
+    it, or tells a 409 when it had applied part of it. An answer that does not parse is stored as
+    the receipt's reply and would come back the same, so it requires a new session too.
     `validate(event, answer)` reads the answer as the agent does, so a decision that does not
     parse is not acknowledged, replayed answers included.
     """
@@ -291,8 +309,10 @@ def drain(session, collector, validate):
             answer = collector.post(entry["event"], entry["body"], entry["id"])
             validate(entry["event"], answer)
         except BridgeError as error:
-            if "Collector answered" in str(error) or "answer is not" in str(error):
+            if error.status == 409 or "answer is not" in str(error):
                 session.state["resync_required"] = True
+                session.save()
+                raise ResyncRequired(f"session resync required: {error}") from error
             session.save()
             raise
         transaction["answer"] = answer
@@ -479,7 +499,9 @@ class Bridge:
         An empty event is sent to the route the hook uses: the Collector rejects it as invalid
         (400) without recording anything. That answer proves the gateway passes the route on and
         the engine has an adapter for this agent; `/healthz` would prove neither, and some
-        gateways do not route it.
+        gateways do not route it. The Collector answers that alone, so `/v1/hooks/health` is
+        asked too: whether the engine behind it (the Generator, its graph store and Decision) can
+        judge a call, since without them every call gets the failure policy.
         """
         self.self_test()
         os.makedirs(self.state_directory, exist_ok=True)
@@ -497,8 +519,9 @@ class Bridge:
             answer = {}
         accepted = ("invalid_json", "invalid_hook", f"invalid_{self.kind}_hook")
         if status == 400 and isinstance(answer, dict) and answer.get("error") in accepted:
+            health = self.engine_health(server)
             print(f"WithHuman {self.name} hook OK: Python {sys.version.split()[0]}, "
-                  f"engine {server} reachable with {self.name} support")
+                  f"engine {server} reachable with {self.name} support{health}")
             return 0
         if status == 404:
             raise BridgeError(f"{server} has no {self.name} route: update the engine to a "
@@ -510,6 +533,29 @@ class Bridge:
             raise BridgeError(f"{server} refused this device's WithHuman key: "
                               f"{refused.get('permissionDecisionReason')}")
         raise BridgeError(f"{server} answered {status} to the {self.name} route")
+
+    def engine_health(self, server):
+        """What the check adds about the engine behind the Collector; raises BridgeError when it
+        cannot judge a call. An engine from before `/v1/hooks/health` does not say."""
+        request = urllib.request.Request(f"{server.rstrip('/')}/v1/hooks/health",
+                                         headers=self.headers(), method="GET")
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                status, body = response.status, response.read()
+        except urllib.error.HTTPError as error:
+            status, body = error.code, error.read()
+        if status == 200:
+            return ", engine healthy"
+        if status in (404, 405, 501):
+            return " (this engine does not report its health)"
+        try:
+            answer = json.loads(body or b"{}")
+        except ValueError:
+            answer = {}
+        detail = (answer.get("message") or answer.get("error")
+                  if isinstance(answer, dict) else None) or f"HTTP {status}"
+        raise BridgeError(f"{server} cannot judge calls now ({detail}): every call gets "
+                          f"blocked until the engine behind it is back")
 
     def main(self, argv=None, payload=None):
         """One hook run, from the agent's arguments and stdin to its decision.
@@ -551,7 +597,8 @@ class Bridge:
             if not blocking:
                 self.audit(event_name, payload, None, error)
                 return 0
-            output = self.deny(BLOCKED)
+            output = self.deny(RESYNC.format(name=self.name)
+                               if isinstance(error, ResyncRequired) else BLOCKED)
         self.audit(event_name, payload, output, failure)
         try:
             if output:

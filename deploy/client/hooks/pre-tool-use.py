@@ -26,7 +26,10 @@ must not lift every control. No environment variable changes that. Only a person
 their own engine does, the setup for the user (--scope user --on-unreachable allow): it writes
 `allow` to `on-unreachable` in the folder above the hook's, and the hook then answers nothing, so
 Claude Code goes on as it would without WithHuman. The file is read beside the hook alone: a
-setup for the whole device keeps its hook in a folder only an administrator can write.
+setup for the whole device keeps its hook in a folder only an administrator can write. The same
+goes for a deny the Collector itself gives because the engine behind it could not judge the call
+(the Generator, Decision or a store is down): it marks one with `x-withhuman-unjudged`, and with
+`allow` the hook lets that call through as well. A deny the engine judged is always kept.
 
 It sends the device's client ID (WITHHUMAN_CLIENT_ID) and the user's WithHuman key
 (WITHHUMAN_KEY, as `Authorization: Bearer`). When Claude Code was started without them in its
@@ -61,6 +64,8 @@ RULES_DIRECTORY = os.path.join(".claude", "rules")
 MAX_INSTRUCTIONS = 8
 MAX_INSTRUCTION_BYTES = 32 * 1024
 TIMEOUT_SECONDS = float(os.environ.get("WITHHUMAN_HOOK_TIMEOUT", "30"))
+# The Collector's mark on a deny it gave for want of a judgment, not from one.
+UNJUDGED_HEADER = "x-withhuman-unjudged"
 UNREACHABLE_REASON = ("WithHuman에 연결하지 못해 이 도구 호출을 차단했습니다. "
                       "엔진이 실행 중인지 확인한 뒤 다시 시도하세요.")
 
@@ -98,6 +103,17 @@ def unreachable(message):
         "permissionDecision": "deny",
         "permissionDecisionReason": UNREACHABLE_REASON,
     }}, ensure_ascii=False).encode("utf-8"))
+    return 0
+
+
+def answer(body, unjudged):
+    """Passes the Collector's answer on, as UTF-8 bytes. A deny it marked as given without a
+    judgment (`unjudged`) is what an unreachable engine gets: nothing, when this setup lets calls
+    through then."""
+    if unjudged and lets_through():
+        print(f"WithHuman: the engine could not judge this call ({unjudged})", file=sys.stderr)
+        return 0
+    sys.stdout.buffer.write(body)
     return 0
 
 
@@ -355,20 +371,19 @@ def main():
     try:
         with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
             body = response.read()
+            unjudged = response.headers.get(UNJUDGED_HEADER)
     except urllib.error.HTTPError as error:
         # A blocking answer the Collector sends with an error status (fail-closed) still counts.
         try:
             body = error.read()
             if json.loads(body).get("hookSpecificOutput", {}).get("permissionDecision"):
-                sys.stdout.buffer.write(body)
-                return 0
+                return answer(body, error.headers.get(UNJUDGED_HEADER))
         except (OSError, ValueError, AttributeError):
             pass
         return unreachable(f"Collector answered {error.code}")
     except (urllib.error.URLError, OSError) as error:
         return unreachable(f"Collector unreachable: {error}")
-    sys.stdout.buffer.write(body)
-    return 0
+    return answer(body, unjudged)
 
 
 if __name__ == "__main__":

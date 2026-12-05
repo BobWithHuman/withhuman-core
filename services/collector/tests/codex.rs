@@ -1,7 +1,10 @@
 //! The Codex route: Codex Hooks translated into the Claude Code requests the Collector handles,
 //! checked against Hooks captured from Codex CLI 0.154.0 on Windows.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 use async_trait::async_trait;
 use axum::{
@@ -23,7 +26,7 @@ use withhuman_common::origin;
 use withhuman_contracts::{
     codex::{CodexHookEvent, CodexHookInput, CodexShell},
     decisions::{CausalStart, Decision, DecisionResponse, EnforcementMode},
-    events::EventResponse,
+    events::{EventResponse, SessionCursor},
     hooks::{
         PostToolBatchRequest, PostToolUseFailureRequest, PostToolUseRequest, PreToolUseRequest,
         SessionStartRequest, SubagentLifecycleRequest, UserPromptSubmitRequest,
@@ -1762,6 +1765,59 @@ async fn unfinished_delivery_is_not_automatically_applied_again() {
             router.clone().oneshot(request).await.unwrap().status(),
             expected
         );
+    }
+}
+
+/// The engine behind was down before the session was touched (its cursor could not be read):
+/// once it is back, the same delivery is handled rather than turned into a resync.
+#[tokio::test]
+async fn a_delivery_the_engine_never_applied_is_handled_again() {
+    let generator = Arc::new(Recovering {
+        down: AtomicBool::new(true),
+        inner: Recording::decision(Decision::Allow, "ok"),
+    });
+    let router = app_with_transport(CollectorService::new(
+        CollectorConfig::default(),
+        generator.clone(),
+    ));
+    for expected in [StatusCode::BAD_GATEWAY, StatusCode::OK] {
+        let mut request = post(
+            "/v1/hooks/codex/SessionStart",
+            json!({"session_id":"never-applied", "source":"startup"}),
+            None,
+        );
+        request.headers_mut().insert(
+            "x-withhuman-event",
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(
+            router.clone().oneshot(request).await.unwrap().status(),
+            expected
+        );
+        generator.down.store(false, Ordering::SeqCst);
+    }
+    assert_eq!(generator.inner.events.lock().unwrap().len(), 1);
+}
+
+/// A Generator that cannot be reached until `down` is cleared.
+struct Recovering {
+    down: AtomicBool,
+    inner: Recording,
+}
+
+#[async_trait]
+impl GeneratorTransport for Recovering {
+    async fn send(&self, event: NormalizedEvent) -> Result<EventResponse, GeneratorError> {
+        self.inner.send(event).await
+    }
+
+    async fn session_cursor(&self, _: &str) -> Result<SessionCursor, GeneratorError> {
+        match self.down.load(Ordering::SeqCst) {
+            true => Err(GeneratorError::Unavailable("test outage".to_owned())),
+            false => Ok(SessionCursor::default()),
+        }
     }
 }
 

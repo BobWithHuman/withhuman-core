@@ -401,6 +401,15 @@ pub(crate) async fn hook(
     }
     let response = receive(service.clone(), agent, &event, headers, raw).await;
     if response.status() != StatusCode::OK {
+        // Nothing of the event was applied (the engine behind was down before the session was
+        // touched): the same ID may be handled again once it is back, instead of a resync.
+        if response
+            .extensions()
+            .get::<crate::http::Unapplied>()
+            .is_some()
+        {
+            let _ = service.deliveries.release(&key, &request).await;
+        }
         return response;
     }
     let Ok(bytes) = axum::body::to_bytes(response.into_body(), 1024 * 1024).await else {

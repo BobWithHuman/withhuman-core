@@ -151,7 +151,7 @@ class AntigravityBridge(bridge.Bridge):
             if not session.locked:
                 raise bridge.BridgeError("session lock unavailable")
             if session.state.get("resync_required"):
-                raise bridge.BridgeError(
+                raise bridge.ResyncRequired(
                     "session resync required; start a new Antigravity session")
             self.drain(session, collector)
             confirmed = copy.deepcopy(session.state)

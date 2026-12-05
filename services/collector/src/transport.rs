@@ -63,6 +63,11 @@ pub trait GeneratorTransport: Send + Sync {
         Ok(())
     }
 
+    /// Whether the Generator can have a call judged now: its graph store and Decision answer.
+    async fn engine_health(&self) -> Result<(), GeneratorError> {
+        Ok(())
+    }
+
     /// The Generator's inventory API below `/v1` (clients, users and keys), its status and JSON
     /// body passed back as they are.
     async fn inventory(
@@ -209,6 +214,21 @@ impl GeneratorTransport for GeneratorHttpClient {
             200..=299 => Ok(()),
             status => Err(GeneratorError::Rejected(status)),
         }
+    }
+
+    async fn engine_health(&self) -> Result<(), GeneratorError> {
+        let (status, body) = self
+            .inventory(reqwest::Method::GET, &["health"], None)
+            .await?;
+        if status == 200 {
+            return Ok(());
+        }
+        // The Generator names what is down (`graph_store_unavailable`, `decision_unavailable`).
+        Err(GeneratorError::Unavailable(
+            body.get("error")
+                .and_then(Value::as_str)
+                .map_or_else(|| format!("HTTP {status}"), str::to_owned),
+        ))
     }
 
     async fn inventory(

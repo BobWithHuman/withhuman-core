@@ -52,6 +52,36 @@ impl Deliveries {
         Ok(None)
     }
 
+    /// Drops the unfinished receipt of `request`, whose handling applied nothing, so a resend
+    /// under the same key is handled again. A finished receipt, or another request's, stays.
+    pub async fn release(&self, key: &str, request: &str) -> Result<(), StoreError> {
+        let pending = serde_json::to_string(&Receipt {
+            request: request.to_owned(),
+            reply: None,
+        })?;
+        if let Some(connection) = &self.redis {
+            let _: () = redis::Script::new(
+                "if redis.call('GET',KEYS[1])==ARGV[1] then redis.call('DEL',KEYS[1]) end; return nil",
+            )
+            .key(key)
+            .arg(pending)
+            .invoke_async(&mut connection.clone())
+            .await?;
+            return Ok(());
+        }
+        let mut memory = self
+            .memory
+            .lock()
+            .map_err(|_| StoreError::Corrupt("delivery lock".into()))?;
+        if memory
+            .get(key)
+            .is_some_and(|old| old.request == request && old.reply.is_none())
+        {
+            memory.remove(key);
+        }
+        Ok(())
+    }
+
     pub async fn finish(&self, key: &str, request: &str, reply: String) -> Result<(), StoreError> {
         let receipt = Receipt {
             request: request.to_owned(),

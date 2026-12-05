@@ -86,6 +86,7 @@ impl GeneratorService {
 pub fn app(service: GeneratorService) -> Router {
     Router::new()
         .route("/healthz", get(health))
+        .route("/v1/health", get(engine_health))
         .route("/v1/events/SessionStart", post(session_start))
         .route("/v1/events/SessionEnd", post(session_end))
         .route("/v1/events/UserPromptSubmit", post(user_prompt_submit))
@@ -144,6 +145,7 @@ pub fn app(service: GeneratorService) -> Router {
 #[openapi(
     paths(
         health,
+        engine_health,
         session_start,
         session_end,
         user_prompt_submit,
@@ -213,6 +215,37 @@ async fn health(State(service): State<GeneratorService>) -> Response {
         )
             .into_response(),
     }
+}
+
+#[utoipa::path(
+    get,
+    path = "/v1/health",
+    tag = "Generator",
+    responses((status = 200, body = HealthResponse), (status = 503, body = ErrorResponse))
+)]
+/// Whether a call can be judged now: the graph store and Decision both answer. `/healthz` stays
+/// the Generator's own, so an outage of Decision does not take the Generator out of service; a
+/// client checking its setup asks this one, through the Collector.
+async fn engine_health(State(service): State<GeneratorService>) -> Response {
+    let unavailable = |error| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorResponse { error }),
+        )
+    };
+    if service.repository.health().await.is_err() {
+        return unavailable("graph_store_unavailable").into_response();
+    }
+    if let Some(decision) = &service.decision {
+        if decision.health().await.is_err() {
+            return unavailable("decision_unavailable").into_response();
+        }
+    }
+    Json(HealthResponse {
+        status: "ok",
+        service: "generator",
+    })
+    .into_response()
 }
 
 macro_rules! event_handler {

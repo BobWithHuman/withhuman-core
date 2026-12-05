@@ -31,19 +31,28 @@ impl Error for DecisionError {}
 #[async_trait]
 pub trait DecisionClient: Send + Sync + 'static {
     async fn decide(&self, request: DecisionRequest) -> Result<DecisionResponse, DecisionError>;
+
+    /// Whether Decision can judge a call now: its `/healthz`, which reads its graph store.
+    async fn health(&self) -> Result<(), DecisionError> {
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
 pub struct HttpDecisionClient {
     client: reqwest::Client,
     endpoint: reqwest::Url,
+    health: reqwest::Url,
 }
 
 impl HttpDecisionClient {
     pub fn new(config: &GeneratorConfig) -> Result<Self, DecisionError> {
-        let endpoint = reqwest::Url::parse(&config.decision_url)
-            .and_then(|url| url.join("/v1/decide"))
-            .map_err(|error| DecisionError::InvalidEndpoint(error.to_string()))?;
+        let join = |path| {
+            reqwest::Url::parse(&config.decision_url)
+                .and_then(|url| url.join(path))
+                .map_err(|error| DecisionError::InvalidEndpoint(error.to_string()))
+        };
+        let (endpoint, health) = (join("/v1/decide")?, join("/healthz")?);
         let mut headers = reqwest::header::HeaderMap::new();
         if let Some(token) = &config.internal_token {
             let value = reqwest::header::HeaderValue::from_str(token)
@@ -61,7 +70,11 @@ impl HttpDecisionClient {
         let client = builder
             .build()
             .map_err(|error| DecisionError::InvalidEndpoint(error.to_string()))?;
-        Ok(Self { client, endpoint })
+        Ok(Self {
+            client,
+            endpoint,
+            health,
+        })
     }
 }
 
@@ -91,5 +104,22 @@ impl DecisionClient for HttpDecisionClient {
             .validate()
             .map_err(|error| DecisionError::InvalidResponse(error.to_string()))?;
         Ok(response)
+    }
+
+    async fn health(&self) -> Result<(), DecisionError> {
+        let response = self
+            .client
+            .get(self.health.clone())
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .map_err(|error| DecisionError::Unavailable(error.to_string()))?;
+        if !response.status().is_success() {
+            return Err(DecisionError::Unavailable(format!(
+                "HTTP {}",
+                response.status()
+            )));
+        }
+        Ok(())
     }
 }

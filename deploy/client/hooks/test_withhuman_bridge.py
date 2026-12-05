@@ -48,7 +48,10 @@ class Collector(http.server.BaseHTTPRequestHandler):
     received = []
     answers = {}
     status = 200
+    # Answers by event: a status, or a list of them taken one per request.
+    statuses = {}
     delay = 0.0
+    health = (200, {"status": "ok", "service": "collector"})
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
@@ -57,18 +60,29 @@ class Collector(http.server.BaseHTTPRequestHandler):
         time.sleep(Collector.delay)
         answer = Collector.answers.get(self.path.rsplit("/", 1)[-1], b"")
         encoded = answer if isinstance(answer, bytes) else json.dumps(answer).encode()
+        status = Collector.statuses.get(self.path.rsplit("/", 1)[-1], Collector.status)
+        if isinstance(status, list):
+            status = status.pop(0) if len(status) > 1 else status[0]
         try:
-            self.send_response(Collector.status)
+            self.send_response(status)
             self.end_headers()
             self.wfile.write(encoded)
         except OSError:
             pass  # The hook gave up waiting, as the timeout test wants.
 
+    def do_GET(self):
+        status, body = Collector.health
+        self.send_response(status)
+        self.end_headers()
+        self.wfile.write(json.dumps(body).encode())
+
     def log_message(self, *_):
         pass
 
 
-class BridgeTest(unittest.TestCase):
+class CollectorCase(unittest.TestCase):
+    """A fake Collector, and a bridge to run against it."""
+
     @classmethod
     def setUpClass(cls):
         cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Collector)
@@ -83,7 +97,9 @@ class BridgeTest(unittest.TestCase):
         Collector.received = []
         Collector.answers = {}
         Collector.status = 200
+        Collector.statuses = {}
         Collector.delay = 0.0
+        Collector.health = (200, {"status": "ok", "service": "collector"})
         self.folder = Path(tempfile.mkdtemp()).resolve()
         self.state = self.folder / "withhuman-state"
         self.hook = self.folder / "withhuman-demo.py"
@@ -107,6 +123,8 @@ class BridgeTest(unittest.TestCase):
             "hookEventName": "PreToolUse", "permissionDecision": value,
             "permissionDecisionReason": reason}}
 
+
+class BridgeTest(CollectorCase):
     # ---- the route and the headers are the shared bridge's ----
 
     def test_posts_to_the_agents_own_route(self):
@@ -210,12 +228,94 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("reachable with Demo support", result.stdout)
 
+    def test_check_fails_while_the_engine_behind_the_collector_is_down(self):
+        Collector.status = 400
+        Collector.answers["PreToolUse"] = {"error": "invalid_hook"}
+        Collector.health = (503, {"error": "engine_unavailable",
+                                  "message": "Generator unavailable: graph_store_unavailable"})
+        result = subprocess.run([sys.executable, str(self.hook), "--check", self.url],
+                                capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot judge calls now", result.stderr)
+        self.assertIn("graph_store_unavailable", result.stderr)
+
+    def test_check_passes_an_engine_that_does_not_report_its_health(self):
+        Collector.status = 400
+        Collector.answers["PreToolUse"] = {"error": "invalid_hook"}
+        Collector.health = (404, {"error": "not_found"})
+        result = subprocess.run([sys.executable, str(self.hook), "--check", self.url],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("does not report its health", result.stdout)
+
     def test_check_fails_on_an_engine_without_this_agent(self):
         Collector.status = 404
         result = subprocess.run([sys.executable, str(self.hook), "--check", self.url],
                                 capture_output=True, text=True, timeout=30)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("has no Demo route", result.stderr)
+
+
+# A bridge that delivers its events through the durable outbox, as Codex's and Antigravity's do.
+OUTBOX = '''
+import json, sys
+sys.path.insert(0, {hooks!r})
+import withhuman_bridge as bridge
+
+
+class OutboxBridge(bridge.Bridge):
+    kind = "demo"
+    name = "Demo"
+    deadlines = {{"PreToolUse": 3.0}}
+    state_directory = {state!r}
+
+    def run(self, collector, event_name, payload):
+        event = json.loads(payload)
+        with bridge.State({state!r}, event["session_id"]) as session:
+            if session.state.get("resync_required"):
+                raise bridge.ResyncRequired("session resync required")
+            self.drain(session, collector)
+            return self.deliver(session, collector, [(event_name, event)], dict(session.state))
+
+
+if __name__ == "__main__":
+    sys.exit(bridge.run_bridge(OutboxBridge()))
+'''
+
+
+class OutboxTest(CollectorCase):
+    """What an event delivered under a durable ID becomes when the Collector fails it."""
+
+    def setUp(self):
+        super().setUp()
+        self.hook.write_text(
+            OUTBOX.format(hooks=str(HERE), state=str(self.state)), encoding="utf-8")
+
+    def ids(self):
+        return [headers.get("x-withhuman-event") for _, headers, _ in Collector.received]
+
+    def test_resends_an_event_the_engine_failed_under_the_same_id(self):
+        # SessionStart fails once with a 502 (the engine behind the Collector was down), then
+        # the engine is back: the next run sends it again under its ID, and the call is judged.
+        Collector.statuses["SessionStart"] = [502, 200]
+        self.assertEqual(self.hook_run("SessionStart")[0], 0)
+        self.decision("deny", "judged")
+        code, out, _ = self.hook_run("PreToolUse")
+        self.assertEqual(code, 0)
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecisionReason"], "judged")
+        self.assertEqual(self.ids()[0], self.ids()[1])
+        self.assertEqual([path.rsplit("/", 1)[-1] for path, _, _ in Collector.received],
+                         ["SessionStart", "SessionStart", "PreToolUse"])
+
+    def test_a_conflict_ends_the_session_and_says_to_start_a_new_one(self):
+        Collector.statuses["PreToolUse"] = 409
+        for _ in range(2):
+            code, out, _ = self.hook_run("PreToolUse")
+            self.assertEqual(code, 0)
+            reason = out["hookSpecificOutput"]["permissionDecisionReason"]
+            self.assertIn("start a new Demo session", reason)
+        # The second run did not send anything: the session is over.
+        self.assertEqual(len(Collector.received), 1)
 
 
 class StateTest(unittest.TestCase):

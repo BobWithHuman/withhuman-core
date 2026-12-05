@@ -39,6 +39,13 @@ use crate::{
 
 pub(crate) const CLIENT_HEADER: &str = "x-withhuman-client";
 pub(crate) const REPOSITORY_HEADER: &str = "x-withhuman-repo";
+/// Marks a deny the engine gave because it could not judge the call (the Generator, Decision or
+/// a store did not answer), not because a judgment found it unsafe. A client whose own setup
+/// lets calls through while the engine cannot be reached (`--on-unreachable allow`) lets these
+/// through too; the deny body stays for every other client.
+pub const UNJUDGED_HEADER: &str = "x-withhuman-unjudged";
+/// [`UNJUDGED_HEADER`]'s value.
+pub const ENGINE_UNAVAILABLE: &str = "engine_unavailable";
 /// Display content for a flush that is all intent line: a zero-width space, since Claude Code
 /// shows the original text for an empty one.
 const HIDDEN_LINE: &str = "\u{200B}";
@@ -136,6 +143,7 @@ pub fn app_with_transport(service: CollectorService) -> Router {
         .route("/v1/hooks/PostToolBatch", post(post_tool_batch))
         .route("/v1/hooks/ToolDescriptions", post(tool_descriptions))
         .route("/v1/hooks/{agent}/{event}", post(agent_hook))
+        .route("/v1/hooks/health", get(engine_health))
         .route_layer(axum::middleware::from_fn_with_state(
             service.clone(),
             inventory::authenticate,
@@ -191,6 +199,7 @@ pub fn app_with_transport(service: CollectorService) -> Router {
 #[openapi(
     paths(
         health,
+        engine_health,
         version,
         session_start,
         session_end,
@@ -273,6 +282,35 @@ async fn health() -> Json<HealthResponse> {
         status: "ok",
         service: "collector",
     })
+}
+
+#[utoipa::path(
+    get,
+    path = "/v1/hooks/health",
+    tag = "Collector",
+    responses(
+        (status = 200, description = "The Generator, its graph store and Decision answer: a call can be judged", body = HealthResponse),
+        (status = 503, description = "A call cannot be judged now; `message` says what is down", body = ErrorResponse)
+    )
+)]
+/// Whether a call can be judged now, for a client checking its setup. It sits below `/v1/hooks`,
+/// which every gateway routes to the Collector, and unlike `/healthz` it asks the engine behind:
+/// a Collector alone answers every call with the failure policy.
+async fn engine_health(State(service): State<CollectorService>) -> Response {
+    match service.generator.engine_health().await {
+        Ok(()) => Json(HealthResponse {
+            status: "ok",
+            service: "collector",
+        })
+        .into_response(),
+        Err(failure) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(
+                serde_json::json!({ "error": ENGINE_UNAVAILABLE, "message": failure.to_string() }),
+            ),
+        )
+            .into_response(),
+    }
 }
 
 #[utoipa::path(
@@ -743,7 +781,14 @@ pub(crate) async fn judge_call(
         .await
     {
         Ok(event) => tagged(event, tag),
-        Err(error) => return hook_failure(service, policy, graded, error),
+        Err(error) => {
+            let unapplied = error.applied_nothing();
+            let mut response = hook_failure(service, policy, graded, error);
+            if unapplied {
+                response.extensions_mut().insert(Unapplied);
+            }
+            return response;
+        }
     };
     let result = tokio::time::timeout(
         service.config.decision_budget,
@@ -921,14 +966,29 @@ fn hook_failure(
                 },
             );
             // A normalizer or downstream error can have applied only part of the event.
-            // Leave its delivery pending and make the bridge require a fresh session.
+            // Leave its delivery pending: a resend under its ID gets a 409 and the bridge
+            // starts a new session, unless nothing was applied (`Unapplied`).
             if policy.resends {
                 *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
             }
-            response
+            unjudged(response)
         }
     }
 }
+
+/// `response`, marked as a deny given for want of a judgment ([`UNJUDGED_HEADER`]).
+pub(crate) fn unjudged(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        UNJUDGED_HEADER,
+        axum::http::HeaderValue::from_static(ENGINE_UNAVAILABLE),
+    );
+    response
+}
+
+/// Marks a failed answer to an event of which nothing was applied, so a client resending it
+/// under the same delivery ID gets it handled again rather than a resync (`agent::hook`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Unapplied;
 
 fn acknowledge(result: Result<EventResponse, GeneratorError>) -> Response {
     match result {
@@ -969,14 +1029,21 @@ pub(crate) async fn send_all(
 /// Session store and cursor failures answer like Generator failures (502); a message that
 /// cannot be assembled stays an internal error.
 pub(crate) fn normalize_failure(error: NormalizeError) -> Response {
+    let unapplied = error.applied_nothing();
     let (status, error) = match error {
         NormalizeError::Store(_) => (StatusCode::BAD_GATEWAY, "session_store_unavailable"),
-        NormalizeError::History(_) => (StatusCode::BAD_GATEWAY, "generator_unavailable"),
+        NormalizeError::Cursor(_) | NormalizeError::History(_) => {
+            (StatusCode::BAD_GATEWAY, "generator_unavailable")
+        }
         NormalizeError::MissingMessageBuffer => {
             (StatusCode::INTERNAL_SERVER_ERROR, "normalization_failed")
         }
     };
-    (status, Json(ErrorResponse { error })).into_response()
+    let mut response = (status, Json(ErrorResponse { error })).into_response();
+    if unapplied {
+        response.extensions_mut().insert(Unapplied);
+    }
+    response
 }
 
 fn generator_failure(_error: GeneratorError) -> Response {

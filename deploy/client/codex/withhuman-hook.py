@@ -177,7 +177,7 @@ class CodexBridge(bridge.Bridge):
             if not session.locked:
                 raise bridge.BridgeError("session lock unavailable")
             if session.state.get("resync_required"):
-                raise bridge.BridgeError("session resync required; start a new Codex session")
+                raise bridge.ResyncRequired("session resync required; start a new Codex session")
             self.drain(session, collector)
             confirmed = copy.deepcopy(session.state)
             if event_name == "SessionStart" and not session.state["offset"]:

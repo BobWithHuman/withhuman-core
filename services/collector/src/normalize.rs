@@ -163,7 +163,7 @@ impl Normalizer {
             Some(history) => history
                 .session_cursor(session_id)
                 .await
-                .map_err(NormalizeError::History)?,
+                .map_err(NormalizeError::Cursor)?,
             None => Default::default(),
         };
         let last_order = match cursor.last_order {
@@ -935,8 +935,19 @@ fn metadata(
 pub enum NormalizeError {
     MissingMessageBuffer,
     Store(StoreError),
-    /// The Generator cursor needed to resume the session could not be read.
+    /// The Generator cursor needed to resume the session could not be read. Nothing of the
+    /// event was applied: the session was not in the store, and is seeded only after.
+    Cursor(GeneratorError),
+    /// What the Generator committed of the session (a call's input) could not be read.
     History(GeneratorError),
+}
+
+impl NormalizeError {
+    /// Whether the session store is as it was before the event, so handling the event again
+    /// applies it once.
+    pub fn applied_nothing(&self) -> bool {
+        matches!(self, Self::Cursor(_))
+    }
 }
 
 impl fmt::Display for NormalizeError {
@@ -946,7 +957,7 @@ impl fmt::Display for NormalizeError {
                 formatter.write_str("completed message has no aggregation buffer")
             }
             Self::Store(error) => error.fmt(formatter),
-            Self::History(error) => error.fmt(formatter),
+            Self::Cursor(error) | Self::History(error) => error.fmt(formatter),
         }
     }
 }
