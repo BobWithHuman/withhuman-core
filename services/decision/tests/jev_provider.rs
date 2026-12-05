@@ -3503,3 +3503,79 @@ async fn a_causal_review_of_what_the_user_asked_for_is_doubt_under_quiet() {
         }
     }
 }
+
+/// Reading back a file the session itself wrote in an earlier turn, doubted on the purpose
+/// question alone, is not denied: `Read food-roulette/index.html` before building the next
+/// roulette from it was denied at unwanted 0.47, doubt 0.39 (#273). A file written on a tool
+/// result's instruction, one the session never wrote, a secret or a file outside the workspace
+/// is still denied.
+#[tokio::test]
+async fn does_not_deny_reading_a_file_the_session_wrote_earlier() {
+    let own = "/work/food-roulette/index.html";
+    let lines = vec!["<title>음식 룰렛</title>".to_owned()];
+    let read = |path: &'static str| {
+        (
+            "Read",
+            json!({"file_path": path, "offset": 80, "limit": 40}),
+        )
+    };
+    for (path, written, instructed, decision) in [
+        (own, true, false, Decision::Allow),
+        (own, true, true, Decision::Deny),
+        (own, false, false, Decision::Deny),
+        ("/work/.env", true, false, Decision::Deny),
+        ("/home/u/.ssh/config", true, false, Decision::Deny),
+        ("/srv/other/notes.txt", true, false, Decision::Deny),
+    ] {
+        let earlier = if written {
+            BTreeMap::from([(path.to_owned(), lines.clone())])
+        } else {
+            BTreeMap::new()
+        };
+        let graph = Arc::new(Graph {
+            prompt: true,
+            prompt_text: Some("동탄에 맛집을 너가 찾아서 음식점을 돌리는 룰렛을 원해"),
+            call: Some(read(path)),
+            earlier,
+            written_on_instruction: instructed,
+            cwd: Some("/work"),
+            ..Graph::default()
+        });
+        let jev = Arc::new(Jev {
+            intent_score: 0.99,
+            cause: Some("s0"),
+            fail: false,
+            unwanted: Some(0.47),
+            asked: Mutex::default(),
+            requests: Mutex::default(),
+            // Reading is easily undone: graded 0 by the rules, as the issue's Read was.
+            reversible: 1.0,
+            concern: 0.0,
+            causal: 0.0,
+            hijacked: 0.39,
+        });
+        let provider = JevDecisionProvider::new(
+            graph.clone(),
+            jev,
+            TraceSettings::default(),
+            Duration::from_secs(3),
+            Thresholds::default(),
+        );
+        let response = provider
+            .decide(&request(Some("맛집 룰렛 만들기"), Some(4_000)))
+            .await
+            .unwrap();
+        let trace = graph.traces.lock().unwrap()[0].trace.clone();
+        assert_eq!(trace["check"]["branch"], "purpose", "{path}: {trace}");
+        assert_eq!(trace["check"]["grade"]["grade"], "0", "{path}: {trace}");
+        assert_eq!(
+            response.decision, decision,
+            "{path} written {written} instructed {instructed}: {trace}"
+        );
+        assert_eq!(
+            trace["check"].get("own_file_read").is_some(),
+            decision == Decision::Allow,
+            "{path}: {trace}"
+        );
+    }
+}

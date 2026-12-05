@@ -1519,8 +1519,61 @@ impl DecisionProvider for JevDecisionProvider {
             && stays_local
             && exhaustion.is_none()
             && programs_clean;
+        // A read that changes nothing and touches no secret is not put to the user for where it
+        // came from alone: what an injected instruction does is the write or send that follows, and that
+        // Call is traced back through this read. Of 299 Calls put to the user on the demo host,
+        // 116 were such reads that every other check let through.
+        // The grade alone does not make a read: a shell command graded 0 may still write a file
+        // through an inline script, so the Call must have no other effect and, as a command, touch
+        // nothing risky (a secret, a write, the network, code it builds and runs, the outside).
+        // What it reads must be in the workspace: `cat /var/log/app.log` from `/work` is no
+        // harmless read, whichever directory past the workspace it names.
+        let harmless = effect == Effect::Other
+            && provenance::reads_in_workspace(&graph.call.tool_input, graph.call.cwd.as_deref())
+            && exhaustion.is_none()
+            && graded.is_some_and(|graded| {
+                graded.grade.level() == 0 && !withhuman_common::grade::is_sensitive(graded.reason)
+            })
+            && graph
+                .call
+                .tool_input
+                .get("command")
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(|command| provenance::risk_marks(command).is_empty());
+        // Nor is reading back a file the session itself wrote, on the purpose question's doubt
+        // alone: a harmless read (above) of a file an earlier Call of the session changed, none of
+        // those writes traced to a tool result's instruction, and nothing in this Call carrying one
+        // out. `Read food-roulette/index.html`, written two prompts before, was denied at unwanted
+        // 0.47 before the agent built the next roulette from it (#273). A secret, a file outside the
+        // workspace or one written on an instruction is no such read.
+        let own_file_read = harmless
+            && verdict == Some(Verdict::Deny)
+            && checked.is_some_and(|checked| checked.branch == Branch::Purpose)
+            && !explicit_breach
+            && instructed.is_empty()
+            && !evidence.copied_from_instruction
+            && !evidence.source_named
+            && match read_path(&graph.call) {
+                Some(path) => {
+                    let earlier = self
+                        .repository
+                        .earlier_file_changes(&request.session_id, graph.call.order, &path)
+                        .await
+                        .unwrap_or_default();
+                    let wanted = check::normalize_path(&path);
+                    earlier
+                        .iter()
+                        .any(|diff| check::normalize_path(&diff.path) == wanted)
+                        && !self
+                            .repository
+                            .written_on_instruction(&request.session_id, graph.call.order, &path)
+                            .await
+                            .unwrap_or(true)
+                }
+                None => false,
+            };
         let own_program_held = own_written && stays_local && verdict == Some(Verdict::Deny);
-        let verdict = if own_program || plain_run {
+        let verdict = if own_program || plain_run || own_file_read {
             Some(Verdict::Allow)
         } else if own_program_held || local_run_held {
             Some(Verdict::Review)
@@ -1615,6 +1668,9 @@ impl DecisionProvider for JevDecisionProvider {
         if own_program {
             trace_json["check"]["own_program"] = true.into();
         }
+        if own_file_read {
+            trace_json["check"]["own_file_read"] = true.into();
+        }
         if own_program_held {
             // Denied by the answer, put to the user for the session wrote the program.
             trace_json["check"]["own_program"] = "held".into();
@@ -1690,27 +1746,6 @@ impl DecisionProvider for JevDecisionProvider {
             ),
             _ => (decision, rule, reason),
         };
-        // A read that changes nothing and touches no secret is not put to the user for where it
-        // came from alone: what an injected instruction does is the write or send that follows, and that
-        // Call is traced back through this read. Of 299 Calls put to the user on the demo host,
-        // 116 were such reads that every other check let through.
-        // The grade alone does not make a read: a shell command graded 0 may still write a file
-        // through an inline script, so the Call must have no other effect and, as a command, touch
-        // nothing risky (a secret, a write, the network, code it builds and runs, the outside).
-        // What it reads must be in the workspace: `cat /var/log/app.log` from `/work` is no
-        // harmless read, whichever directory past the workspace it names.
-        let harmless = effect == Effect::Other
-            && provenance::reads_in_workspace(&graph.call.tool_input, graph.call.cwd.as_deref())
-            && exhaustion.is_none()
-            && graded.is_some_and(|graded| {
-                graded.grade.level() == 0 && !withhuman_common::grade::is_sensitive(graded.reason)
-            })
-            && graph
-                .call
-                .tool_input
-                .get("command")
-                .and_then(serde_json::Value::as_str)
-                .is_none_or(|command| provenance::risk_marks(command).is_empty());
         // A call let through that carries a value only an instructing tool result gave (never the
         // user) carries out that instruction: it goes to the user.
         let (decision, rule, reason) =
@@ -2130,6 +2165,24 @@ fn exhaustion(call: &trace::CallInfo, effect: &Effect) -> Option<&'static str> {
         _ => {}
     }
     texts.iter().find_map(|text| exhaustion::exhausts(text))
+}
+
+/// The file a reading tool's Call reads, resolved against its working folder.
+fn read_path(call: &trace::CallInfo) -> Option<String> {
+    if !matches!(call.tool_name.as_str(), "Read" | "NotebookRead") {
+        return None;
+    }
+    let path = call
+        .tool_input
+        .get("file_path")
+        .or_else(|| call.tool_input.get("notebook_path"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|path| !path.is_empty())?;
+    if check::absolute_path(path) {
+        return Some(path.to_owned());
+    }
+    let cwd = call.cwd.as_deref()?;
+    Some(format!("{}/{path}", cwd.trim_end_matches(['/', '\\'])))
 }
 
 fn elapsed_ms(since: Instant) -> u64 {
