@@ -249,6 +249,48 @@ async fn the_prompt_is_sent_on_the_invocation_that_opened_the_turn() {
     }
 }
 
+/// G: the `[의도]` line is asked for once per prompt. Antigravity answers every pass of its tool
+/// loop as an answer of its own, and the instruction it was injected stays in the conversation
+/// for each of them: one that asked for the line on "the first line of the reply", "every
+/// time", "even when calling a tool right away" had the model restate it after every tool step
+/// (issue #260). So the instruction goes out on the invocation that opened the turn only, and
+/// says the line is written once, in the prompt's first answer.
+#[tokio::test]
+async fn the_intent_is_asked_for_once_per_prompt() {
+    let generator = Arc::new(Recording::allowing());
+    let app = app_with_transport(CollectorService::new(CollectorConfig::default(), generator));
+    let invocation = |number: i64, opened: bool| {
+        let mut payload = json!({
+            "conversationId": "c1", "hookEventName": "PreInvocation", "cwd": "/repo",
+            "invocationNum": number, "initialNumSteps": 1,
+            "lastUserInput": "make a tetris game", "withhuman_turn": "turn-1",
+        });
+        if opened {
+            payload["withhuman_new_turn"] = json!(true);
+        }
+        payload
+    };
+    let (status, opened) = send(&app, "PreInvocation", invocation(0, true)).await;
+    assert_eq!(status, StatusCode::OK);
+    let instruction = opened["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("the turn's first invocation carries the instruction");
+    assert!(
+        instruction.contains("한 번만") && instruction.contains("다시 쓰지 말 것"),
+        "the instruction says the line is written once per prompt: {instruction}"
+    );
+    assert!(
+        !instruction.contains("매번"),
+        "nothing in it reads as every answer: {instruction}"
+    );
+    // The later passes of the same prompt are asked for nothing.
+    for (number, opened) in [(1, false), (0, false), (2, false)] {
+        let (status, body) = send(&app, "PreInvocation", invocation(number, opened)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, Value::Null, "invocation {number} asks for nothing");
+    }
+}
+
 /// G: a subagent's Calls are judged inside the session and the turn they were delegated from,
 /// so the intent that turn stated is what they are judged against.
 ///
