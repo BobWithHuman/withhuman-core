@@ -258,3 +258,17 @@ fn reads_the_users_answers_to_a_question() {
     );
     assert_eq!(tool_output(&json!({"questions": [], "answers": {}})), None);
 }
+
+#[test]
+fn masks_an_answer_given_as_a_secret() {
+    let response = json!({
+        "questions": [],
+        "answers": {"password": "hunter2hunter", "Which region?": "Seoul"},
+        "annotations": {}
+    });
+
+    let text = tool_output(&response).unwrap();
+    assert!(!text.contains("hunter2hunter"), "{text}");
+    assert!(text.contains("password\n→ hunt…nter"), "{text}");
+    assert!(text.contains("Which region?\n→ Seoul"), "{text}");
+}

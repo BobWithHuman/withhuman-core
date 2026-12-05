@@ -219,11 +219,17 @@ fn search_results(results: &[Value]) -> Option<String> {
 
 /// AskUserQuestion's answers: each question the agent asked and the option the user picked (or
 /// wrote), a paragraph each. Read as nothing, the user's answer was shown as an empty result.
+/// An answer is masked before it becomes text, as a field is: under a question named as a
+/// secret (`password`), and wherever it holds a value that looks like one, since the arrow
+/// form is not the `name = value` the text patterns know.
 fn user_answers(answers: &serde_json::Map<String, Value>) -> Option<String> {
     let parts: Vec<String> = answers
         .iter()
         .filter_map(|(question, answer)| {
-            Some(format!("{question}\n→ {}", non_empty(Some(answer))?))
+            let answer = non_empty(Some(answer))?;
+            let answer = crate::tokens::redact_field(question, answer)
+                .unwrap_or_else(|| crate::tokens::redact(answer).into_owned());
+            Some(format!("{question}\n→ {answer}"))
         })
         .collect();
     (!parts.is_empty()).then(|| parts.join("\n\n"))
