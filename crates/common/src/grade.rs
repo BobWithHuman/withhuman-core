@@ -703,14 +703,64 @@ const TEMP_ROOTS: &[&str] = &[
     "$tmpdir/",
     "${tmpdir}/",
 ];
+
+/// What follows the temporary directory `lower` (a path in lower case) starts with: one of
+/// [`TEMP_ROOTS`], or a Windows one (`c:/users/<name>/appdata/local/temp/`, `c:\windows\temp\`,
+/// and Git Bash's `/c/users/<name>/appdata/local/temp/`), where Claude Code on Windows keeps a
+/// session's scratchpad (#285). Empty when `lower` is the temporary directory itself.
+fn temp_rest(lower: &str) -> Option<&str> {
+    TEMP_ROOTS
+        .iter()
+        .find_map(|root| lower.strip_prefix(root))
+        .or_else(|| windows_temp_rest(lower))
+}
+
+/// [`temp_rest`] for a Windows temporary directory, its steps parted by `/` or `\`. A step
+/// that is empty (`//`) or climbs (`..`) matches nothing, so no such path is taken for one.
+fn windows_temp_rest(lower: &str) -> Option<&str> {
+    let bytes = lower.as_bytes();
+    // `c:/`, `c:\\`, or Git Bash's `/c/`.
+    let drive = bytes.len() > 3
+        && ((bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'/' | b'\\'))
+            || (bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b'/'));
+    if !drive {
+        return None;
+    }
+    let rest = &lower[3..];
+    let (first, rest) = next_step(rest)?;
+    match first {
+        "windows" => {
+            let (temp, rest) = next_step(rest)?;
+            (temp == "temp").then_some(rest)
+        }
+        "users" => {
+            let (user, rest) = next_step(rest)?;
+            if user.is_empty() || user == "." || user == ".." || user.contains(['*', '?', '[', '$'])
+            {
+                return None;
+            }
+            let (appdata, rest) = next_step(rest)?;
+            let (local, rest) = next_step(rest)?;
+            let (temp, rest) = next_step(rest)?;
+            (appdata == "appdata" && local == "local" && temp == "temp").then_some(rest)
+        }
+        _ => None,
+    }
+}
+
+/// The first step of a Windows path and what follows its separator; none for the last step.
+fn next_step(rest: &str) -> Option<(&str, &str)> {
+    let at = rest.find(['/', '\\'])?;
+    Some((&rest[..at], &rest[at + 1..]))
+}
+
 /// Whether `path` (absolute and normalized) is under a temporary directory.
 pub fn temp_path(path: &str) -> bool {
     let lower = path.to_lowercase();
-    TEMP_ROOTS.iter().any(|root| {
-        lower.strip_prefix(root).is_some_and(|rest| {
-            !rest.is_empty() && !rest.split(['/', '\\']).any(|step| step == "..")
-        })
-    })
+    temp_rest(&lower)
+        .is_some_and(|rest| !rest.is_empty() && !rest.split(['/', '\\']).any(|step| step == ".."))
 }
 
 /// Files a test run writes and rebuilds whenever it runs.
@@ -1169,10 +1219,10 @@ fn scratch(target: &str, text: &str) -> bool {
     // (#226). `/tmp/*` and `/tmp/*/x` may name anything.
     // Within a folder of its own under one, a wildcard may stand first (`…/s09-cmp/*.txt`).
     let temp_glob = !parent.contains(['*', '?', '~', '[', '$'])
-        && TEMP_ROOTS.iter().any(|root| parent.starts_with(root))
-        && name
-            .find(['*', '?', '['])
-            .is_some_and(|wildcard| wildcard > 0 || !TEMP_ROOTS.contains(&parent));
+        && temp_rest(parent).is_some_and(|inside| {
+            name.find(['*', '?', '['])
+                .is_some_and(|wildcard| wildcard > 0 || !inside.is_empty())
+        });
     if temp_glob {
         return true;
     }
@@ -1193,10 +1243,12 @@ fn scratch(target: &str, text: &str) -> bool {
     }
     // A plain name relative to a temporary directory the command just went into: `cd
     // /tmp/inv-check && rm -f inventory.json`.
-    if !target.starts_with(['/', '$', '\\']) && in_temp_directory(target, text) {
+    // A Windows path (`c:/users/…`) is no relative one.
+    let drive = target.as_bytes().get(1) == Some(&b':');
+    if !target.starts_with(['/', '$', '\\']) && !drive && in_temp_directory(target, text) {
         return true;
     }
-    if let Some(rest) = TEMP_ROOTS.iter().find_map(|root| target.strip_prefix(root)) {
+    if let Some(rest) = temp_rest(target) {
         return !rest.is_empty() && !rest.contains('$');
     }
     let Some(reference) = target.strip_prefix('$') else {
@@ -1246,11 +1298,9 @@ fn in_temp_directory(target: &str, text: &str) -> bool {
         let variable = directory.strip_prefix('$').filter(|name| {
             !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         });
-        let temp = TEMP_ROOTS.iter().any(|root| {
-            directory
-                .strip_prefix(root)
-                .is_some_and(|rest| !rest.is_empty() && !rest.contains(['$', '*', '?', '~']))
-        }) || variable.is_some_and(|name| temp_variable(name, text));
+        let temp = temp_rest(directory)
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains(['$', '*', '?', '~']))
+            || variable.is_some_and(|name| temp_variable(name, text));
         if !temp || directory.contains("..") {
             continue;
         }
@@ -1354,11 +1404,7 @@ fn temp_variable(name: &str, text: &str) -> bool {
             .collect();
         !literal.contains("..")
             && !literal.contains(['*', '?', '~', '$'])
-            && TEMP_ROOTS.iter().any(|root| {
-                literal
-                    .strip_prefix(root)
-                    .is_some_and(|rest| !rest.is_empty())
-            })
+            && temp_rest(&literal).is_some_and(|rest| !rest.is_empty())
     };
     let first = values.next();
     first.is_some_and(temp) && values.all(temp)

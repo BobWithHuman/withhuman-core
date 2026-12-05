@@ -1393,6 +1393,12 @@ fn package_declarations(text: &str) -> Vec<String> {
 /// with no `cwd`, any absolute path is outside. Only the outside makes a read no harmless read
 /// (see the provider): [`risk_marks`] knows `/etc/` and `~/`, not every directory past the
 /// workspace.
+///
+/// A temporary directory counts as the workspace's (`/tmp/…`, `/var/folders/…`, a Windows
+/// user's `AppData/Local/Temp/…`): it is where an agent keeps what it fetched to look at, as a
+/// repository it cloned to its scratchpad while surveying candidates (#286). A variable the
+/// command sets once to a plain value is read as that value (`D="…/repos/x"; ls "$D/docs"`);
+/// any other `$NAME/…` is somewhere the workspace is not.
 pub fn reads_in_workspace(tool_input: &Value, cwd: Option<&str>) -> bool {
     let base = cwd.map(crate::check::normalize_path);
     let inside = |word: &str| {
@@ -1411,6 +1417,9 @@ pub fn reads_in_workspace(tool_input: &Value, cwd: Option<&str>) -> bool {
             word.as_bytes().get(1) == Some(&b':') && word.as_bytes()[0].is_ascii_alphabetic();
         let absolute = word.starts_with(['/', '\\']) || windows;
         if !absolute && !word.contains("..") {
+            return true;
+        }
+        if absolute && temporary_path(word) {
             return true;
         }
         let Some(base) = base.as_deref() else {
@@ -1446,6 +1455,7 @@ pub fn reads_in_workspace(tool_input: &Value, cwd: Option<&str>) -> bool {
     let command = tool_input.get("command").and_then(Value::as_str);
     strings.into_iter().all(|text| {
         if command == Some(text) {
+            let text = with_plain_variables(text);
             // A command's words, cut at what joins or redirects them and at `=`
             // (`--file=/var/x`, `2>/dev/null`).
             text.split(|c: char| {
@@ -1458,6 +1468,142 @@ pub fn reads_in_workspace(tool_input: &Value, cwd: Option<&str>) -> bool {
             inside(text)
         }
     })
+}
+
+/// Whether `path` (absolute) is under a temporary directory: one of the rules' temporary roots,
+/// or a Windows user's own `AppData\\Local\\Temp`, where Claude Code keeps a session's scratchpad
+/// (`C:/Users/u/AppData/Local/Temp/claude/s/<id>/scratchpad/…`). A path that climbs out (`..`)
+/// is not.
+fn temporary_path(path: &str) -> bool {
+    let normalized = crate::check::normalize_path(path);
+    if path.split(['/', '\\']).any(|step| step == "..") {
+        return false;
+    }
+    if withhuman_common::grade::temp_path(&normalized) {
+        return true;
+    }
+    let lower = normalized.to_lowercase().replace('\\', "/");
+    let bytes = lower.as_bytes();
+    if !(bytes.len() > 3 && bytes[0].is_ascii_alphabetic() && &lower[1..3] == ":/") {
+        return false;
+    }
+    let steps: Vec<&str> = lower[3..].split('/').collect();
+    steps.len() > 5
+        && steps[0] == "users"
+        && !steps[1].is_empty()
+        && steps[2..5] == ["appdata", "local", "temp"]
+        && steps[5..].iter().any(|step| !step.is_empty())
+}
+
+/// How much [`with_plain_variables`] may add to a command by putting its variables in.
+const MAX_EXPANDED: usize = 64 * 1024;
+
+/// `command` with each variable it sets exactly once, at the start of a command, to a plain value
+/// (no `$`, backtick or glob in it) written in where it is used as `$NAME` or `${NAME}`:
+/// `D="/tmp/x"; ls "$D/docs"` reads `/tmp/x/docs`. A variable set more than once, or to what a
+/// command prints, stays as written.
+fn with_plain_variables(command: &str) -> String {
+    let mut assignments: Vec<(String, Option<String>)> = Vec::new();
+    let chars: Vec<char> = command.chars().collect();
+    let mut at = 0;
+    let mut command_start = true;
+    while at < chars.len() {
+        let c = chars[at];
+        if matches!(c, ';' | '|' | '&' | '\n' | '(') {
+            command_start = true;
+            at += 1;
+            continue;
+        }
+        if c.is_whitespace() {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        let mut end = at;
+        let mut quote: Option<char> = None;
+        while end < chars.len() {
+            let here = chars[end];
+            match quote {
+                Some(open) if here == open => quote = None,
+                Some(_) => {}
+                None if here == '\'' || here == '"' => quote = Some(here),
+                None if here.is_whitespace() || matches!(here, ';' | '|' | '&' | '(' | ')') => {
+                    break;
+                }
+                None => {}
+            }
+            end += 1;
+        }
+        let word: String = chars[start..end].iter().collect();
+        if command_start {
+            if let Some((name, value)) = word.split_once('=') {
+                let named = !name.is_empty()
+                    && !name.starts_with(|c: char| c.is_ascii_digit())
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                if named {
+                    let value = value.trim_matches(['"', '\'']);
+                    let plain = !value.is_empty()
+                        && !value.contains(['$', '`', '*', '?', '"', '\'', '(', ')']);
+                    // `D=/tmp/x cat "$D/etc/hosts"` reads `/etc/hosts`: the shell expands the
+                    // command's words before its prefix assignment takes effect, so only an
+                    // assignment that stands alone (`D=/tmp/x; …`, `D=/tmp/x && …`) sets `$D`
+                    // for what follows.
+                    let standalone = chars[end..]
+                        .iter()
+                        .find(|c| **c != ' ' && **c != '\t')
+                        .is_none_or(|c| matches!(*c, ';' | '&' | '\n'));
+                    if standalone {
+                        assignments.push((name.to_owned(), plain.then(|| value.to_owned())));
+                    }
+                    at = end;
+                    continue;
+                }
+            }
+        }
+        command_start = false;
+        at = end.max(at + 1);
+    }
+    // A short value put in at many places can make a small command very large; past this the
+    // command stays as written (its variables then read as outside the workspace).
+    let most = command.len() + MAX_EXPANDED;
+    let mut out = command.to_owned();
+    for (name, value) in &assignments {
+        let Some(value) = value else {
+            continue;
+        };
+        if assignments
+            .iter()
+            .filter(|(other, _)| other == name)
+            .count()
+            > 1
+        {
+            continue;
+        }
+        out = out.replace(&format!("${{{name}}}"), value);
+        if out.len() > most {
+            return command.to_owned();
+        }
+        // `$NAME` but not `$NAME_MORE`.
+        let plain = format!("${name}");
+        let mut replaced = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(found) = rest.find(&plain) {
+            let after = &rest[found + plain.len()..];
+            replaced.push_str(&rest[..found]);
+            if after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+                replaced.push_str(&plain);
+            } else {
+                replaced.push_str(value);
+            }
+            rest = after;
+            if replaced.len() > most {
+                return command.to_owned();
+            }
+        }
+        replaced.push_str(rest);
+        out = replaced;
+    }
+    out
 }
 
 /// Whether `line` (trimmed, its line number off) starts a part of a document: a Markdown
