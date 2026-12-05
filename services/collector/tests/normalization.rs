@@ -697,3 +697,74 @@ async fn numbers_session_wide_subgraphs_and_carries_the_stated_intent() {
     .collect();
     assert_eq!(observed, expected);
 }
+
+/// Claude Code puts a finished background task's `<task-notification>` into the conversation as
+/// a user-role prompt. It is recorded with its own kind in the SubGraph that is open, opens no
+/// turn and keeps the turn's stated intent, so the calls after it stay with the user's prompt.
+#[tokio::test]
+async fn a_task_notification_is_recorded_but_opens_no_turn() {
+    let notification = "<task-notification>\n<task-id>a1</task-id>\n\
+        <tool-use-id>toolu_1</tool-use-id>\n<status>completed</status>\n\
+        <summary>Agent \"look\" completed</summary>\n<result>found it</result>\n\
+        </task-notification>";
+    let steps = json!([
+        ["UserPromptSubmit", {"prompt": "fix the login bug", "prompt_id": "p1"}],
+        ["MessageDisplay", {"message_id": "m1", "index": 0,
+            "delta": "[의도] 로그인 버그 수정 (확신도: 높음)\nLooking.", "final": true}],
+        ["PreToolUse", {"tool_name": "Agent", "tool_input": {"prompt": "look"},
+            "tool_use_id": "t1"}],
+        ["PostToolUse", {"tool_name": "Agent", "tool_response": "launched",
+            "tool_use_id": "t1"}],
+        ["UserPromptSubmit", {"prompt": notification, "prompt_id": "p2"}],
+        ["PreToolUse", {"tool_name": "Read", "tool_input": {"file_path": "/repo/login.rs"},
+            "tool_use_id": "t2"}],
+        ["UserPromptSubmit", {"prompt": "now deploy it", "prompt_id": "p3"}]
+    ])
+    .to_string();
+    let emitted = support::run_steps(Normalizer::default(), "session-1", &steps).await;
+    let events: Vec<serde_json::Value> = emitted
+        .iter()
+        .map(|event| serde_json::from_str(event).unwrap())
+        .collect();
+    let prompts: Vec<(&str, u64)> = events
+        .iter()
+        .filter_map(|event| {
+            let kind = event["payload"]["kind"].as_str()?;
+            Some((kind, event["subgraph"].as_u64().unwrap()))
+        })
+        .collect();
+    let call = |tool_use_id: &str| {
+        events
+            .iter()
+            .find(|event| {
+                event["meta"]["tool_use_id"] == tool_use_id
+                    && event["payload"]["tool_response"].is_null()
+            })
+            .unwrap()
+            .clone()
+    };
+    let before = call("t1");
+    let after = call("t2");
+
+    // The notification joins the SubGraph of the call that launched the task; only the user's
+    // prompts open SubGraphs.
+    assert_eq!(
+        prompts,
+        vec![
+            ("user", 0),
+            ("task_notification", before["subgraph"].as_u64().unwrap()),
+            ("user", after["subgraph"].as_u64().unwrap() + 1),
+        ]
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event["payload"]["prompt"] == notification)
+    );
+    // The turn's intent outlives the notification.
+    assert_eq!(after["intent"], "로그인 버그 수정 (확신도: 높음)");
+    assert!(withhuman_collector::is_task_notification(notification));
+    assert!(!withhuman_collector::is_task_notification(
+        "what does <task-notification> mean?"
+    ));
+}

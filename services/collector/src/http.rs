@@ -567,6 +567,8 @@ pub(crate) async fn submit_prompt(
     request: UserPromptSubmitRequest,
     tag: Option<&Tag<'_>>,
 ) -> Response {
+    // A task notification is no prompt of the user's, so it asks for no intent line.
+    let notification = crate::normalize::is_task_notification(&request.prompt);
     let response = match service
         .normalizer
         .user_prompt_submit(context, request, now())
@@ -575,7 +577,7 @@ pub(crate) async fn submit_prompt(
         Ok(event) => send_regular(service, tagged(event, tag)).await,
         Err(error) => normalize_failure(error),
     };
-    if response.status() != StatusCode::OK || !service.config.intent_capture {
+    if response.status() != StatusCode::OK || !service.config.intent_capture || notification {
         return response;
     }
     Json(HookSpecificResponse {

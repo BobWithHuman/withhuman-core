@@ -35,6 +35,7 @@ pub use inventory::USER_HEADER;
 pub use normalize::{
     MAX_INSTRUCTION_BYTES, MAX_INSTRUCTIONS, MAX_PROGRAM_BYTES, MAX_PROGRAMS,
     MESSAGE_INCOMPLETE_FLAG, NormalizeError, NormalizedEvent, Normalizer, RESUME_ORDER_GAP,
+    is_task_notification,
 };
 pub use serve::serve;
 pub use state::{

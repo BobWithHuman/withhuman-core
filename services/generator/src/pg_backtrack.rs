@@ -35,7 +35,7 @@ AND key = $3::text AND node_order < $4::bigint)";
 // locked so Decision's writes to them wait for the masking.
 const STORED_NODES: &str = "\
 SELECT seq, \"order\", event_name, payload_json, intent, trace_json, decision_reason, \
-  decision_jev_json, trace_error, continuation_error \
+  decision_jev_json, trace_error, continuation_error, kind \
 FROM nodes WHERE session_id = $1::text AND ($2::text IS NULL OR ( \
   strpos(concat_ws(' ', payload_json, intent, trace_json, decision_reason, decision_jev_json, \
     trace_error, continuation_error), $2::text) > 0 \
@@ -140,6 +140,7 @@ pub(crate) async fn backtrack(
         let seq: i64 = row.get(0);
         let order: i64 = row.get(1);
         let event_name: String = row.get(2);
+        let kind: String = row.get(10);
         let mut columns: Vec<Option<String>> = (3..10).map(|index| row.get(index)).collect();
         if order < first_order {
             if let Some(payload) = &columns[0] {
@@ -148,7 +149,7 @@ pub(crate) async fn backtrack(
                         .entry(seq)
                         .or_insert_with(|| (order, BTreeSet::new()))
                         .1
-                        .insert(payload_slot(&event_name));
+                        .insert(payload_slot(&event_name, Some(&kind)));
                 }
             }
         }
