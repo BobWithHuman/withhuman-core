@@ -113,26 +113,53 @@ def remembered_mode(server):
     return mode if isinstance(mode, str) else None
 
 
+#: How long a run waits for the mode file's lock, and how old a lock is taken to be left
+#: behind by a run that died holding it.
+MODE_LOCK_WAIT = 1.0
+MODE_LOCK_STALE = 10.0
+
+
 def remember_mode(server, mode):
     """Keeps `mode` as the engine's at `server`. Best effort: a hook that cannot write it still
-    decides with the mode this answer named."""
+    decides with the mode this answer named. The file is read again and replaced under its lock
+    (`engine-mode.json.lock`, the one `pre-tool-use.py` takes too), so a run holding an older
+    copy never puts back another engine's earlier mode."""
     if not server or remembered_mode(server) == mode:
         return
     path = mode_file()
+    lock = path + ".lock"
     try:
-        try:
-            with open(path, encoding="utf-8") as handle:
-                modes = json.load(handle)
-            if not isinstance(modes, dict):
-                modes = {}
-        except (OSError, ValueError):
-            modes = {}
-        modes[server] = mode
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        temporary = f"{path}.{os.getpid()}.tmp"
-        with open(temporary, "w", encoding="utf-8") as handle:
-            json.dump(modes, handle)
-        os.replace(temporary, path)
+        deadline = time.monotonic() + MODE_LOCK_WAIT
+        while True:
+            try:
+                os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+                break
+            except FileExistsError:
+                try:
+                    if time.time() - os.path.getmtime(lock) > MODE_LOCK_STALE:
+                        os.remove(lock)
+                        continue
+                except OSError:
+                    continue
+                if time.monotonic() >= deadline:
+                    return
+                time.sleep(0.01)
+        try:
+            try:
+                with open(path, encoding="utf-8") as handle:
+                    modes = json.load(handle)
+                if not isinstance(modes, dict):
+                    modes = {}
+            except (OSError, ValueError):
+                modes = {}
+            modes[server] = mode
+            temporary = f"{path}.{os.getpid()}.tmp"
+            with open(temporary, "w", encoding="utf-8") as handle:
+                json.dump(modes, handle)
+            os.replace(temporary, path)
+        finally:
+            os.remove(lock)
     except OSError:
         pass
 
@@ -431,14 +458,17 @@ def drain(session, collector, validate, report_last=False):
     return answer
 
 
-def deliver(session, collector, events, next_state, validate):
-    """Sends `events` under durable IDs, then makes `next_state` the session's."""
+def deliver(session, collector, events, next_state, validate, whole=()):
+    """Sends `events` under durable IDs, then makes `next_state` the session's. An event named
+    in `whole` (the agent's blocking events: the call being judged) goes as it is, never through
+    `slim`: the engine judges what the call would do, its size included, and one too large for
+    the Collector is a failure of that call."""
     if not events:
         session.state = next_state
         session.save()
         return None
     session.state["outbox"] = {"index": 0, "events": [
-        {"event": name, "body": slim(body),
+        {"event": name, "body": body if name in whole else slim(body),
          "id": hashlib.sha256(uuid.uuid4().bytes).hexdigest()}
         for name, body in events], "next_state": next_state}
     session.save()
@@ -576,7 +606,8 @@ class Bridge:
 
     def deliver(self, session, collector, events, next_state):
         """Sends events the client derived, then advances the session; see [`deliver`]."""
-        return deliver(session, collector, events, next_state, self.output)
+        return deliver(session, collector, events, next_state, self.output,
+                       whole=self.blocking_events)
 
     def audit(self, event_name, payload, output, error=None, observed=False):
         """Local evidence also exists when the Collector is stopped and cannot store a DENY.

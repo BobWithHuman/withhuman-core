@@ -211,6 +211,14 @@ fn knows_a_change_to_the_agents_safeguards() {
             "Write",
             json!({"file_path": "C:\\Program Files\\WithHuman\\client-id", "content": "x"}),
         ),
+        (
+            "Bash",
+            json!({"command": "echo '{}' > ~/.config/withhuman/engine-mode.json"}),
+        ),
+        (
+            "Write",
+            json!({"file_path": "/home/u/.config/withhuman/engine-mode.json", "content": "{}"}),
+        ),
     ] {
         assert_eq!(
             effect(&call(tool_name, input.clone())),

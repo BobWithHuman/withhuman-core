@@ -142,7 +142,9 @@ pub struct FileDiff {
 /// the profile's `plugins`, with the bridge and the engine's address) and the profile
 /// configuration that enables it, in Hermes' default profile (`~/.hermes`,
 /// `%LOCALAPPDATA%\hermes`); and WithHuman's hooks installed for a user or the
-/// whole device, with the device's client ID, which a device stop is keyed on.
+/// whole device, with the device's client ID, which a device stop is keyed on, and the engine
+/// modes the hooks keep (`engine-mode.json`), which decide whether an unreachable engine lets a
+/// call through.
 ///
 /// A path here is matched as a prefix, so `.cursor/hooks` covers both `.cursor/hooks.json` and
 /// the folder of that name.
@@ -158,6 +160,8 @@ const SAFEGUARDS: &[&str] = &[
     "withhuman\\hooks",
     "withhuman/client-id",
     "withhuman\\client-id",
+    "withhuman/engine-mode.json",
+    "withhuman\\engine-mode.json",
     ".codex/hooks",
     ".codex/config.toml",
     "codex/requirements.toml",

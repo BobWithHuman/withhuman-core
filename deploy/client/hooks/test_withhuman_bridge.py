@@ -17,6 +17,7 @@ import shutil
 import threading
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -403,6 +404,14 @@ class OutboxTest(CollectorCase):
         self.assertTrue(sent[1]["text"].startswith("x" * 1000))
         self.assertLess(len(sent[1]["text"]), 260 * 1024)
 
+    def test_the_call_being_judged_is_sent_whole(self):
+        # A Write whose content is past the engine's size check goes as it is: cut, it would
+        # slip under the check that sends an outsized write to the user.
+        content = "data:image/png;base64," + "A" * (300 * 1024)
+        self.hook_run("PreToolUse", {"tool_name": "Write",
+                                     "tool_input": {"file_path": "a.png", "content": content}})
+        self.assertEqual(Collector.received[0][2]["tool_input"]["content"], content)
+
     def test_a_conflict_ends_the_session_and_says_to_start_a_new_one(self):
         Collector.statuses["PreToolUse"] = 409
         for _ in range(2):
@@ -412,6 +421,46 @@ class OutboxTest(CollectorCase):
             self.assertIn("start a new Demo session", reason)
         # The second run did not send anything: the session is over.
         self.assertEqual(len(Collector.received), 1)
+
+
+class ModeFileTest(unittest.TestCase):
+    """The engine modes the bridges and the Claude Code hook keep in one file."""
+
+    def setUp(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import withhuman_bridge
+        self.bridge = withhuman_bridge
+        self.home = tempfile.mkdtemp()
+        patcher = unittest.mock.patch.dict(os.environ, {"HOME": self.home, "USERPROFILE": self.home})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.path = self.bridge.mode_file()
+        os.makedirs(os.path.dirname(self.path))
+
+    def test_a_writer_holding_an_older_copy_does_not_put_another_engines_mode_back(self):
+        # B starts while A is in shadow; A's engine turns to enforce before B writes. B's write
+        # reads the file again under the lock, so A stays in enforce.
+        with open(self.path, "w", encoding="utf-8") as file:
+            json.dump({"http://a": "shadow"}, file)
+        open(self.path + ".lock", "w").close()
+        writer = threading.Thread(target=self.bridge.remember_mode, args=("http://b", "enforce"))
+        writer.start()
+        time.sleep(0.1)
+        with open(self.path, "w", encoding="utf-8") as file:
+            json.dump({"http://a": "enforce"}, file)
+        os.remove(self.path + ".lock")
+        writer.join()
+        with open(self.path, encoding="utf-8") as file:
+            self.assertEqual(json.load(file), {"http://a": "enforce", "http://b": "enforce"})
+        self.assertFalse(os.path.exists(self.path + ".lock"))
+
+    def test_a_lock_left_behind_is_taken_over(self):
+        lock = self.path + ".lock"
+        open(lock, "w").close()
+        old = time.time() - 60
+        os.utime(lock, (old, old))
+        self.bridge.remember_mode("http://a", "shadow")
+        self.assertEqual(self.bridge.remembered_mode("http://a"), "shadow")
 
 
 class StateTest(unittest.TestCase):

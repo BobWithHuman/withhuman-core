@@ -283,6 +283,23 @@ class PreToolUseHookTest(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"],
                          "deny")
 
+    def test_the_administrators_managed_hook_does_not_read_the_users_mode_file(self):
+        # The file is the user's: a `shadow` written there must not let the device's hook
+        # through when the engine cannot be reached.
+        spec = importlib.util.spec_from_file_location("hook", HOOK)
+        hook = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hook)
+        home = tempfile.mkdtemp()
+        os.makedirs(os.path.join(home, ".config", "withhuman"))
+        with open(os.path.join(home, ".config", "withhuman", "engine-mode.json"), "w") as file:
+            json.dump({"http://127.0.0.1:9": "shadow"}, file)
+        with unittest.mock.patch.dict(os.environ, {"HOME": home, "USERPROFILE": home}), \
+                unittest.mock.patch.object(sys, "argv",
+                                           ["hook", "http://127.0.0.1:9/v1/hooks/PreToolUse"]):
+            self.assertTrue(hook.engine_observes())
+            hook.__file__ = "/Library/Application Support/WithHuman/hooks/pre-tool-use.py"
+            self.assertFalse(hook.engine_observes())
+
     def user_setup(self, marker=b"allow\n"):
         """A user setup in a home of its own: the hook in ~/.config/withhuman/hooks and
         `on-unreachable` beside that folder. The home and the hook."""

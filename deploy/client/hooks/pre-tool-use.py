@@ -51,6 +51,7 @@ import json
 import os
 import shlex
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -114,28 +115,58 @@ def read_modes():
         return {}
 
 
+# How long the hook waits for the mode file's lock, and how old a lock is taken to be left
+# behind by a run that died holding it.
+MODE_LOCK_WAIT = 1.0
+MODE_LOCK_STALE = 10.0
+
+
 def remember_mode(headers):
-    """Keeps the mode the engine named in this answer, best effort."""
+    """Keeps the mode the engine named in this answer, best effort. The file is read again and
+    replaced under its lock (`engine-mode.json.lock`, the one the bridges take too), so a run
+    holding an older copy never puts back another engine's earlier mode."""
     mode = (headers.get(MODE_HEADER) or "").strip().lower() if headers else ""
     server = engine_of(sys.argv[1]) if len(sys.argv) > 1 else ""
-    if not mode or not server:
+    if not mode or not server or read_modes().get(server) == mode:
         return
-    modes = read_modes()
-    if modes.get(server) == mode:
-        return
-    modes[server] = mode
+    path = mode_file()
+    lock = path + ".lock"
     try:
-        os.makedirs(os.path.dirname(mode_file()), exist_ok=True)
-        temporary = f"{mode_file()}.{os.getpid()}.tmp"
-        with open(temporary, "w", encoding="utf-8") as handle:
-            json.dump(modes, handle)
-        os.replace(temporary, mode_file())
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        deadline = time.monotonic() + MODE_LOCK_WAIT
+        while True:
+            try:
+                os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+                break
+            except FileExistsError:
+                try:
+                    if time.time() - os.path.getmtime(lock) > MODE_LOCK_STALE:
+                        os.remove(lock)
+                        continue
+                except OSError:
+                    continue
+                if time.monotonic() >= deadline:
+                    return
+                time.sleep(0.01)
+        try:
+            modes = read_modes()
+            modes[server] = mode
+            temporary = f"{path}.{os.getpid()}.tmp"
+            with open(temporary, "w", encoding="utf-8") as handle:
+                json.dump(modes, handle)
+            os.replace(temporary, path)
+        finally:
+            os.remove(lock)
     except OSError:
         pass
 
 
 def engine_observes():
-    """Whether the engine this hook posts to named shadow (or record) as its mode last."""
+    """Whether the engine this hook posts to named shadow (or record) as its mode last. Never
+    for the administrator's managed hook: the file is the user's, and a user who wrote `shadow`
+    in it would otherwise turn the device's deny on an unreachable engine off."""
+    if managed():
+        return False
     server = engine_of(sys.argv[1]) if len(sys.argv) > 1 else ""
     return read_modes().get(server) in OBSERVING_MODES
 
