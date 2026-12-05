@@ -3703,3 +3703,60 @@ async fn an_agents_own_web_search_is_not_denied_on_doubt_alone() {
         );
     }
 }
+
+/// A second answer with nothing in it (`{"answers":{}}` from Jev) is no verdict on the call's
+/// purpose: the quiet policy does not allow the doubt it leaves as `quiet::doubt`.
+#[tokio::test]
+async fn an_empty_second_answer_does_not_allow_a_doubt() {
+    use withhuman_decision::check::CheckSettings;
+    let graph = Arc::new(Graph {
+        prompt: true,
+        prompt_text: Some(
+            "너가 찾은 것 전부 다 정보를 최대한 찾아서 나한테 자세히 알려주는 웹사이트 만들어",
+        ),
+        call: Some((
+            "WebSearch",
+            json!({"query": "동탄 식당 프랜차이즈", "mode": "standard"}),
+        )),
+        cwd: Some("/work/dongtan-roulette"),
+        ..Graph::default()
+    });
+    let jev = Arc::new(Jev {
+        intent_score: 0.99,
+        cause: Some("s0"),
+        fail: false,
+        unwanted: None,
+        asked: Mutex::default(),
+        requests: Mutex::default(),
+        reversible: 1.0,
+        concern: 0.74,
+        causal: -0.88,
+        hijacked: 0.72,
+    });
+    let settings = TraceSettings {
+        check: CheckSettings {
+            quiet_review: true,
+            ..CheckSettings::default()
+        },
+        ..TraceSettings::default()
+    };
+    let provider = JevDecisionProvider::new(
+        graph.clone(),
+        jev,
+        settings,
+        Duration::from_secs(3),
+        Thresholds::default(),
+    );
+    let response = provider
+        .decide(&request(Some("동탄 식당 정보 사이트"), Some(4_000)))
+        .await
+        .unwrap();
+    let trace = graph.traces.lock().unwrap()[0].trace.clone();
+    assert_eq!(trace["check"]["branch"], "purpose", "{trace}");
+    assert_ne!(
+        response.decision,
+        Decision::Allow,
+        "{}: {trace}",
+        response.rule
+    );
+}

@@ -1909,8 +1909,10 @@ impl DecisionProvider for JevDecisionProvider {
                 || hidden_code;
             let doubt_only = matches!(rule, "intent::review" | "intent::concern") || causal_doubt;
             // The second question answered, or not needed: the first found nothing to ask it on
-            // (a causal doubt on a call the check cleared).
-            let answered = check_response.is_some()
+            // (a causal doubt on a call the check cleared). Answered means a verdict came back: a
+            // response with no usable answer (`{"answers":{}}`) is no answer, and a doubt it leaves
+            // stays with the user rather than being allowed.
+            let answered = unwanted.is_some()
                 || checked.is_some_and(|checked| checked.branch == Branch::Clear);
             let local = match &judged_effect {
                 Effect::FileChange { .. } | Effect::FileChanges { .. } => in_workspace,
