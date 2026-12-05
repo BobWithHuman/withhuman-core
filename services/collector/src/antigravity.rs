@@ -14,6 +14,7 @@
 //! | `edit_file` | `Edit`, with `Path` / `Target` / `Replacement` under `file_path` / `old_string` / `new_string` |
 //! | `invoke_subagent` | `Task`, with `Prompt` / `TypeName` under `prompt` / `subagent_type` |
 //! | `call_mcp_tool` | `mcp__<server>__<tool>`, from the `ServerName` and `ToolName` it carries |
+//! | `manage_task` killing a task of this session | `KillShell`, with `TaskId` under `shell_id` |
 //! | any other | the same name and arguments, marked [`UNTRANSLATED`] |
 //!
 //! Antigravity has over a hundred step types it can run as tools, and only the four above have
@@ -56,6 +57,8 @@ const READ_TOOL: &str = "read_file";
 const WRITE_TOOL: &str = "write_file";
 const EDIT_TOOL: &str = "edit_file";
 const SUBAGENT_TOOL: &str = "invoke_subagent";
+/// Antigravity's tool for the background tasks a `run_command` left running.
+const TASK_TOOL: &str = "manage_task";
 
 /// Antigravity's adapter.
 pub struct Antigravity;
@@ -125,13 +128,15 @@ fn untranslated(event: AntigravityHookEvent, input: &AntigravityHookInput) -> bo
     ) {
         return false;
     }
-    let Some(name) = input
-        .tool_call
-        .as_ref()
-        .and_then(|call| call.name.as_deref())
-    else {
+    let Some(call) = input.tool_call.as_ref() else {
         return false;
     };
+    let Some(name) = call.name.as_deref() else {
+        return false;
+    };
+    if own_task_kill(call, input) {
+        return false;
+    }
     !matches!(
         name,
         SHELL_TOOL | READ_TOOL | WRITE_TOOL | EDIT_TOOL | SUBAGENT_TOOL | MCP_TOOL
@@ -334,8 +339,44 @@ fn call(input: &AntigravityHookInput, shell: ClientShell) -> Result<(String, Val
                 "description": call.text("Role").unwrap_or_default(),
             }),
         ),
+        // Stopping a background task this session started: Claude Code's `KillShell`, which
+        // the engine judges as the bookkeeping it is. Under its own name it carries no path the
+        // engine can place in the workspace, and killing the server an agent had started for its
+        // own test was put to the user (#299). A task of another session, and any other action,
+        // keeps its own name and is judged as it was.
+        TASK_TOOL if own_task_kill(call, input) => (
+            "KillShell".to_owned(),
+            json!({ "shell_id": call.text("TaskId").unwrap_or_default() }),
+        ),
         other => (other.to_owned(), arguments),
     })
+}
+
+/// A `manage_task` that kills a task this session started. Antigravity names a task
+/// `<conversation id>/task-<n>` after the conversation that started it, which is this one, or,
+/// for a subagent, the session it was delegated from.
+fn own_task_kill(call: &AntigravityToolCall, input: &AntigravityHookInput) -> bool {
+    if call.name.as_deref() != Some(TASK_TOOL)
+        || !call
+            .text("Action")
+            .is_some_and(|action| action.eq_ignore_ascii_case("kill"))
+    {
+        return false;
+    }
+    let Some((owner, task)) = call.text("TaskId").and_then(|id| id.split_once('/')) else {
+        return false;
+    };
+    let numbered = task
+        .strip_prefix("task-")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    if owner.is_empty() || !numbered {
+        return false;
+    }
+    [
+        input.conversation_id.as_deref(),
+        input.withhuman_parent_session.as_deref(),
+    ]
+    .contains(&Some(owner))
 }
 
 /// The file a Call names, as the key file reads and writes share: a relative path is resolved
