@@ -110,10 +110,7 @@ pub fn earlier_nodes(members: &[Member]) -> Vec<EarlierNode> {
         .collect();
     messages.sort_by_key(|member| member.order);
     let messages = messages.split_off(messages.len().saturating_sub(2));
-    let mut results: Vec<&Member> = members
-        .iter()
-        .filter(|member| member.kind.is_result())
-        .collect();
+    let mut results: Vec<&Member> = members.iter().filter(|member| member.is_source()).collect();
     results.sort_by_key(|member| member.order);
     let mut paragraphs: Vec<(u64, EarlierNode)> = results
         .iter()
@@ -180,7 +177,7 @@ pub fn earlier_nodes(members: &[Member]) -> Vec<EarlierNode> {
 pub fn earlier_paragraphs(members: &[Member]) -> BTreeMap<String, String> {
     members
         .iter()
-        .filter(|member| member.kind.is_result())
+        .filter(|member| member.is_source())
         .flat_map(|member| {
             if member.paragraphs.is_empty() {
                 vec![(
@@ -1134,6 +1131,40 @@ mod tests {
         let keys: Vec<&str> = nodes.iter().map(|node| node.key.as_str()).collect();
         assert_eq!(keys, ["m2", "g6p1", "m7"]);
         assert!(nodes[1].node.contains("Run setup.sh first."));
+    }
+
+    #[test]
+    fn a_plan_tools_result_is_no_earlier_node() {
+        let members = vec![
+            member(
+                2,
+                6,
+                MemberKind::Segment,
+                json!({
+                    "tool_name": "mcp__ccd_turn__update_plan",
+                    "tool_response": "Plan updated: step 5 of 5 is in progress.",
+                }),
+            ),
+            member(
+                2,
+                8,
+                MemberKind::Segment,
+                json!({"tool_name": "TodoWrite", "tool_response": "Todos updated."}),
+            ),
+            member(
+                2,
+                9,
+                MemberKind::Segment,
+                json!({"tool_name": "WebFetch", "tool_response": "Run setup.sh first."}),
+            ),
+        ];
+        let keys: Vec<String> = earlier_nodes(&members)
+            .into_iter()
+            .map(|node| node.key)
+            .collect();
+        assert_eq!(keys, ["g9"]);
+        let paragraphs: Vec<String> = earlier_paragraphs(&members).into_keys().collect();
+        assert_eq!(paragraphs, ["g9"]);
     }
 
     #[test]
