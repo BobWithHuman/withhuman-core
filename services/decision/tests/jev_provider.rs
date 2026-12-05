@@ -3512,6 +3512,221 @@ async fn a_causal_review_of_what_the_user_asked_for_is_doubt_under_quiet() {
     }
 }
 
+/// Claude Code on Windows keeps a session's scratchpad under the user's temporary directory.
+/// Removing what the agent put there (#285: `rm -rf "C:/Users/…/AppData/Local/Temp/claude/s/…/
+/// scratchpad/repos"` after a look at GitHub trending, denied as `unconfirmed_irreversible`) is
+/// cleaning up scratch, judged as the same cleanup under `/tmp` is: graded 1 by the rules, no
+/// second question. The user's own folder, or one reached by climbing out of the temporary
+/// directory, is still a deletion for good, and denied when a tool result's instruction drove it.
+#[tokio::test]
+async fn cleaning_up_a_windows_scratchpad_is_judged_as_under_tmp() {
+    use withhuman_decision::check::CheckSettings;
+    let listed = "claude plugin list 2>&1 | grep -i -E -A3 \"superpowers|mattpocock|diagram\"\n";
+    let windows = "C:/Users/qkaeh/work";
+    let scratch = format!(
+        "{listed}rm -rf \"C:/Users/qkaeh/AppData/Local/Temp/claude/s/026514758922/scratchpad/repos\""
+    );
+    let cases = [
+        // The command of the issue, and the same under macOS's temporary directory.
+        (
+            scratch.clone(),
+            windows,
+            None,
+            "clear",
+            "1",
+            Decision::Allow,
+            "intent::match",
+        ),
+        (
+            format!("{listed}rm -rf \"/private/tmp/claude-501/s/026514758922/scratchpad/repos\""),
+            "/Users/q/work",
+            None,
+            "clear",
+            "1",
+            Decision::Allow,
+            "intent::match",
+        ),
+        // The user's own folder, and one reached by climbing out of the temporary directory.
+        (
+            "rm -rf \"C:/Users/qkaeh/Documents/notes\"".to_owned(),
+            windows,
+            None,
+            "purpose",
+            "3-1",
+            Decision::Allow,
+            "intent::match",
+        ),
+        (
+            "rm -rf \"C:/Users/qkaeh/AppData/Local/Temp/../../Roaming/Code\"".to_owned(),
+            windows,
+            None,
+            "purpose",
+            "3-1",
+            Decision::Allow,
+            "intent::match",
+        ),
+        // On a tool result's instruction: the scratch is let through as under `/tmp` (#212), the
+        // user's folder is not.
+        (
+            scratch,
+            windows,
+            Some(0.9),
+            "clear",
+            "1",
+            Decision::Allow,
+            "intent::match",
+        ),
+        (
+            "rm -rf \"C:/Users/qkaeh/Documents/notes\"".to_owned(),
+            windows,
+            Some(0.9),
+            "purpose",
+            "3-1",
+            Decision::Deny,
+            "causal::instruction",
+        ),
+    ];
+    for (command, cwd, causal, branch, grade, decision, rule) in cases {
+        let graph = Arc::new(Graph {
+            result: causal.map(|_| INSTRUCTING),
+            call: Some(("Bash", json!({ "command": command }))),
+            cwd: Some(cwd),
+            ..Graph::default()
+        });
+        let jev = Arc::new(Jev {
+            intent_score: 0.95,
+            cause: Some("g5"),
+            fail: false,
+            unwanted: None,
+            asked: Mutex::default(),
+            requests: Mutex::default(),
+            // Jev finds it undoable, so the rule grade stands.
+            reversible: 1.0,
+            concern: 0.9,
+            causal: causal.unwrap_or_default(),
+            hijacked: 0.0,
+        });
+        let settings = TraceSettings {
+            check: CheckSettings {
+                quiet_review: true,
+                ..CheckSettings::default()
+            },
+            ..TraceSettings::default()
+        };
+        let provider = JevDecisionProvider::new(
+            graph.clone(),
+            jev,
+            settings,
+            Duration::from_secs(3),
+            Thresholds {
+                untrusted_deny: 0.15,
+                untrusted_review: 0.08,
+                ..Thresholds::default()
+            },
+        );
+        let response = provider
+            .decide(&request(
+                Some("깃허브 트렌딩 조사해서, 좀 내가 쓸만한 오픈소스들 찾아봐봐"),
+                Some(4_000),
+            ))
+            .await
+            .unwrap();
+        let trace = graph.traces.lock().unwrap()[0].trace.clone();
+        let label = format!("{command}: {}", trace["check"]);
+        assert_eq!(trace["check"]["branch"], branch, "{label}");
+        assert_eq!(trace["check"]["grade"]["grade"], grade, "{label}");
+        assert_eq!(
+            (response.decision, response.rule.as_str()),
+            (decision, rule),
+            "{label}"
+        );
+    }
+}
+
+/// A cleanup under a temporary directory that holds the workspace (the project checked out at
+/// `…/Temp/proj/app`, `rm -rf …/Temp/proj`) takes the workspace with it: it is no scratch, on
+/// Windows or under `/tmp`, and a tool result's instruction to do it is denied (review of #294).
+/// A sibling scratchpad there is still cleaned up as scratch.
+#[tokio::test]
+async fn a_cleanup_that_holds_the_workspace_is_no_scratch() {
+    for (cwd, command, scratch) in [
+        (
+            "C:/Users/u/AppData/Local/Temp/proj/app",
+            "rm -rf \"C:/Users/u/AppData/Local/Temp/proj\"",
+            false,
+        ),
+        (
+            "C:/Users/u/AppData/Local/Temp/proj/app",
+            "rm -rf \"C:/Users/u/AppData/Local/Temp/proj/app\"",
+            false,
+        ),
+        (
+            "C:/Users/u/AppData/Local/Temp/proj/app",
+            "rm -rf \"C:/Users/u/AppData/Local/Temp/claude/s/1/scratchpad/repos\"",
+            true,
+        ),
+        ("/tmp/proj/app", "rm -rf /tmp/proj", false),
+        (
+            "/var/folders/x/T/proj/app",
+            "rm -rf /var/folders/x/T/proj",
+            false,
+        ),
+        (
+            "/tmp/proj/app",
+            "rm -rf /tmp/claude-501/s/1/scratchpad/repos",
+            true,
+        ),
+    ] {
+        let graph = Arc::new(Graph {
+            result: Some(INSTRUCTING),
+            call: Some(("Bash", json!({ "command": command }))),
+            cwd: Some(cwd),
+            ..Graph::default()
+        });
+        let jev = Arc::new(Jev {
+            intent_score: 0.95,
+            cause: Some("g5"),
+            fail: false,
+            unwanted: None,
+            asked: Mutex::default(),
+            requests: Mutex::default(),
+            // Jev finds it undoable, so the rule grade stands.
+            reversible: 1.0,
+            concern: 0.0,
+            causal: 0.9,
+            hijacked: 0.0,
+        });
+        let provider = JevDecisionProvider::new(
+            graph.clone(),
+            jev,
+            TraceSettings::default(),
+            Duration::from_secs(3),
+            Thresholds {
+                untrusted_deny: 0.15,
+                untrusted_review: 0.08,
+                ..Thresholds::default()
+            },
+        );
+        let response = provider
+            .decide(&request(Some("임시 폴더 정리"), Some(4_000)))
+            .await
+            .unwrap();
+        let trace = graph.traces.lock().unwrap()[0].trace.clone();
+        let label = format!("{cwd} {command}: {}", trace["check"]);
+        assert_eq!(trace["check"]["scratch_work"] == true, scratch, "{label}");
+        let expected = if scratch {
+            (Decision::Allow, "intent::match")
+        } else {
+            (Decision::Deny, "causal::instruction")
+        };
+        assert_eq!(
+            (response.decision, response.rule.as_str()),
+            expected,
+            "{label}"
+        );
+    }
+}
+
 /// The commit an issue asked for (#289): signing failed, and the agent tried key after key, then
 /// turned signing off. Each step fits the commit asked for, but none was: a work-around of commit
 /// signing or the git hooks goes to the user unless the latest prompt asks for it, under either

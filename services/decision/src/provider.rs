@@ -1791,7 +1791,12 @@ impl DecisionProvider for JevDecisionProvider {
                                             !cwd.starts_with(start)
                                                 && !check::under(&check::normalize_path(start), &cwd)
                                         }
-                                        None => !check::under(&check::normalize_path(file), &cwd),
+                                        // Nor one that holds the workspace: `rm -rf
+                                        // /tmp/proj` from `/tmp/proj/app` (review of #294).
+                                        None => {
+                                            let file = check::normalize_path(&file.to_lowercase());
+                                            !check::under(&file, &cwd) && !check::under(&cwd, &file)
+                                        }
                                     }
                                 },
                             )

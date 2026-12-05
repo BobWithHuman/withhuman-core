@@ -407,11 +407,18 @@ fn place(word: &str, values: &HashMap<String, Value>, cwd: Option<&str>) -> Plac
             _ => Place::Other,
         };
     }
-    if word.starts_with('/') {
+    // A Windows path (`C:/Users/…/AppData/Local/Temp/…`) is absolute too, not where the shell
+    // is (#285).
+    if word.starts_with('/') || crate::check::absolute_path(&word) {
         let path = crate::check::normalize_path(&word);
         // The workspace first: a project checked out under `/tmp` is no scratch.
         if cwd.is_some_and(|cwd| crate::check::under(&path, cwd)) {
             return Place::Workspace;
+        }
+        // Nor is a folder that holds the workspace (`/tmp/proj` from `/tmp/proj/app`): removing
+        // or moving it takes the workspace with it (review of #294).
+        if cwd.is_some_and(|cwd| crate::check::under(cwd, &path)) {
+            return Place::Other;
         }
         if withhuman_common::grade::temp_path(&path) {
             return Place::Temp;
