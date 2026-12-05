@@ -443,6 +443,35 @@ fn names_the_call_of_a_result_and_an_empty_output() {
     );
 }
 
+/// The user's answer to the agent's question is the result Jev sees, not an empty output: the
+/// approval of a republish was shown as `[AskUserQuestion result] (출력 없음)` and the call
+/// the user had just approved was put to the user again (#274).
+#[test]
+fn shows_the_users_answer_to_a_question() {
+    let mut graph = graph(3);
+    graph.results = BTreeSet::from([2]);
+    let question = "Upload the new design to the same link?";
+    let asked = member(
+        2,
+        5,
+        MemberKind::Segment,
+        json!({
+            "tool_name": "AskUserQuestion",
+            "tool_input": {"questions": [{"question": question, "options": []}]},
+            "tool_response": {
+                "questions": [{"question": question, "options": []}],
+                "answers": {question: "Same link"},
+                "annotations": {},
+            },
+        }),
+    );
+    let plan = plan(&graph, &[asked], None, &TraceSettings::default());
+    assert_eq!(
+        plan.candidates[0].results[0].1,
+        format!("[AskUserQuestion result] {question}\n→ Same link")
+    );
+}
+
 #[test]
 fn offers_the_latest_prompt_as_the_plans_next_step() {
     let mut graph = prompted_graph();
