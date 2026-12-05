@@ -235,3 +235,26 @@ fn reads_web_search_results() {
         )
     );
 }
+
+#[test]
+fn reads_the_users_answers_to_a_question() {
+    let response = json!({
+        "questions": [{
+            "question": "Upload the new design to the same link?",
+            "header": "Publish",
+            "multiSelect": false,
+            "options": [
+                {"label": "Same link", "description": "Keeps the earlier version."},
+                {"label": "File only", "description": "Does not upload."}
+            ]
+        }],
+        "answers": {"Upload the new design to the same link?": "Same link"},
+        "annotations": {}
+    });
+
+    assert_eq!(
+        tool_output(&response).as_deref(),
+        Some("Upload the new design to the same link?\n→ Same link")
+    );
+    assert_eq!(tool_output(&json!({"questions": [], "answers": {}})), None);
+}
