@@ -237,6 +237,8 @@ async fn killing_the_sessions_own_task_is_claude_codes_call() {
         kill("task-3"),
         kill("/task-3"),
         kill("c1/../c2/task-3"),
+        kill("c1/anything"),
+        kill("c1/task-"),
         tool_call(
             "manage_task",
             json!({"Action": "status", "TaskId": "c1/task-3"}),

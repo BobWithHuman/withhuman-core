@@ -366,7 +366,10 @@ fn own_task_kill(call: &AntigravityToolCall, input: &AntigravityHookInput) -> bo
     let Some((owner, task)) = call.text("TaskId").and_then(|id| id.split_once('/')) else {
         return false;
     };
-    if owner.is_empty() || task.is_empty() || task.contains('/') {
+    let numbered = task
+        .strip_prefix("task-")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    if owner.is_empty() || !numbered {
         return false;
     }
     [
