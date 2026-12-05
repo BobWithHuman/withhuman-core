@@ -90,6 +90,7 @@ not needed then.
 """
 
 import argparse
+import contextlib
 import copy
 import datetime
 import getpass
@@ -868,8 +869,21 @@ def load(path):
 
 
 def backup(path, stamp):
-    copy = path.with_name(f"{path.name}.bak-{stamp}")
-    shutil.copy2(path, copy)
+    """Copies `path` to `<file>.bak-<time>` beside it. The copy is always a new file: a file or
+    link already at that name is left alone and the copy takes the next free `-<n>` name."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    for n in range(100):
+        copy = path.with_name(f"{path.name}.bak-{stamp}" + (f"-{n}" if n else ""))
+        try:
+            target = os.open(copy, flags, 0o600)
+            break
+        except FileExistsError:
+            continue
+    else:
+        sys.exit(f"{path}: no free name for its copy beside it; tidy the .bak files, then run again")
+    with os.fdopen(target, "wb") as out, open(path, "rb") as source:
+        shutil.copyfileobj(source, out)
+    shutil.copystat(path, copy)
     return copy
 
 
@@ -926,6 +940,40 @@ def user_homes():
         homes.append(Path(os.path.expanduser("~" + os.environ["SUDO_USER"])))
     homes.append(Path.home())
     return list(dict.fromkeys(homes))
+
+
+@contextlib.contextmanager
+def as_owner(home):
+    """Runs the block with the rights of the user who owns `home`, when an administrator's run
+    tidies another user's home: a link that user left there then reaches only what that user
+    could write. Elsewhere, and on Windows, the block runs as it is."""
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        yield
+        return
+    try:
+        owner = home.stat()
+    except OSError:
+        yield
+        return
+    if owner.st_uid == 0:
+        yield
+        return
+    import pwd
+    try:
+        name = pwd.getpwuid(owner.st_uid).pw_name
+        groups = os.getgrouplist(name, owner.st_gid)
+    except KeyError:
+        groups = [owner.st_gid]
+    saved_groups = os.getgroups()
+    os.setgroups(groups)
+    os.setegid(owner.st_gid)
+    os.seteuid(owner.st_uid)
+    try:
+        yield
+    finally:
+        os.seteuid(0)
+        os.setegid(0)
+        os.setgroups(saved_groups)
 
 
 def device_client_id(team):
@@ -1251,10 +1299,11 @@ def reset(projects, stamp, report):
     Client IDs are kept."""
     uninstall_global("managed", stamp, report)
     for home in user_homes():
-        uninstall_user(home, stamp, report)
-        for agent in AGENTS.values():
-            if agent.per_project and agent.user_directory:
-                uninstall_agent(agent.for_user(), home, stamp, report)
+        with as_owner(home):
+            uninstall_user(home, stamp, report)
+            for agent in AGENTS.values():
+                if agent.per_project and agent.user_directory:
+                    uninstall_agent(agent.for_user(), home, stamp, report)
     for agent in AGENTS.values():
         if not agent.per_project:
             agent.remove(None, stamp, report)
@@ -1292,7 +1341,8 @@ def setup_global(args, hook_source, key_path, key, stamp, report):
         path.chmod(0o644)
         # A user setup left beside it would report each event a second time.
         for home in user_homes():
-            uninstall_user(home, stamp, report)
+            with as_owner(home):
+                uninstall_user(home, stamp, report)
     else:
         keep_unreachable(args.on_unreachable, report)
         path = Path.home() / ".claude" / "settings.json"

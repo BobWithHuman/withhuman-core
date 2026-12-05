@@ -1291,6 +1291,11 @@ class UserScopeTest(unittest.TestCase):
     def setUp(self):
         self.home = Path(tempfile.mkdtemp()).resolve()
         self.project = Path(tempfile.mkdtemp()).resolve()
+        # A CODEX_HOME or COPILOT_HOME of the developer's would win over HOME and send the
+        # setups (and a reset) to the real agents'; a test that moves one sets it itself.
+        for variable in ("CODEX_HOME", "COPILOT_HOME"):
+            if variable in os.environ:
+                self.addCleanup(os.environ.__setitem__, variable, os.environ.pop(variable))
 
     def configure(self, agent, *extra):
         env = {**os.environ, "HOME": str(self.home), "USERPROFILE": str(self.home), "SHELL": "/bin/zsh"}
@@ -1343,8 +1348,9 @@ class UserScopeTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.home / ".codex" / "hooks" / "withhuman-hook.py").is_file())
         self.assertTrue((self.home / ".cursor" / "hooks" / "withhuman-hook.py").is_file())
-        env = {**os.environ, "HOME": str(self.home), "USERPROFILE": str(self.home)}
-        for name in ("WITHHUMAN_SERVER", "SUDO_USER", "CODEX_HOME"):
+        env = {**os.environ, "HOME": str(self.home), "USERPROFILE": str(self.home),
+               "CODEX_HOME": str(self.home / ".codex"), "COPILOT_HOME": str(self.home / ".copilot")}
+        for name in ("WITHHUMAN_SERVER", "SUDO_USER"):
             env.pop(name, None)
         result = subprocess.run([sys.executable, str(CONFIGURE), "--reset"],
                                 capture_output=True, text=True, env=env, timeout=30)
@@ -1357,6 +1363,46 @@ class UserScopeTest(unittest.TestCase):
         self.assertFalse((self.home / ".cursor" / "hooks").exists())
         self.assertTrue(list((self.home / ".codex").glob("hooks.json.bak-*")))
         self.assertTrue(list((self.home / ".cursor").glob("hooks.json.bak-*")))
+
+    @unittest.skipIf(os.name == "nt", "links need privileges on Windows")
+    def test_a_link_where_the_copy_goes_is_not_written_through(self):
+        spec = importlib.util.spec_from_file_location("withhuman_configure", CONFIGURE)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        hooks = self.home / "hooks.json"
+        hooks.write_text("ours\n")
+        guarded = self.project / "guarded"
+        guarded.write_text("keep\n")
+        (self.home / "hooks.json.bak-1").symlink_to(guarded)
+        copy = module.backup(hooks, "1")
+        self.assertEqual(guarded.read_text(), "keep\n")
+        self.assertTrue((self.home / "hooks.json.bak-1").is_symlink())
+        self.assertEqual(copy, self.home / "hooks.json.bak-1-1")
+        self.assertFalse(copy.is_symlink())
+        self.assertEqual(copy.read_text(), "ours\n")
+
+    @unittest.skipIf(os.name == "nt", "no user ids on Windows")
+    def test_an_administrators_reset_tidies_a_home_as_its_owner(self):
+        spec = importlib.util.spec_from_file_location("withhuman_configure", CONFIGURE)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        owner = self.home.stat()
+        calls = mock.Mock()
+        with mock.patch.object(module.os, "geteuid", return_value=0), \
+                mock.patch.object(module.os, "getgroups", return_value=[0, 80]), \
+                mock.patch.object(module.os, "getgrouplist", return_value=[owner.st_gid, 12]), \
+                mock.patch.object(module.os, "setgroups", calls.setgroups), \
+                mock.patch.object(module.os, "setegid", calls.setegid), \
+                mock.patch.object(module.os, "seteuid", calls.seteuid):
+            with self.assertRaises(RuntimeError):
+                with module.as_owner(self.home):
+                    calls.inside()
+                    raise RuntimeError
+        self.assertEqual(calls.mock_calls, [
+            mock.call.setgroups([owner.st_gid, 12]), mock.call.setegid(owner.st_gid),
+            mock.call.seteuid(owner.st_uid), mock.call.inside(),
+            mock.call.seteuid(0), mock.call.setegid(0), mock.call.setgroups([0, 80]),
+        ])
 
     def test_taking_it_out_again(self):
         self.assertEqual(self.configure("codex", "--scope", "user").returncode, 0)
