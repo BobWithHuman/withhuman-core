@@ -10,7 +10,7 @@
 //!
 //! | OpenClaw | Claude Code |
 //! |---|---|
-//! | `exec` | `Bash`, or `PowerShell` when the client reports that shell; `workdir` becomes the Call's directory |
+//! | `exec`, `openclaw_directexec` | `Bash`, or `PowerShell` when the client reports that shell; `workdir` becomes the Call's directory |
 //! | `ls` | `Bash` `ls -- <path>`: listing a directory is the agent running a program, not a search |
 //! | `read`, `view_image`, `pdf` | `Read`, with `path` under the name the rules read it by (`file_path`) |
 //! | `write` | `Write` |
@@ -449,7 +449,11 @@ fn tool(name: &str, params: Value, shell: ClientShell, mcp: bool, cwd: Option<&s
             .to_owned()
     };
     match name {
-        "exec" => Call {
+        // `openclaw_directexec` is the same shell call under the name OpenClaw's Codex harness
+        // gives it, with the same input. That harness reports a call a second time under the
+        // name it translated it to, and the client judges a call once, so this name is the one
+        // the engine sees.
+        "exec" | "openclaw_directexec" => Call {
             tool_name: shell.tool_name().to_owned(),
             tool_input: json!({ "command": text("command") }),
             // A shell call says which directory it runs in; the turn's is only the fallback.

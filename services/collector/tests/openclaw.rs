@@ -77,10 +77,15 @@ async fn every_hook_of_a_recorded_session_is_accepted() {
 /// `exec` would be classified by the words in its name — and `exec` is not `execute`.
 #[tokio::test]
 async fn tools_become_their_claude_code_counterparts() {
-    for (shell, expected) in [(None, "Bash"), (Some("powershell"), "PowerShell")] {
+    for (tool, shell, expected) in [
+        ("exec", None, "Bash"),
+        ("exec", Some("powershell"), "PowerShell"),
+        // The same call as OpenClaw's Codex harness names it.
+        ("openclaw_directexec", None, "Bash"),
+    ] {
         let (name, input, cwd) = translated_call(
             call(
-                "exec",
+                tool,
                 json!({
                     "title": "List workspace files", "command": "ls -1A",
                     "workdir": "/work/project", "yieldMs": 10000, "awaitResults": true

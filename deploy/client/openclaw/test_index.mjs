@@ -195,6 +195,71 @@ const tests = {
     );
   },
 
+  async "a call the host reports twice is judged once"() {
+    // OpenClaw's Codex harness runs the tool hooks for one call under its own name and again
+    // under the name it translated it to, with the same id.
+    const { plugin, directory } = await withBridge("import sys\n");
+    const log = path.join(directory, "ran.jsonl");
+    fs.writeFileSync(
+      path.join(directory, "withhuman-hook.py"),
+      records(log, { action: "block", reason: "아니" }),
+      "utf8",
+    );
+    const { hooks } = registered(plugin);
+    const outer = { ...CALL, toolName: "openclaw_directexec" };
+    const inner = { ...CALL, toolName: "Bash", params: { command: "ls -la" } };
+    const first = await hooks.get("before_tool_call")(outer, CONTEXT);
+    const second = await hooks.get("before_tool_call")(inner, CONTEXT);
+    await hooks.get("after_tool_call")(inner, CONTEXT);
+    await hooks.get("after_tool_call")(outer, CONTEXT);
+    // The repeat gets the first answer, so it never lets through what the first held back.
+    assert.deepEqual(first, { block: true, blockReason: "아니" });
+    assert.deepEqual(second, first);
+    const rows = ran(log);
+    assert.deepEqual(rows.map((row) => row.hook), ["before_tool_call", "after_tool_call"]);
+    assert.equal(JSON.parse(rows[0].payload).toolName, "openclaw_directexec");
+  },
+
+  async "a repeat that arrives while the first is judged waits for its answer"() {
+    const { plugin, directory } = await withBridge("import sys\n");
+    const log = path.join(directory, "ran.jsonl");
+    fs.writeFileSync(path.join(directory, "withhuman-hook.py"), records(log), "utf8");
+    const { hooks } = registered(plugin);
+    const answers = await Promise.all([
+      hooks.get("before_tool_call")(CALL, CONTEXT),
+      hooks.get("before_tool_call")({ ...CALL, toolName: "Bash" }, CONTEXT),
+    ]);
+    assert.deepEqual(answers, [undefined, undefined]);
+    assert.equal(ran(log).length, 1);
+  },
+
+  async "a repeat is sent when the first could not reach the engine"() {
+    // A result the bridge could not report is not dropped for having been tried once.
+    const { plugin, directory } = await withBridge("import sys\n");
+    const log = path.join(directory, "ran.jsonl");
+    const bridge = path.join(directory, "withhuman-hook.py");
+    fs.writeFileSync(bridge, "import sys\nraise SystemExit(1)\n", "utf8");
+    const { hooks } = registered(plugin);
+    await hooks.get("after_tool_call")({ ...CALL, toolName: "Bash" }, CONTEXT);
+    fs.writeFileSync(bridge, records(log), "utf8");
+    await hooks.get("after_tool_call")({ ...CALL, toolName: "openclaw_directexec" }, CONTEXT);
+    await hooks.get("after_tool_call")({ ...CALL, toolName: "openclaw_directexec" }, CONTEXT);
+    assert.deepEqual(ran(log).map((row) => row.hook), ["after_tool_call"]);
+  },
+
+  async "calls with different ids, or none, are each judged"() {
+    const { plugin, directory } = await withBridge("import sys\n");
+    const log = path.join(directory, "ran.jsonl");
+    fs.writeFileSync(path.join(directory, "withhuman-hook.py"), records(log), "utf8");
+    const { hooks } = registered(plugin);
+    await hooks.get("before_tool_call")({ ...CALL, toolCallId: "call_1|fc_1" }, CONTEXT);
+    await hooks.get("before_tool_call")({ ...CALL, toolCallId: "call_2|fc_2" }, CONTEXT);
+    const { toolCallId, ...anonymous } = CALL;
+    await hooks.get("before_tool_call")(anonymous, CONTEXT);
+    await hooks.get("before_tool_call")(anonymous, CONTEXT);
+    assert.equal(ran(log).length, 4);
+  },
+
   async "an answer that could not be reported does not hold back the call"() {
     // Reporting an answer decides nothing, so its failure must not turn into a block.
     const script = [
@@ -380,12 +445,15 @@ const tests = {
     fs.writeFileSync(path.join(directory, "withhuman-hook.py"), records(log), "utf8");
     const { hooks } = registered(plugin, {}, { withTool: true });
     // Loading the tools comes first on a CLI runtime and is judged as it comes.
-    assert.equal(await hooks.get("before_tool_call")({ ...CALL, toolName: "tool_search" }, CONTEXT), undefined);
+    const search = { ...CALL, toolName: "tool_search", toolCallId: "call_s|fc_s" };
+    assert.equal(await hooks.get("before_tool_call")(search, CONTEXT), undefined);
     const first = await hooks.get("before_tool_call")(CALL, CONTEXT);
     assert.equal(first.block, true);
     assert.match(first.blockReason, /withhuman_intent/);
     // Turned back once: a model that never calls the tool is judged with what the engine has.
-    assert.equal(await hooks.get("before_tool_call")(CALL, CONTEXT), undefined);
+    // The call it makes again is a call of its own, under an id of its own.
+    const again = { ...CALL, toolCallId: "call_2|fc_2" };
+    assert.equal(await hooks.get("before_tool_call")(again, CONTEXT), undefined);
     assert.deepEqual(ran(log).map((row) => row.hook), ["before_tool_call", "before_tool_call"]);
   },
 
