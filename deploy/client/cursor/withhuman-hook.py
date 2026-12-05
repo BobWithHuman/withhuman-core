@@ -32,7 +32,7 @@ What is Cursor's own, and what this file is:
 - As the Claude Code hook does, it attaches the local program files a shell command may run.
 
 Environment: WITHHUMAN_CLIENT_ID (else ~/.config/withhuman/client-id), WITHHUMAN_KEY (else
-~/.config/withhuman/key), WITHHUMAN_REPO, WITHHUMAN_MODE (enforce | observe),
+~/.config/withhuman/key), WITHHUMAN_REPO, WITHHUMAN_MODE (enforce | shadow; else the mode the engine names),
 WITHHUMAN_HOOK_TIMEOUT (seconds for the whole run), CURSOR_CONFIG_DIR (Cursor's own directory,
 where transcripts are looked for when a hook does not name one).
 
@@ -56,7 +56,8 @@ except BaseException as error:  # noqa: BLE001
     # which Cursor takes as a failed hook. So the deny is written by hand.
     print(f"WithHuman: {error}", file=sys.stderr)
     if (len(sys.argv) == 3 and sys.argv[2] in ("preToolUse", "beforeMCPExecution")
-            and os.environ.get("WITHHUMAN_MODE", "enforce") != "observe"):
+            and os.environ.get("WITHHUMAN_MODE", "enforce").strip().lower()
+            not in ("shadow", "record", "observe")):
         sys.stdout.buffer.write(json.dumps({
             "permission": "deny",
             "user_message": "WithHuman could not check this call, so it was blocked",
