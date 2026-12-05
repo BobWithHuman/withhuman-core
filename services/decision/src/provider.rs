@@ -669,8 +669,7 @@ impl DecisionProvider for JevDecisionProvider {
         // asks for it (#289): an agent that could not sign tried key after key, then turned
         // signing off, each step judged part of the commit the user asked for.
         let bypass = shell_command
-            .and_then(crate::bypass::works_around)
-            .filter(|kind| !crate::bypass::asked_for(kind, graph.prompt.as_deref()));
+            .and_then(|command| crate::bypass::unasked(command, graph.prompt.as_deref()));
         let mut rule_graded = match (shell_command, said.as_deref()) {
             (Some(command), Some(said)) => Some(withhuman_common::grade::command_for(
                 command,

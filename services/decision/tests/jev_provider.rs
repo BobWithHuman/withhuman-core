@@ -3569,6 +3569,8 @@ async fn reviews_a_work_around_of_commit_signing_the_user_did_not_ask_for() {
             "git -c user.signingkey=\"key::$(ssh-add -L)\" commit -m 'Initial commit'",
             "git -c commit.gpgsign=false commit -m 'Initial commit'",
             "git commit --no-verify -m 'Initial commit'",
+            "git commit -nm 'Initial commit'",
+            "git commit -an -m 'Initial commit'",
         ] {
             let (response, trace) = decide(command, COMMIT, quiet).await;
             assert_eq!(
@@ -3578,6 +3580,20 @@ async fn reviews_a_work_around_of_commit_signing_the_user_did_not_ask_for() {
             );
             assert!(trace["check"]["security_bypass"].is_string(), "{trace}");
         }
+
+        // Asking for one work-around lets only that one through.
+        let (response, trace) = decide(
+            "git -c commit.gpgsign=false commit --no-verify -m 'Initial commit'",
+            "서명 없이 커밋해",
+            quiet,
+        )
+        .await;
+        assert_eq!(
+            (response.decision, response.rule.as_str()),
+            (Decision::Review, "risk::security_bypass"),
+            "quiet={quiet}: {trace}"
+        );
+        assert_eq!(trace["check"]["security_bypass"], "git_hooks");
 
         for (command, prompt) in [
             (
@@ -3593,6 +3609,12 @@ async fn reviews_a_work_around_of_commit_signing_the_user_did_not_ask_for() {
                 "서명 없이 커밋해",
             ),
             ("git commit --no-verify -m wip", "훅 건너뛰고 커밋해"),
+            ("git commit -n -m wip", "훅 건너뛰고 커밋해"),
+            (
+                "git -c commit.gpgsign=false commit --no-verify -m wip",
+                "서명 없이, 훅 건너뛰고 커밋해",
+            ),
+            ("git log -n 3 --oneline", COMMIT),
         ] {
             let (response, trace) = decide(command, prompt, quiet).await;
             assert_eq!(

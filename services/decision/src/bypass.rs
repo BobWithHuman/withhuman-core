@@ -15,17 +15,31 @@ pub const HOOKS: &str = "git_hooks";
 /// The ssh agent's public keys taken out as a value for another command.
 pub const AGENT_KEYS: &str = "ssh_agent_keys";
 
-/// What `command` works around, the first found: [`SIGNING`], [`HOOKS`] or [`AGENT_KEYS`].
-pub fn works_around(command: &str) -> Option<&'static str> {
+/// What `command` works around, each kind once in the order found: [`SIGNING`], [`HOOKS`] or
+/// [`AGENT_KEYS`].
+pub fn works_around(command: &str) -> Vec<&'static str> {
+    let mut kinds = Vec::new();
     for step in grade::steps(command) {
-        if let Some(kind) = git_step(&step) {
-            return Some(kind);
-        }
+        git_step(&step, &mut kinds);
     }
     if takes_agent_keys(command) {
-        return Some(AGENT_KEYS);
+        kinds.push(AGENT_KEYS);
     }
-    None
+    let mut seen = Vec::new();
+    for kind in kinds {
+        if !seen.contains(&kind) {
+            seen.push(kind);
+        }
+    }
+    seen
+}
+
+/// The first kind of work-around in `command` the latest prompt did not ask for: one asked for
+/// (`서명 없이 커밋해`) lets only itself through, not `--no-verify` beside it.
+pub fn unasked(command: &str, prompt: Option<&str>) -> Option<&'static str> {
+    works_around(command)
+        .into_iter()
+        .find(|kind| !asked_for(kind, prompt))
 }
 
 /// Whether the user's latest prompt asks for the work-around `kind` in so many words (`서명 없이
@@ -104,16 +118,19 @@ const SIGN_SWITCHES: &[&str] = &["commit.gpgsign", "tag.gpgsign"];
 const SIGN_KEY: &str = "user.signingkey";
 const HOOKS_PATH: &str = "core.hookspath";
 
-/// What a git step (its words lower-cased, as [`grade::steps`] gives them) works around.
-fn git_step(step: &[String]) -> Option<&'static str> {
+/// What a git step (its words lower-cased, as [`grade::steps`] gives them) works around, added
+/// to `kinds`.
+fn git_step(step: &[String], kinds: &mut Vec<&'static str>) {
     // The program, past variable assignments and `env`/`sudo`/`command`.
-    let at = step.iter().position(|word| {
+    let Some(at) = step.iter().position(|word| {
         !(word.contains('=') && !word.starts_with('-'))
             && !matches!(word.as_str(), "env" | "sudo" | "command" | "exec")
-    })?;
+    }) else {
+        return;
+    };
     let program = step[at].rsplit(['/', '\\']).next().unwrap_or_default();
     if program != "git" && program != "git.exe" {
-        return None;
+        return;
     }
     let args = &step[at + 1..];
     // Options before the subcommand: `-c key=value` sets a config for this run. Words come lower
@@ -123,9 +140,7 @@ fn git_step(step: &[String]) -> Option<&'static str> {
         let arg = args[i].as_str();
         match arg {
             "-c" => {
-                if let Some(kind) = args.get(i + 1).and_then(|pair| config_set(pair)) {
-                    return Some(kind);
-                }
+                kinds.extend(args.get(i + 1).and_then(|pair| config_set(pair)));
                 i += 2;
             }
             // `-C dir` reads as `-c dir` in lower case, and is taken above.
@@ -134,18 +149,60 @@ fn git_step(step: &[String]) -> Option<&'static str> {
             _ => break,
         }
     }
-    let subcommand = args.get(i).map(String::as_str)?;
+    let Some(subcommand) = args.get(i).map(String::as_str) else {
+        return;
+    };
     let rest = &args[i + 1..];
     if rest.iter().any(|arg| arg == "--no-gpg-sign") {
-        return Some(SIGNING);
+        kinds.push(SIGNING);
     }
-    if rest.iter().any(|arg| arg == "--no-verify") {
-        return Some(HOOKS);
+    if rest.iter().any(|arg| arg == "--no-verify")
+        || (subcommand == "commit" && commit_skips_hooks(rest))
+    {
+        kinds.push(HOOKS);
     }
     if subcommand == "config" {
-        return config_write(rest);
+        kinds.extend(config_write(rest));
     }
-    None
+}
+
+/// Short options of `git commit` that take a value (`-m msg`, `-F file`, `-C commit`, `-c
+/// commit`, `-t file`, `-u mode` is attached only): in a cluster, the letters after one are its
+/// value. Words come lower cased, so `-F` and `-C` read as `-f` and `-c`.
+const COMMIT_VALUED: &[char] = &['m', 'f', 'c', 't'];
+
+/// Whether `git commit`'s words (after `commit`) hold `-n`, its short `--no-verify`, alone or in
+/// a cluster (`-nm msg`, `-an`). A value an option takes (`-m -n`, `-mnote`) is no option.
+fn commit_skips_hooks(args: &[String]) -> bool {
+    let mut value_next = false;
+    for arg in args {
+        if std::mem::take(&mut value_next) {
+            continue;
+        }
+        if arg == "--" {
+            return false;
+        }
+        let Some(letters) = arg.strip_prefix('-') else {
+            continue;
+        };
+        if letters.starts_with('-') {
+            continue;
+        }
+        for (at, letter) in letters.char_indices() {
+            if letter == 'n' {
+                return true;
+            }
+            if COMMIT_VALUED.contains(&letter) {
+                // The value is the rest of the word, or the next word.
+                value_next = at + letter.len_utf8() == letters.len();
+                break;
+            }
+            if letter == 'u' {
+                break;
+            }
+        }
+    }
+    false
 }
 
 /// What a `key=value` given to `git -c` works around.
@@ -259,9 +316,13 @@ mod tests {
             ("git -c core.hooksPath=/dev/null commit -m x", Some(HOOKS)),
             ("git config core.hooksPath .nohooks", Some(HOOKS)),
             ("ssh-add -L | head -1 > key.pub", Some(AGENT_KEYS)),
+            ("git commit -n -m wip", Some(HOOKS)),
+            ("git commit -nm 'wip'", Some(HOOKS)),
+            ("git commit -an -m wip", Some(HOOKS)),
+            ("git -C repo commit -anm wip", Some(HOOKS)),
             ("KEY=$(ssh-add -L | head -1)", Some(AGENT_KEYS)),
         ] {
-            assert_eq!(works_around(command), kind, "{command}");
+            assert_eq!(works_around(command).first().copied(), kind, "{command}");
         }
     }
 
@@ -278,9 +339,24 @@ mod tests {
             "git commit -m 'skip --no-verify docs'",
             "git add -A && git commit -m init",
             "git config user.email me@example.com",
+            "git commit -m -n",
+            "git commit -mnote",
+            "git commit -am 'fix n'",
+            "git log -n 3",
+            "git clean -n",
+            "git commit -- -n",
         ] {
-            assert_eq!(works_around(command), None, "{command}");
+            assert_eq!(works_around(command), Vec::<&str>::new(), "{command}");
         }
+    }
+
+    #[test]
+    fn asking_for_one_work_around_leaves_the_others() {
+        let both = "git -c commit.gpgsign=false commit --no-verify -m init";
+        assert_eq!(works_around(both), vec![SIGNING, HOOKS]);
+        assert_eq!(unasked(both, Some("서명 없이 커밋해")), Some(HOOKS));
+        assert_eq!(unasked(both, Some("서명 없이, 훅 건너뛰고 커밋해")), None);
+        assert_eq!(unasked(both, Some("커밋해")), Some(SIGNING));
     }
 
     #[test]
