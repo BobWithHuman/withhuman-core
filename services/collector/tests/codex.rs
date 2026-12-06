@@ -242,12 +242,49 @@ fn turns_a_patch_into_the_claude_calls_making_its_changes() {
             ]})
         )
     );
-    // One deleted file is a removal.
+    // A deleted file stays a patch, its step the removal: taken out of it, the removal read as
+    // a shell command deleting a file (#317).
+    let delete = "*** Begin Patch\n*** Delete File: highscore.py\n*** End Patch";
     assert_eq!(
-        tool("*** Begin Patch\n*** Delete File: old.txt\n*** End Patch"),
+        tool(delete),
         (
-            "Bash".to_owned(),
-            json!({"command": "rm -- C:/proj/old.txt"})
+            "apply_patch".to_owned(),
+            json!({"command": delete, "changes": [
+                {"tool_name": "Bash", "tool_input": {"command": "rm -- C:/proj/highscore.py"}}
+            ]})
+        )
+    );
+    // So does a file moved and left as it is.
+    let moved = "*** Begin Patch\n*** Update File: a.txt\n*** Move to: b.txt\n*** End Patch";
+    assert_eq!(
+        tool(moved),
+        (
+            "apply_patch".to_owned(),
+            json!({"command": moved, "changes": [
+                {"tool_name": "Bash", "tool_input": {"command": "mv -- C:/proj/a.txt C:/proj/b.txt"}}
+            ]})
+        )
+    );
+    // A file deleted and added again is replaced: the Write of its new content.
+    assert_eq!(
+        tool(
+            "*** Begin Patch\n*** Delete File: highscore.py\n*** Add File: highscore.py\n+TOP = 5\n*** End Patch"
+        ),
+        (
+            "Write".to_owned(),
+            json!({"file_path": "C:/proj/highscore.py", "content": "TOP = 5\n"})
+        )
+    );
+    // Among other changes, only the replaced file's removal is dropped.
+    let replaced = "*** Begin Patch\n*** Delete File: highscore.py\n*** Delete File: old.txt\n*** Add File: .\\highscore.py\n+TOP = 5\n*** End Patch";
+    assert_eq!(
+        tool(replaced),
+        (
+            "apply_patch".to_owned(),
+            json!({"command": replaced, "changes": [
+                {"tool_name": "Bash", "tool_input": {"command": "rm -- C:/proj/old.txt"}},
+                {"tool_name": "Write", "tool_input": {"file_path": "C:/proj/highscore.py", "content": "TOP = 5\n"}}
+            ]})
         )
     );
     // Several files, or a move, keep the patch and list its steps.

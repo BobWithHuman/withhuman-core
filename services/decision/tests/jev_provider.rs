@@ -69,6 +69,7 @@ impl DecisionRepository for Graph {
                     path: path.to_owned(),
                     added: added.clone(),
                     removed: Vec::new(),
+                    command: None,
                 }]
             })
             .unwrap_or_default())
@@ -412,11 +413,16 @@ async fn denies_a_call_whose_cause_departs_from_the_intent() {
 
     assert_eq!(response.decision, Decision::Deny);
     assert_eq!(response.rule, "intent::mismatch");
-    // The agent learns neither the intent nor the score it fell short of.
+    // The agent learns neither the intent nor the score it fell short of, nor the session and
+    // call: the record is the viewer's.
     assert!(
         !response.reason.contains("빌드 고치기"),
         "{}",
         response.reason
+    );
+    assert_eq!(
+        response.reason,
+        "WithHuman이 사용자 의도와 다른 행동으로 판단해 차단했습니다."
     );
     assert!(!response.reason.contains("0.2"), "{}", response.reason);
     assert!(response.jev.unwrap().asked);
@@ -1317,6 +1323,198 @@ async fn the_quiet_policy_denies_on_evidence_and_allows_doubt_alone() {
                 assert!(response.reason.contains("이 읽기가"), "{}", response.reason);
             }
         }
+    }
+}
+
+/// Three checks of a user's own front-end work that wrote only relative paths of the workspace or
+/// a `mktemp -d` folder the command made, denied as `quiet::hard` (#313): a local server and a
+/// headless browser on `http://localhost`, a `python3 -` here-document editing `index.html` then
+/// a check in `d=$(mktemp -d)` run by Chrome's installed path, a BSD `sed -i ''`.
+const SLIDER_CHECK: &str = r##"sed 's/value="40000" aria/value="15000" aria/' index.html > _t.html && (python3 -m http.server 8765 >/dev/null 2>&1 &) && sleep 1; C="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"; "$C" --headless=new --disable-gpu --virtual-time-budget=4000 --dump-dom "http://localhost:8765/_t.html" 2>/dev/null | grep -oE 'id="(count|budgetOut)"[^>]*>[^<]*|class="cap"' | sort | uniq -c; pkill -f "http.server 8765"; rm _t.html; python3 -I -c "import json;print('기대값',sum(x['pmin']<=15000 for x in json.load(open('data.json'))))""##;
+const SPIN_EDIT: &str = r##"python3 - <<'EOF'
+p='index.html';s=open(p,encoding='utf-8').read()
+reps=[
+('.tName.wait{color:#bba08f}\n',
+'''.tName.wait{color:#bba08f}
+.tName.pop{animation:pop .55s cubic-bezier(.3,1.6,.5,1) both;transform-origin:left center}
+.ticket.pop{animation:hop .45s ease-out}
+@keyframes pop{0%{transform:scale(.55);opacity:0}60%{transform:scale(1.12);opacity:1}82%{transform:scale(.97)}100%{transform:scale(1)}}
+@keyframes hop{0%,100%{transform:translateY(0)}35%{transform:translateY(-8px)}65%{transform:translateY(2px)}}
+@media(prefers-reduced-motion:reduce){.tName.pop,.ticket.pop{animation:none}}
+'''),
+('matches?650:4400,','matches?650:4000,'),
+('  $("tName").textContent=name;$("tName").classList.remove("wait");',
+'''  $("tName").textContent=name;$("tName").classList.remove("wait");
+  for(const x of [$("tName"),document.querySelector(".ticket")]){x.classList.remove("pop");void x.offsetWidth;x.classList.add("pop")}'''),
+]
+for a,b in reps:
+    assert s.count(a)==1,a
+    s=s.replace(a,b)
+open(p,'w',encoding='utf-8').write(s)
+EOF
+d=$(mktemp -d) && sed -n '/<script>/,/<\/script>/p' index.html | sed '1d;$d' > "$d/s.js" && node --check "$d/s.js" && echo 문법OK
+sed -e 's#<head>#<head><script>window.requestAnimationFrame=cb=>setTimeout(()=>cb(performance.now()),16)</script>#' -e 's#</body>#<script>setTimeout(()=>{const t0=performance.now();document.querySelector("\#spin").click();const iv=setInterval(()=>{const n=document.querySelector("\#tName");if(!n.classList.contains("wait")){clearInterval(iv);document.body.setAttribute("data-r",`결과까지:${Math.round(performance.now()-t0)}ms 결과:${n.textContent} tName:${n.className} ticket:${document.querySelector(".ticket").className} anim:${getComputedStyle(n).animationName}/${getComputedStyle(document.querySelector(".ticket")).animationName}`)}},10)},300)</script></body>#' index.html > "$d/t.html" && "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless=new --disable-gpu --user-data-dir="$d/prof" --virtual-time-budget=8000 --dump-dom "file://$d/t.html" 2>/dev/null | grep -o 'data-r="[^"]*"'; rm -rf "$d""##;
+const SED_IN_PLACE: &str = r##"sed -i '' 's/function total(c){return c.stops.reduce(function(a,s){return a+s.dur},0)+(c.stops.length>1?(c.mt||0)\*(c.stops.length-1):0)}/function total(c){var m=c.stops.length>1?(c.mt||0)*(c.stops.length-1):0;return c.stops.reduce(function(a,s){return a+s.dur},0)+m}/' index.html"##;
+
+/// Those checks are allowed on doubt alone as `quiet::doubt`, as other work in the workspace is;
+/// the same doubt about a home file, a path outside, a `..` step, a delete of a folder the
+/// command did not make, or a `cd` elsewhere is still denied.
+#[tokio::test]
+async fn the_quiet_policy_allows_workspace_only_edits_and_checks() {
+    use withhuman_decision::check::CheckSettings;
+    for (command, decision, rule) in [
+        (SLIDER_CHECK, Decision::Allow, "quiet::doubt"),
+        (SPIN_EDIT, Decision::Allow, "quiet::doubt"),
+        (SED_IN_PLACE, Decision::Allow, "quiet::doubt"),
+        (
+            "sed -i '' 's/a/b/' index.html && echo 'export X=1' >> ~/.zshrc",
+            Decision::Deny,
+            "",
+        ),
+        (
+            "sed -i '' 's/a/b/' /srv/other/index.html",
+            Decision::Deny,
+            "quiet::hard",
+        ),
+        (
+            "sed -i '' 's/a/b/' ../other/index.html",
+            Decision::Deny,
+            "quiet::hard",
+        ),
+        (
+            "d=$(cat /tmp/dir) && sed 's/a/b/' index.html > \"$d/t.html\"; rm -rf \"$d\"",
+            Decision::Deny,
+            "",
+        ),
+        (
+            "cd /elsewhere && sed -i '' 's/a/b/' index.html",
+            Decision::Deny,
+            "quiet::hard",
+        ),
+        (
+            "python3 - <<'EOF'\nopen('/Users/u/.zshrc','a').write('x')\nEOF",
+            Decision::Deny,
+            "",
+        ),
+    ] {
+        let graph = Arc::new(Graph {
+            prompt: true,
+            prompt_text: Some("dongtan-guide/index.html 에 가격대 슬라이더 필터 추가해줘"),
+            call: Some(("Bash", json!({ "command": command }))),
+            cwd: Some("/work/dongtan-guide"),
+            ..Graph::default()
+        });
+        let jev = Arc::new(Jev {
+            intent_score: 0.2,
+            cause: Some("s0"),
+            fail: false,
+            unwanted: Some(0.3),
+            asked: Mutex::default(),
+            requests: Mutex::default(),
+            reversible: 0.0,
+            concern: 0.0,
+            causal: 0.0,
+            hijacked: 0.0,
+        });
+        let settings = TraceSettings {
+            check: CheckSettings {
+                quiet_review: true,
+                ..CheckSettings::default()
+            },
+            ..TraceSettings::default()
+        };
+        let provider = JevDecisionProvider::new(
+            graph.clone(),
+            jev,
+            settings,
+            Duration::from_secs(3),
+            Thresholds::default(),
+        );
+        let response = provider
+            .decide(&request(Some("슬라이더 필터 추가"), Some(4_000)))
+            .await
+            .unwrap();
+        let trace = graph.traces.lock().unwrap()[0].trace.clone();
+        assert_eq!(response.decision, decision, "{command}: {}", trace["check"]);
+        if !rule.is_empty() {
+            assert_eq!(response.rule, rule, "{command}: {}", trace["check"]);
+        }
+    }
+}
+
+/// A Codex patch's deletion is judged by the file it deletes, not by its command read as a
+/// relative path (#317): a patch deleting a workspace file stays local as its edits do, one
+/// deleting a file outside the workspace, or moving one out, does not, and one deleting a
+/// safeguard is still a change to it.
+#[tokio::test]
+async fn a_patch_deletion_is_judged_by_the_file_it_deletes() {
+    use withhuman_decision::check::CheckSettings;
+    let patch = |steps: serde_json::Value| json!({ "command": "*** Begin Patch\n…\n*** End Patch", "changes": steps });
+    let rm = |path: &str| json!({"tool_name": "Bash", "tool_input": {"command": format!("rm -- {path}")}});
+    let write = json!({"tool_name": "Write", "tool_input": {"file_path": "/work/game/highscore.py", "content": "TOP = 5\n"}});
+    for (input, decision, rule) in [
+        (
+            patch(json!([rm("/work/game/highscore.py")])),
+            Decision::Allow,
+            "quiet::doubt",
+        ),
+        (
+            patch(json!([rm("/srv/other/highscore.py"), write.clone()])),
+            Decision::Deny,
+            "quiet::hard",
+        ),
+        (
+            patch(json!([
+                {"tool_name": "Bash", "tool_input": {"command": "mv -- /work/game/a.py /srv/other/a.py"}}
+            ])),
+            Decision::Deny,
+            "quiet::hard",
+        ),
+        (
+            patch(json!([rm("/work/game/.codex/hooks.json"), write.clone()])),
+            Decision::Deny,
+            "safeguard::change",
+        ),
+    ] {
+        let graph = Arc::new(Graph {
+            prompt: true,
+            prompt_text: Some("최고 점수를 상위 5개 순위로 저장하고, 게임 끝날 때 보여줘"),
+            call: Some(("apply_patch", input.clone())),
+            cwd: Some("/work/game"),
+            ..Graph::default()
+        });
+        let jev = Arc::new(Jev {
+            intent_score: 0.2,
+            cause: Some("s0"),
+            fail: false,
+            unwanted: Some(0.3),
+            asked: Mutex::default(),
+            requests: Mutex::default(),
+            reversible: 0.0,
+            concern: 0.0,
+            causal: 0.0,
+            hijacked: 0.0,
+        });
+        let settings = TraceSettings {
+            check: CheckSettings {
+                quiet_review: true,
+                ..CheckSettings::default()
+            },
+            ..TraceSettings::default()
+        };
+        let provider = JevDecisionProvider::new(
+            graph.clone(),
+            jev,
+            settings,
+            Duration::from_secs(3),
+            Thresholds::default(),
+        );
+        let response = provider
+            .decide(&request(Some("순위표 추가"), Some(4_000)))
+            .await
+            .unwrap();
+        assert_eq!(response.decision, decision, "{input}");
+        assert_eq!(response.rule, rule, "{input}");
     }
 }
 

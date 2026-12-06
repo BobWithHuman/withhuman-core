@@ -7,7 +7,8 @@
 //! rules are written against Claude Code's tools, so the patch is translated into the calls
 //! making the same changes — a file added is a `Write`, a file updated is a `MultiEdit` with one
 //! edit per hunk, a file deleted or moved is the command doing it — and a patch touching more
-//! than one file becomes an `apply_patch` call listing them in `changes`.
+//! than one file, or only deleting or moving one, becomes an `apply_patch` call listing them in
+//! `changes`.
 //!
 //! The path keys live here too: a file one Call read must be the file another Call wrote, which
 //! only holds while every adapter keys paths the same way ([`file_key`]).
@@ -205,9 +206,12 @@ fn patch_text(input: &Value) -> Option<&str> {
     }
 }
 
-/// A patch as the Claude Code calls making the same changes: one when it makes one change,
-/// else an `apply_patch` call listing them in `changes`. A patch that does not parse keeps its
-/// name and text, judged as written.
+/// A patch as the Claude Code calls making the same changes: one when it makes one change that
+/// writes a file, else an `apply_patch` call listing them in `changes`. A patch that only deletes
+/// or moves a file stays an `apply_patch`: taken out of it, `rm -- <path>` read as a shell
+/// command deleting a file the user never asked about (#317). A file the patch deletes and adds
+/// again is replaced, the `Write` of its new content. A patch that does not parse keeps its name
+/// and text, judged as written.
 pub fn translate(input: &Value, cwd: Option<&str>) -> (String, Value) {
     let Some(patch) = patch_text(input) else {
         return ("apply_patch".to_owned(), input.clone());
@@ -224,9 +228,15 @@ pub fn translate(input: &Value, cwd: Option<&str>) -> (String, Value) {
                 } else {
                     format!("{}\n", lines.join("\n"))
                 };
+                let key = file_key(cwd, &path);
+                // A file deleted and added again is replaced: the `Write` alone says so.
+                let deleted = json!({ "command": format!("rm -- {}", quote(&key)) });
+                changes.retain(|(tool_name, tool_input)| {
+                    !(tool_name == "Bash" && *tool_input == deleted)
+                });
                 changes.push((
                     "Write".to_owned(),
-                    json!({ "file_path": file_key(cwd, &path), "content": content }),
+                    json!({ "file_path": key, "content": content }),
                 ));
             }
             PatchStep::Update {
@@ -264,7 +274,9 @@ pub fn translate(input: &Value, cwd: Option<&str>) -> (String, Value) {
         }
     }
     if let [(tool_name, tool_input)] = changes.as_slice() {
-        return (tool_name.clone(), tool_input.clone());
+        if tool_name != "Bash" {
+            return (tool_name.clone(), tool_input.clone());
+        }
     }
     let changes: Vec<Value> = changes
         .into_iter()

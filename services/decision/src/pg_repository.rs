@@ -711,6 +711,7 @@ impl DecisionRepository for PgDecisionRepository {
                     path,
                     added,
                     removed,
+                    command: None,
                 }),
                 check::Effect::FileChanges { files } => diffs.extend(files),
                 _ => {}

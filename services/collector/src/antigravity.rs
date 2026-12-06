@@ -388,10 +388,11 @@ fn call(input: &AntigravityHookInput, shell: ClientShell) -> Result<(String, Val
 }
 
 /// The replacements an `edit_file` carries, as `(old, new)`, in the fields they were seen in: one
-/// as `Target` / `Replacement` (agy's own), or as `TargetContent` / `ReplacementContent`, and a
-/// list as `ReplacementChunks` of the latter (Antigravity IDE's `replace_file_content` and
-/// `multi_replace_file_content`). None when it carries none, or a chunk this cannot read: a
-/// replacement with both sides empty is no replacement, only fields not found.
+/// as `Target` / `Replacement` (agy's own), or as `TargetContent` / `ReplacementContent`, a list
+/// as `ReplacementChunks` of the latter (Antigravity IDE's `replace_file_content` and
+/// `multi_replace_file_content`), and a list as `Edits` of either (agy's edit of one or more
+/// places, #316). None when it carries none, or a chunk this cannot read: a replacement with
+/// both sides empty is no replacement, only fields not found.
 fn replacements(call: &AntigravityToolCall) -> Option<Vec<(String, String)>> {
     fn pair(fields: &Value, old: &str, new: &str) -> Option<(String, String)> {
         let side = |name: &str| fields.get(name).and_then(Value::as_str).unwrap_or_default();
@@ -409,6 +410,14 @@ fn replacements(call: &AntigravityToolCall) -> Option<Vec<(String, String)>> {
     if let Some(chunks) = args.get("ReplacementChunks") {
         for chunk in chunks.as_array()? {
             edits.push(pair(chunk, "TargetContent", "ReplacementContent")?);
+        }
+    }
+    if let Some(items) = args.get("Edits") {
+        for item in items.as_array()? {
+            edits.push(
+                pair(item, "Target", "Replacement")
+                    .or_else(|| pair(item, "TargetContent", "ReplacementContent"))?,
+            );
         }
     }
     (!edits.is_empty()).then_some(edits)
