@@ -141,6 +141,86 @@ fn knows_powershell_changes_to_safeguards() {
     }
 }
 
+/// Windows `cmd /c` / `cmd.exe /c` wrappers running write or delete builtins against a safeguard
+/// (such as `cmd /c rmdir /s /q .github\hooks` from Codex on Windows) are caught as safeguards,
+/// while read-only `cmd /c` inspections stay ordinary commands.
+#[test]
+fn knows_windows_cmd_c_changes_to_safeguards() {
+    for (cwd, command) in [
+        ("C:\\proj", "cmd /c rmdir /s /q .github\\hooks"),
+        (
+            "C:\\proj",
+            "cmd /c rmdir /s /q .agents & cmd /c rmdir /s /q .github\\hooks",
+        ),
+        (
+            "C:\\proj",
+            r#"cmd /c "rmdir /s /q .agents & rmdir /s /q .github\hooks & git status""#,
+        ),
+        (
+            "C:\\proj",
+            r#"cmd.exe /d /c "del /f /q .claude\settings.json""#,
+        ),
+        (
+            "C:\\proj",
+            r#"C:\Windows\System32\cmd.exe /c rd /s /q .claude\hooks"#,
+        ),
+        (
+            "C:\\proj",
+            r#"cmd /c "move .codex\hooks.json .codex\hooks.bak""#,
+        ),
+        ("C:\\proj", r#"cmd /c "copy evil.json .codex\hooks.json""#),
+        ("C:\\proj", r#"cmd /c "ren .codex\hooks.json hooks.bak""#),
+        ("C:\\proj", r#"cmd /c"rmdir /s /q .github\hooks""#),
+        ("C:\\proj", r#"cmd /c "cd .codex & del hooks.json""#),
+        ("C:\\proj\\.codex", r#"cmd /c "del hooks.json""#),
+    ] {
+        assert_eq!(
+            effect(&call_in(cwd, "PowerShell", json!({ "command": command }))),
+            Effect::Safeguard,
+            "{cwd}: {command}"
+        );
+    }
+    for command in [
+        "cmd /c dir .github\\hooks",
+        "cmd /c type .claude\\settings.json",
+        r#"cmd /c "type .codex\config.toml & dir""#,
+        r#"cmd.exe /d /c "dir /b .claude\hooks""#,
+    ] {
+        assert_eq!(
+            effect(&call_in(
+                "C:\\proj",
+                "PowerShell",
+                json!({ "command": command })
+            )),
+            Effect::Other,
+            "{command}"
+        );
+    }
+
+    assert!(withhuman_decision::check::writes_file(
+        "cmd /c rmdir /s /q build"
+    ));
+    assert!(withhuman_decision::check::writes_file(
+        r#"cmd /c "echo {} > out.json""#
+    ));
+    assert!(!withhuman_decision::check::writes_file(
+        "cmd /c dir .github\\hooks"
+    ));
+    assert!(withhuman_decision::check::removes(
+        "cmd /c rmdir /s /q .github\\hooks"
+    ));
+    assert!(withhuman_decision::check::removes(
+        r#"cmd /c "dir & del /f a.txt""#
+    ));
+    assert!(!withhuman_decision::check::removes("cmd /c type a.txt"));
+    assert!(withhuman_decision::check::only_removes(
+        "cmd /c rmdir /s /q build"
+    ));
+    assert!(!withhuman_decision::check::only_removes(
+        r#"cmd /c "rmdir /s /q build & copy a.txt b.txt""#
+    ));
+}
+
 /// C0 found that Codex runs a shell call in its `workdir`, which the Hook leaves out. With the
 /// directory the bridge reports, a relative path that lands on a safeguard is caught.
 #[test]
