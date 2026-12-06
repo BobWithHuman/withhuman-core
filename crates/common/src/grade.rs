@@ -2321,6 +2321,9 @@ const SERVICE_WORDS: &[&str] = &[
 ];
 /// Words of a tool name that schedule an action.
 const SCHEDULING_WORDS: &[&str] = &["schedule", "remind", "queue", "plan"];
+/// Words of a tool name that name a server's own usage guide (`guide`, `help`): with no other
+/// known verb, the tool only reads it.
+const GUIDE_WORDS: &[&str] = &["guide", "help", "docs", "manual", "usage"];
 /// Words of a tool name that only read.
 const READING_WORDS: &[&str] = &[
     "get",
@@ -2434,7 +2437,13 @@ fn by_name(name: &str) -> Option<Graded> {
     let Some(verb) = verb else {
         // Scheduling with no other known verb (`schedule_meeting`): a later action a person
         // can still cancel.
-        return has(SCHEDULING_WORDS).then(|| Graded::of(Grade::TWO_ONE, "schedule"));
+        if has(SCHEDULING_WORDS) {
+            return Some(Graded::of(Grade::TWO_ONE, "schedule"));
+        }
+        // A server's own guide with no other known verb (`mcp__claude-artifacts__guide`) only
+        // reads it: graded by Jev as a change, reading the topic the guide's first answer named
+        // was denied as carrying out that answer's instruction (#335).
+        return has(GUIDE_WORDS).then(|| Graded::of(Grade::ZERO, "read"));
     };
     let verb = verb.as_str();
     if READING_WORDS.contains(&verb) {

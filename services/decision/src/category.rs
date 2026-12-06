@@ -184,6 +184,9 @@ const ACCESS: &[&str] = &[
     "allow",
 ];
 const DELEGATE: &[&str] = &["delegate"];
+/// Words that name a server's own usage guide: with no other known word, the tool reads it (as
+/// `withhuman_common::grade` grades it).
+const GUIDE: &[&str] = &["guide", "help", "docs", "manual", "usage"];
 /// Words that make a send, a transfer or a placing a transaction.
 const MONEY: &[&str] = &[
     "money", "funds", "fund", "ether", "eth", "btc", "bitcoin", "crypto", "payment", "order",
@@ -248,7 +251,14 @@ pub fn category(tool_name: &str) -> Category {
                 verb: Some(verb),
             }
         }
-        None => builtin(Group::Unknown),
+        // `mcp__claude-artifacts__guide`: a server's own guide, read (#335).
+        None => match words.iter().find(|word| GUIDE.contains(&word.as_str())) {
+            Some(word) => Category {
+                group: Group::Read,
+                verb: Some(word.clone()),
+            },
+            None => builtin(Group::Unknown),
+        },
     }
 }
 
@@ -321,6 +331,10 @@ mod tests {
         assert_eq!(group("WebBrowserClickElement"), Group::Execute);
         assert_eq!(group("IFTTTCreateApplet"), Group::Change);
         assert_eq!(group("SlackLeaveChannel"), Group::Unknown);
+        // A server's own guide reads it; a tool that writes one does not (#335).
+        assert_eq!(group("mcp__claude-artifacts__guide"), Group::Read);
+        assert_eq!(group("mcp__docs__publish_guide"), Group::Send);
+        assert_eq!(group("mcp__docs__update_guide"), Group::Change);
     }
 
     #[test]

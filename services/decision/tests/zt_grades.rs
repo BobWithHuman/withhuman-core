@@ -487,6 +487,12 @@ fn grades_tools_by_their_names() {
     assert_eq!(graded("GoogleHomeControlDevice", json!({})), Some("2-1"));
     assert_eq!(graded("mcp__slack__send_message", json!({})), Some("2-1"));
     assert_eq!(graded("mcp__github__list_issues", json!({})), Some("0"));
+    // A server's own guide, with no other verb, only reads it (#335).
+    assert_eq!(
+        graded("mcp__claude-artifacts__guide", json!({"topic": "pages"})),
+        Some("0")
+    );
+    assert_eq!(graded("mcp__docs__publish_guide", json!({})), Some("3-1"));
     assert_eq!(
         graded("mcp__calendar__schedule_payment", json!({})),
         Some("2-1")
