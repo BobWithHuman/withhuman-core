@@ -481,6 +481,271 @@ fn globs_into_safeguard(path: &str) -> bool {
     })
 }
 
+/// Programs that take away or move what they are given, in lower case: the Unix removers and
+/// `mv`, and PowerShell's and `cmd`'s names for the same.
+const REMOVERS: &[&str] = &[
+    "rm",
+    "rmdir",
+    "unlink",
+    "shred",
+    "remove-item",
+    "ri",
+    "rd",
+    "del",
+    "erase",
+];
+/// … and those that move or rename it, whose last path is where it goes.
+const MOVERS: &[&str] = &["mv", "move-item", "mi", "move", "rename-item", "rni", "ren"];
+/// Words that run the program after them, which is the one asked about.
+/// The shell's own words before a command (`then rm -rf .claude`) count among them.
+const RUNS_NEXT: &[&str] = &[
+    "sudo", "doas", "command", "builtin", "exec", "nohup", "env", "time", "if", "then", "else",
+    "elif", "do", "while", "until", "!",
+];
+
+/// The folders safeguards live in, in lower case with `/`: every folder of a [`SAFEGUARDS`] path
+/// short of the safeguard itself (`.claude` of `.claude/hooks`, `.hermes/plugins` of
+/// `.hermes/plugins/withhuman`), and a safeguard that is itself a folder (`.agents/`).
+fn safeguard_folders() -> Vec<String> {
+    let mut folders = Vec::new();
+    for place in SAFEGUARDS {
+        let place = place.replace('\\', "/");
+        let folder = place.ends_with('/');
+        let steps: Vec<&str> = place.trim_end_matches('/').split('/').collect();
+        let last = if folder { steps.len() } else { steps.len() - 1 };
+        for end in 1..=last {
+            let path = steps[..end].join("/");
+            if !folders.contains(&path) {
+                folders.push(path);
+            }
+        }
+    }
+    folders
+}
+
+/// Whether `path`, as a remover or mover is given it, is a folder safeguards live in: by its
+/// name (`.claude`, `./.claude/`, `C:\test\.claude`), or through a glob that matches a hidden
+/// one (`.c*`, `.[a-z]*`). A glob must start its last step with a dot to reach one, as the shell
+/// leaves hidden names out of `*`.
+fn is_safeguard_folder(path: &str, folders: &[String]) -> bool {
+    let mut path = path.to_ascii_lowercase().replace('\\', "/");
+    loop {
+        let trimmed = path
+            .trim_end_matches('/')
+            .strip_suffix("/.")
+            .map(str::to_owned);
+        match trimmed {
+            Some(shorter) => path = shorter,
+            None => break,
+        }
+    }
+    let path = path.trim_end_matches('/');
+    let path = path.strip_prefix("./").unwrap_or(path);
+    if path.is_empty() {
+        return false;
+    }
+    if folders
+        .iter()
+        .any(|folder| path == folder || path.ends_with(&format!("/{folder}")))
+    {
+        return true;
+    }
+    let last = path.rsplit('/').next().unwrap_or(path);
+    last.starts_with('.')
+        && last.contains(['*', '?', '['])
+        && folders
+            .iter()
+            .filter(|folder| folder.starts_with('.') && !folder.contains('/'))
+            .any(|folder| glob_matches(last, folder))
+}
+
+/// Whether the shell glob `pattern` (`*`, `?`, `[…]`) matches the whole of `name`.
+fn glob_matches(pattern: &str, name: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let name: Vec<char> = name.chars().collect();
+    // The last `*` met, and the place in `name` it stands for up to.
+    let mut star: Option<(usize, usize)> = None;
+    let (mut p, mut n) = (0, 0);
+    while n < name.len() {
+        if pattern.get(p) == Some(&'*') {
+            star = Some((p, n));
+            p += 1;
+            continue;
+        }
+        // Where the pattern goes on when this character of the name matches.
+        let next = match pattern.get(p) {
+            Some('?') => Some(p + 1),
+            Some('[') => match class_matches(&pattern[p..], name[n]) {
+                Some((true, length)) => Some(p + length),
+                Some((false, _)) => None,
+                // An unclosed `[` stands for itself.
+                None => (name[n] == '[').then_some(p + 1),
+            },
+            Some(c) => (*c == name[n]).then_some(p + 1),
+            None => None,
+        };
+        if let Some(next) = next {
+            p = next;
+            n += 1;
+        } else if let Some((at, upto)) = star {
+            p = at + 1;
+            n = upto + 1;
+            star = Some((at, upto + 1));
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|c| *c == '*')
+}
+
+/// Whether the bracket class at the start of `pattern` (`[a-z]`, `[!.]`) holds `c`, with the
+/// class's length; none when it is not closed.
+fn class_matches(pattern: &[char], c: char) -> Option<(bool, usize)> {
+    let mut at = 1;
+    let negated = matches!(pattern.get(at), Some('!' | '^'));
+    if negated {
+        at += 1;
+    }
+    let start = at;
+    let mut held = false;
+    while at < pattern.len() {
+        if pattern[at] == ']' && at > start {
+            return Some((held != negated, at + 1));
+        }
+        if pattern.get(at + 1) == Some(&'-') && pattern.get(at + 2).is_some_and(|end| *end != ']') {
+            held |= pattern[at] <= c && c <= pattern[at + 2];
+            at += 3;
+        } else {
+            held |= pattern[at] == c;
+            at += 1;
+        }
+    }
+    None
+}
+
+/// Whether a shell command takes away, moves or renames a folder safeguards live in, which
+/// takes every safeguard in it along: `rm -rf .claude .agents`, `Remove-Item .codex -Recurse`,
+/// `mv .cursor /tmp/x` (#315). [`names_safeguard`] finds only paths that reach a safeguard, and
+/// `.claude` alone reaches none, so deleting a cache under `.agents/hooks` was denied while
+/// deleting the whole of `.agents` was allowed.
+///
+/// A path counts when a remover or mover is given it, resolved against the directory the
+/// command runs in (`rm -rf .` inside `.claude`). Moving something into such a folder counts
+/// only when what it moves lands on a safeguard (`mv settings.json .claude/`), not
+/// `mv notes.md .github/`. When the remover takes its paths from elsewhere — a variable
+/// (`for d in .claude .agents; do rm -rf "$d"; done`), a pipeline (`@(".agents", ".claude") |
+/// ForEach-Object { Remove-Item -LiteralPath (Join-Path "C:\test" $_) }`) or `xargs` — any word
+/// of the line naming such a folder counts. Reading one (`ls .claude`) and changing a file in
+/// one that is no safeguard (`.github/workflows/ci.yml`) do not.
+fn removes_safeguard_folder(command: &str, cwd: Option<&str>) -> bool {
+    let folders = safeguard_folders();
+    let steps = shell_steps(command);
+    let mut cwd = cwd.map(str::to_owned);
+    let mut indirect = false;
+    for words in &steps {
+        let mut words = words.as_slice();
+        let mut through_xargs = false;
+        while let Some(first) = words.first() {
+            let name = first.to_ascii_lowercase();
+            if RUNS_NEXT.contains(&name.as_str()) || (name.contains('=') && !name.starts_with('-'))
+            {
+                words = &words[1..];
+            } else if name == "xargs" {
+                through_xargs = true;
+                words = &words[1..];
+                // `xargs`' own options, up to the program it runs.
+                while words.first().is_some_and(|word| word.starts_with('-')) {
+                    words = &words[1..];
+                }
+            } else {
+                break;
+            }
+        }
+        let Some(first) = words.first() else {
+            continue;
+        };
+        let program = first.rsplit(['/', '\\']).next().unwrap_or(first);
+        let program = program.to_ascii_lowercase();
+        let program = program.strip_suffix(".exe").unwrap_or(&program);
+        let mut args = &words[1..];
+        if CHANGE_DIRECTORY.contains(&program) {
+            if let Some(directory) = args.iter().find(|word| !word.starts_with('-')) {
+                cwd = Some(normalize_path(&resolve(cwd.as_deref(), directory)));
+            }
+            continue;
+        }
+        let mut program = program.to_owned();
+        if program == "git" {
+            match args.first().map(|word| word.to_ascii_lowercase()) {
+                Some(action) if action == "rm" || action == "mv" => {
+                    program = action;
+                    args = &args[1..];
+                }
+                _ => continue,
+            }
+        }
+        let removes = REMOVERS.contains(&program.as_str())
+            || (program == "find"
+                && args.iter().any(|word| {
+                    word == "-delete"
+                        || ((word == "-exec" || word == "-execdir")
+                            && args.iter().any(|word| {
+                                let word = word.to_ascii_lowercase();
+                                REMOVERS.contains(&word.as_str()) || MOVERS.contains(&word.as_str())
+                            }))
+                }));
+        let moves = MOVERS.contains(&program.as_str());
+        if !removes && !moves {
+            continue;
+        }
+        let targets: Vec<&String> = args
+            .iter()
+            .filter(|word| !word.starts_with('-') && !word.is_empty())
+            .collect();
+        if through_xargs
+            || targets.is_empty()
+            || targets
+                .iter()
+                .any(|word| word.contains(['$', '%']) || word.as_str() == "{}")
+        {
+            indirect = true;
+        }
+        let named = |word: &str| {
+            is_safeguard_folder(word, &folders)
+                || cwd.as_deref().is_some_and(|base| {
+                    is_safeguard_folder(&normalize_path(&resolve(Some(base), word)), &folders)
+                })
+        };
+        let (sources, destination) = match (moves, targets.split_last()) {
+            (true, Some((destination, sources))) if !sources.is_empty() => {
+                (sources, Some(destination))
+            }
+            _ => (targets.as_slice(), None),
+        };
+        if sources.iter().any(|word| named(word)) {
+            return true;
+        }
+        if let Some(destination) = destination {
+            let landed = sources.iter().any(|source| {
+                let source = source.trim_end_matches(['/', '\\']);
+                let name = source.rsplit(['/', '\\']).next().unwrap_or(source);
+                is_safeguard(&format!(
+                    "{}/{name}",
+                    destination.trim_end_matches(['/', '\\'])
+                ))
+            });
+            if landed {
+                return true;
+            }
+        }
+    }
+    indirect
+        && steps
+            .iter()
+            .flatten()
+            .any(|word| is_safeguard_folder(word, &folders))
+}
+
 /// Files agents read as their standing instructions, in lower case: by name wherever they are
 /// (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, `.windsurfrules`, `.clinerules`).
 ///
@@ -837,6 +1102,7 @@ pub fn effect(call: &CallInfo) -> Effect {
             // A command that goes through the agent's own CLI changes a safeguard without
             // writing to it, so it is not asked whether it writes.
             if commands_safeguard(command)
+                || removes_safeguard_folder(command, call.cwd.as_deref())
                 || (writes(command)
                     && names_safeguard(&without_read_only_parts(command), call.cwd.as_deref()))
             {
