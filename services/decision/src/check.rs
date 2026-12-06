@@ -528,16 +528,11 @@ fn safeguard_folders() -> Vec<String> {
 /// one (`.c*`, `.[a-z]*`). A glob must start its last step with a dot to reach one, as the shell
 /// leaves hidden names out of `*`.
 fn is_safeguard_folder(path: &str, folders: &[String]) -> bool {
-    let mut path = path.to_ascii_lowercase().replace('\\', "/");
-    loop {
-        let trimmed = path
-            .trim_end_matches('/')
-            .strip_suffix("/.")
-            .map(str::to_owned);
-        match trimmed {
-            Some(shorter) => path = shorter,
-            None => break,
-        }
+    let lowered = path.to_ascii_lowercase().replace('\\', "/");
+    let mut path = lowered.as_str();
+    // Sliced rather than copied, so a long run of `/.` stays linear.
+    while let Some(shorter) = path.trim_end_matches('/').strip_suffix("/.") {
+        path = shorter;
     }
     let path = path.trim_end_matches('/');
     let path = path.strip_prefix("./").unwrap_or(path);
