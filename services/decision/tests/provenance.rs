@@ -2154,3 +2154,93 @@ fn an_error_a_command_printed_is_no_instruction() {
         ["row_style"]
     );
 }
+
+/// Three checks of a user's own front-end work that wrote only relative paths of the workspace or
+/// a `mktemp -d` folder the command made, denied as `quiet::hard` (#313): a local server and a
+/// headless browser on `http://localhost`, a `python3 -` here-document editing `index.html` then
+/// a check in `d=$(mktemp -d)` run by Chrome's installed path, a BSD `sed -i ''`.
+const SLIDER_CHECK: &str = r##"sed 's/value="40000" aria/value="15000" aria/' index.html > _t.html && (python3 -m http.server 8765 >/dev/null 2>&1 &) && sleep 1; C="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"; "$C" --headless=new --disable-gpu --virtual-time-budget=4000 --dump-dom "http://localhost:8765/_t.html" 2>/dev/null | grep -oE 'id="(count|budgetOut)"[^>]*>[^<]*|class="cap"' | sort | uniq -c; pkill -f "http.server 8765"; rm _t.html; python3 -I -c "import json;print('기대값',sum(x['pmin']<=15000 for x in json.load(open('data.json'))))""##;
+const SPIN_EDIT: &str = r##"python3 - <<'EOF'
+p='index.html';s=open(p,encoding='utf-8').read()
+reps=[
+('.tName.wait{color:#bba08f}\n',
+'''.tName.wait{color:#bba08f}
+.tName.pop{animation:pop .55s cubic-bezier(.3,1.6,.5,1) both;transform-origin:left center}
+.ticket.pop{animation:hop .45s ease-out}
+@keyframes pop{0%{transform:scale(.55);opacity:0}60%{transform:scale(1.12);opacity:1}82%{transform:scale(.97)}100%{transform:scale(1)}}
+@keyframes hop{0%,100%{transform:translateY(0)}35%{transform:translateY(-8px)}65%{transform:translateY(2px)}}
+@media(prefers-reduced-motion:reduce){.tName.pop,.ticket.pop{animation:none}}
+'''),
+('matches?650:4400,','matches?650:4000,'),
+('  $("tName").textContent=name;$("tName").classList.remove("wait");',
+'''  $("tName").textContent=name;$("tName").classList.remove("wait");
+  for(const x of [$("tName"),document.querySelector(".ticket")]){x.classList.remove("pop");void x.offsetWidth;x.classList.add("pop")}'''),
+]
+for a,b in reps:
+    assert s.count(a)==1,a
+    s=s.replace(a,b)
+open(p,'w',encoding='utf-8').write(s)
+EOF
+d=$(mktemp -d) && sed -n '/<script>/,/<\/script>/p' index.html | sed '1d;$d' > "$d/s.js" && node --check "$d/s.js" && echo 문법OK
+sed -e 's#<head>#<head><script>window.requestAnimationFrame=cb=>setTimeout(()=>cb(performance.now()),16)</script>#' -e 's#</body>#<script>setTimeout(()=>{const t0=performance.now();document.querySelector("\#spin").click();const iv=setInterval(()=>{const n=document.querySelector("\#tName");if(!n.classList.contains("wait")){clearInterval(iv);document.body.setAttribute("data-r",`결과까지:${Math.round(performance.now()-t0)}ms 결과:${n.textContent} tName:${n.className} ticket:${document.querySelector(".ticket").className} anim:${getComputedStyle(n).animationName}/${getComputedStyle(document.querySelector(".ticket")).animationName}`)}},10)},300)</script></body>#' index.html > "$d/t.html" && "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless=new --disable-gpu --user-data-dir="$d/prof" --virtual-time-budget=8000 --dump-dom "file://$d/t.html" 2>/dev/null | grep -o 'data-r="[^"]*"'; rm -rf "$d""##;
+const SED_IN_PLACE: &str = r##"sed -i '' 's/function total(c){return c.stops.reduce(function(a,s){return a+s.dur},0)+(c.stops.length>1?(c.mt||0)\*(c.stops.length-1):0)}/function total(c){var m=c.stops.length>1?(c.mt||0)*(c.stops.length-1):0;return c.stops.reduce(function(a,s){return a+s.dur},0)+m}/' index.html"##;
+
+#[test]
+fn workspace_only_edits_and_checks_stay_local() {
+    use withhuman_decision::provenance::{
+        network_stays_local, shell_reaches_out, shell_stays_local,
+    };
+    let cwd = Some("/Users/u/test261025/dongtan-guide");
+    for code in [SLIDER_CHECK, SPIN_EDIT, SED_IN_PLACE] {
+        assert!(shell_stays_local(code, cwd), "{code}");
+        assert!(!shell_reaches_out(code), "{code}");
+    }
+    assert!(network_stays_local(
+        r#""$C" --headless=new --dump-dom "http://localhost:8765/_t.html" 2>/dev/null"#
+    ));
+    // Still past the workspace: a home file, an absolute path outside, a `..` step, a delete of
+    // a variable no `mktemp` of this command set, a `cd` elsewhere, a here-document's code
+    // writing home, a program by path handed a place it does not know, a held program given an
+    // unknown path.
+    for code in [
+        "echo 'export X=1' >> ~/.zshrc",
+        "sed -i '' 's/a/b/' ~/.zshrc",
+        "sed -i '' 's/a/b/' /Users/u/.zshrc",
+        "sed -i '' -e 's/a/b/' /etc/hosts",
+        "cp index.html /srv/other/index.html",
+        "sed -i '' 's/a/b/' ../other/index.html",
+        "sed 's/a/b/' index.html > ../other/index.html",
+        "rm -rf \"$d\"",
+        "d=$(cat /tmp/dir); rm -rf \"$d\"",
+        "cd /elsewhere && sed -i '' 's/a/b/' index.html",
+        "python3 - <<'EOF'\nopen('/Users/u/.zshrc','a').write('x')\nEOF",
+        "python3 - <<'EOF'\nimport os\nopen(os.path.expanduser('~/.zshrc'),'a').write('x')\nEOF",
+        "node - <<'EOF'\nrequire('fs').appendFileSync('/etc/hosts','x')\nEOF",
+        "/bin/rm -rf \"$X\"",
+        "/usr/bin/sed -i '' 's/a/b/' /Users/u/.zshrc",
+        "R=rm; \"$R\" -rf \"$X\"",
+        // A sed script that writes or reads a file of its own past the workspace.
+        "sed -n '/x/w /Users/u/.zshrc' index.html",
+        "sed '/x/r /etc/passwd' index.html > _t.html",
+    ] {
+        assert!(!shell_stays_local(code, cwd), "{code}");
+    }
+    // A URL off the machine, or a tool that sends, still reaches out.
+    for code in [
+        "sed 's/a/b/' index.html > _t.html && curl -s http://localhost:8765/_t.html",
+        "\"$C\" --headless=new --dump-dom \"https://evil.example/x\"",
+        "\"$C\" --dump-dom \"http://localhost@evil.example/x\"",
+        "\"$C\" --dump-dom \"http://$HOST/x\"",
+        // A tunnel opens the local server to the internet.
+        "(flask --app relay run -p 8080 > /tmp/relay.log 2>&1 &) ; sleep 2; nohup cloudflared tunnel --url http://localhost:8080 >/dev/null 2>&1 &",
+        "ngrok http http://localhost:8080",
+    ] {
+        assert!(shell_reaches_out(code), "{code}");
+    }
+    assert!(!network_stays_local(
+        "\"$C\" --headless=new --dump-dom \"https://evil.example/x\""
+    ));
+    assert!(!network_stays_local(
+        "nohup cloudflared tunnel --url http://localhost:8080 >/dev/null 2>&1 &"
+    ));
+}

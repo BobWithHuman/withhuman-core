@@ -38,6 +38,11 @@ enum Token {
 /// The tokens of `command`, here-document bodies and comments left out; none when it is too long,
 /// a quote or a substitution is left open, or it holds a `case` (whose `pattern)` reads as a close).
 fn lex(command: &str) -> Option<Vec<Token>> {
+    lex_with_docs(command).map(|(tokens, _)| tokens)
+}
+
+/// [`lex`], and the bodies of its here-documents in the order their [`HERE_DOC`] words stand.
+fn lex_with_docs(command: &str) -> Option<(Vec<Token>, Vec<String>)> {
     if command.len() > MAX_LEN {
         return None;
     }
@@ -47,6 +52,7 @@ fn lex(command: &str) -> Option<Vec<Token>> {
     // Whether the word started, even empty (`''`).
     let mut started = false;
     let mut pending_docs: Vec<(String, bool)> = Vec::new();
+    let mut docs: Vec<String> = Vec::new();
     let mut at = 0;
     let flush = |tokens: &mut Vec<Token>, word: &mut String, started: &mut bool| {
         if *started {
@@ -124,6 +130,7 @@ fn lex(command: &str) -> Option<Vec<Token>> {
                 at += 1;
                 // The bodies of here-documents opened on this line.
                 for (delimiter, strip) in pending_docs.drain(..) {
+                    let mut body = String::new();
                     loop {
                         if at >= chars.len() {
                             break;
@@ -141,7 +148,10 @@ fn lex(command: &str) -> Option<Vec<Token>> {
                         if line == delimiter {
                             break;
                         }
+                        body.push_str(line);
+                        body.push('\n');
                     }
+                    docs.push(body);
                 }
             }
             c if c.is_whitespace() => {
@@ -253,7 +263,7 @@ fn lex(command: &str) -> Option<Vec<Token>> {
     {
         return None;
     }
-    Some(tokens)
+    Some((tokens, docs))
 }
 
 /// The index of the `)` closing the substitution whose `(` is at `open`.
@@ -858,7 +868,7 @@ fn scratch_reading(command: &str, cwd: Option<&str>, known: &str) -> Result<bool
                     .iter()
                     .any(|word| word.starts_with("-i") || word.starts_with("-pi"));
                 if in_place {
-                    let files: Vec<&&str> = operands.iter().skip(1).collect();
+                    let files = edited_files(args);
                     if files.is_empty() || !files.iter().all(|file| scratch(file, here)) {
                         return Err(line!());
                     }
@@ -976,7 +986,7 @@ fn scratch_reading(command: &str, cwd: Option<&str>, known: &str) -> Result<bool
 /// (#220). Paths keep their case, and a redirect counts wherever it stands (`> "$OUT" cmd`). What
 /// the code sends or reads of secrets is [`crate::provenance::code_reaches_out`]'s.
 pub fn stays_local(code: &str, cwd: Option<&str>) -> bool {
-    let Some(tokens) = lex(code) else {
+    let Some((tokens, docs)) = lex_with_docs(code) else {
         return false;
     };
     let cwd = cwd.map(crate::check::normalize_path);
@@ -1003,14 +1013,20 @@ pub fn stays_local(code: &str, cwd: Option<&str>) -> bool {
             _ => true,
         }
     };
-    let check = |words: &[String]| -> bool {
-        if !words.iter().all(|word| named(word)) {
-            return false;
-        }
+    // The here-documents handed to each command, in order.
+    let mut docs = docs.iter();
+    let mut check = |words: &[String]| -> bool {
+        let bodies: Vec<&String> = words
+            .iter()
+            .filter(|word| *word == HERE_DOC)
+            .filter_map(|_| docs.next())
+            .collect();
         // Redirect targets, wherever they stand; the rest is the command.
-        let mut plain: Vec<&str> = Vec::new();
-        let mut iter = words.iter();
-        while let Some(word) = iter.next() {
+        let mut plain: Vec<usize> = Vec::new();
+        let mut index = 0;
+        while index < words.len() {
+            let word = &words[index];
+            index += 1;
             if word == HERE_DOC {
                 continue;
             }
@@ -1021,10 +1037,11 @@ pub fn stays_local(code: &str, cwd: Option<&str>) -> bool {
                     continue;
                 }
                 let target = if target.is_empty() {
-                    match iter.next() {
-                        Some(next) => next.as_str(),
-                        None => return false,
-                    }
+                    let Some(next) = words.get(index) else {
+                        return false;
+                    };
+                    index += 1;
+                    next.as_str()
                 } else {
                     target
                 };
@@ -1032,25 +1049,79 @@ pub fn stays_local(code: &str, cwd: Option<&str>) -> bool {
                     return false;
                 }
             } else if bare == "<" {
-                iter.next();
+                index += 1;
             } else if !bare.starts_with('<') {
-                plain.push(word.as_str());
+                plain.push(index - 1);
             }
         }
         // Keywords and assignments ahead of the program.
-        let mut rest: &[&str] = &plain;
-        while let Some(first) = rest.first() {
+        let mut rest: &[usize] = &plain;
+        while let Some(&first) = rest.first() {
+            let first = words[first].as_str();
             let assignment = first.split_once('=').is_some_and(|(name, _)| {
                 !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
             });
-            if KEYWORDS.contains(first) || assignment {
+            if KEYWORDS.contains(&first) || assignment {
                 rest = &rest[1..];
             } else {
                 break;
             }
         }
+        // A program run by its installed path (`"/Applications/Google Chrome.app/…/Google
+        // Chrome" --headless …`, `/usr/bin/sed -i …`) is that program, as its bare name is: the
+        // path names where it is installed, not a place it writes to (#313). It is judged by its
+        // name below.
+        let program = rest
+            .first()
+            .map(|&first| words[first].as_str())
+            .filter(|verb| system_program(verb));
+        let name_of = |verb: &'_ str| -> String {
+            match program {
+                Some(path) => path.rsplit('/').next().unwrap_or(path).to_owned(),
+                None => verb.to_owned(),
+            }
+        };
+        // The script of a `sed` step and the pattern of a `grep` one are text to match, not a
+        // place: `sed -n '/<script>/,/<\/script>/p' index.html` names no folder `/<script>` (#313).
+        // A sed script that may read or write a file of its own (`/x/w /Users/u/.zshrc`, `r
+        // /etc/passwd`) is checked as a path still.
+        let texts: Vec<usize> = match rest.split_first() {
+            Some((&verb, args)) => {
+                let name = name_of(&words[verb]);
+                let sed = matches!(name.as_str(), "sed" | "gsed");
+                if sed || matches!(name.as_str(), "grep" | "egrep" | "fgrep" | "rg") {
+                    let shown: Vec<&str> = args.iter().map(|&at| words[at].as_str()).collect();
+                    script_and_files(&shown)
+                        .0
+                        .into_iter()
+                        .map(|position| args[position])
+                        .filter(|&at| !(sed && sed_names_file(&words[at])))
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            }
+            None => Vec::new(),
+        };
+        if !words.iter().enumerate().all(|(at, word)| {
+            (program.is_some() && rest.first() == Some(&at)) || texts.contains(&at) || named(word)
+        }) {
+            return false;
+        }
+        if bodies.iter().any(|body| {
+            !reads_out_body(rest.first().map(|&first| words[first].as_str()))
+                && !body_stays_local(body, &values, cwd)
+        }) {
+            return false;
+        }
         let Some((&verb, args)) = rest.split_first() else {
             return true;
+        };
+        let verb = words[verb].as_str();
+        let args: Vec<&str> = args.iter().map(|&at| words[at].as_str()).collect();
+        let verb = match program {
+            Some(path) => path.rsplit('/').next().unwrap_or(path),
+            None => verb,
         };
         let operands: Vec<&str> = args
             .iter()
@@ -1077,13 +1148,16 @@ pub fn stays_local(code: &str, cwd: Option<&str>) -> bool {
                 operands.iter().all(|target| local(target))
             }
             "chmod" | "chown" => operands.iter().skip(1).all(|target| local(target)),
-            "sed" | "perl"
+            "sed" | "perl" | "gsed"
                 if args
                     .iter()
                     .any(|w| w.starts_with("-i") || w.starts_with("-pi")) =>
             {
-                operands.iter().skip(1).all(|file| local(file))
+                edited_files(&args).iter().all(|file| local(file))
             }
+            // A program held in a variable (`"$C" --headless …`) may be any program, `rm` too:
+            // what it is handed must be local, as a deletion's operands are.
+            _ if verb.starts_with('$') => operands.iter().all(|operand| local(operand)),
             _ => true,
         }
     };
@@ -1100,6 +1174,168 @@ pub fn stays_local(code: &str, cwd: Option<&str>) -> bool {
         }
     }
     check(&words)
+}
+
+/// Folders programs are installed in: a program run by a path under one is the program its name
+/// says, not a place the command reaches.
+const PROGRAM_FOLDERS: &[&str] = &[
+    "/Applications/",
+    "/System/Applications/",
+    "/usr/bin/",
+    "/usr/sbin/",
+    "/usr/local/bin/",
+    "/bin/",
+    "/sbin/",
+    "/opt/homebrew/bin/",
+    "/opt/local/bin/",
+    "/snap/bin/",
+];
+
+/// Whether `word` is a program's installed path (see [`PROGRAM_FOLDERS`]).
+fn system_program(word: &str) -> bool {
+    PROGRAM_FOLDERS
+        .iter()
+        .any(|folder| word.starts_with(folder))
+        && !word.split('/').any(|step| step == "..")
+        && !word.contains(['$', '`', '*', '?'])
+}
+
+/// The files a `sed -i` or `perl -pi` step edits in place, from its arguments: the script (the
+/// first operand, or each `-e`/`-f` argument) is no file, nor is the empty suffix BSD `sed -i ''`
+/// takes. `sed -i '' 's/(c.mt||0)\*(c.stops.length-1)/…/' index.html` read its script as a file,
+/// a glob reaching past the workspace (#313).
+fn edited_files<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    script_and_files(args)
+        .1
+        .into_iter()
+        .map(|position| args[position])
+        .collect()
+}
+
+/// Where in the arguments of a `sed`, `perl` or `grep` step its script text stands (the first
+/// operand, or each `-e` argument) and where its files do. A `-f` file holds the script: it is
+/// neither, and stays a path to check. The empty suffix of BSD `sed -i ''` is neither.
+fn script_and_files(args: &[&str]) -> (Vec<usize>, Vec<usize>) {
+    let mut scripts = Vec::new();
+    let mut files = Vec::new();
+    let mut script_given = false;
+    let mut options = true;
+    let mut at = 0;
+    while at < args.len() {
+        let arg = args[at];
+        at += 1;
+        if options && arg == "--" {
+            options = false;
+            continue;
+        }
+        if options && arg.starts_with('-') && arg.len() > 1 {
+            let (text, file) = if arg.starts_with("--") {
+                (matches!(arg, "--expression" | "--regexp"), arg == "--file")
+            } else {
+                let short = !arg.starts_with("-i");
+                (short && arg.ends_with('e'), short && arg.ends_with('f'))
+            };
+            if text && at < args.len() {
+                scripts.push(at);
+            }
+            if text || file {
+                at += 1;
+                script_given = true;
+            } else if arg == "-i" && args.get(at) == Some(&"") {
+                at += 1;
+            }
+            continue;
+        }
+        if arg.is_empty() {
+            continue;
+        }
+        if !script_given {
+            script_given = true;
+            scripts.push(at - 1);
+            continue;
+        }
+        files.push(at - 1);
+    }
+    (scripts, files)
+}
+
+/// Whether a sed script may name a file it reads or writes: a `r`, `R`, `w` or `W` (a command, or
+/// the `w` flag of `s///`) followed by a path. Read loosely: `s/new/old/` reads as one too, and is
+/// then only checked as a path, as before.
+fn sed_names_file(script: &str) -> bool {
+    let chars: Vec<char> = script.chars().collect();
+    chars.iter().enumerate().any(|(at, c)| {
+        matches!(c, 'r' | 'R' | 'w' | 'W')
+            && chars[at + 1..]
+                .iter()
+                .find(|next| !next.is_whitespace())
+                .is_some_and(|next| matches!(next, '/' | '~' | '$' | '.'))
+    })
+}
+
+/// Whether a here-document handed to `verb` is text it reads out or stores, not code it runs:
+/// what `cat`, `tee` and the other readers are given is checked where they write it.
+fn reads_out_body(verb: Option<&str>) -> bool {
+    verb.is_some_and(|verb| verb == "tee" || READERS.contains(&verb))
+}
+
+/// Folders past the workspace a program's code reaching for is no work of the workspace: home,
+/// the system's settings, other volumes.
+const OUTSIDE_FOLDERS: &[&str] = &[
+    "/Users", "/home", "/root", "/etc", "/var", "/private", "/Library", "/System", "/usr", "/opt",
+    "/bin", "/sbin", "/Volumes", "/mnt", "/srv", "/boot",
+];
+
+/// Whether the code of a here-document a program runs (`python3 - <<'EOF'`) names no place past
+/// the workspace and temporary directories: no home (`~/`, `$HOME`, `expanduser`), no path under
+/// [`OUTSIDE_FOLDERS`] that is not the workspace's own, no Windows path of another place. The
+/// shell never reads a body, so `python3 - <<'EOF'` writing `/Users/u/.zshrc` was read as staying
+/// in the workspace; its relative paths (`p='index.html'`) are the workspace's. A path built at
+/// run time is not seen: [`crate::provenance::code_reaches_out`] reads the body for that.
+fn body_stays_local(body: &str, values: &HashMap<String, Value>, cwd: Option<&str>) -> bool {
+    let lower = body.to_ascii_lowercase();
+    if [
+        "~/",
+        "~\\",
+        "$home",
+        "${home}",
+        "expanduser",
+        "homedir",
+        "path.home",
+        "userprofile",
+        "getpwuid",
+    ]
+    .iter()
+    .any(|mark| lower.contains(mark))
+    {
+        return false;
+    }
+    body.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\'' | '"' | '`' | '(' | ')' | ',' | ';' | '=' | '[' | ']' | '{' | '}' | '<' | '>'
+            )
+    })
+    .all(|token| {
+        let token = token.trim_end_matches([':', '.']);
+        let reaches = if token.starts_with('/') {
+            OUTSIDE_FOLDERS.iter().any(|folder| {
+                token
+                    .strip_prefix(folder)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+        } else {
+            // A Windows path (`C:/Users/…`); a word that starts with a backslash is an escape
+            // (`\n`), not a path.
+            !token.starts_with('\\') && crate::check::absolute_path(token)
+        };
+        !reaches
+            || matches!(
+                place(token, values, cwd),
+                Place::Temp | Place::Workspace | Place::Device
+            )
+    })
 }
 
 /// What every variable of `tokens` holds: the same kind of value at every assignment, or not

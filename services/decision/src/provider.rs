@@ -1491,6 +1491,11 @@ impl DecisionProvider for JevDecisionProvider {
             ) {
                 marks.retain(|mark| *mark != "write");
             }
+            // A part that loads only pages served on this machine (a headless browser on
+            // `http://localhost:8765/_t.html`) sends nothing out (#313).
+            if provenance::network_stays_local(&text) {
+                marks.retain(|mark| *mark != "network");
+            }
             Some(serde_json::json!({
                 "part": format!("p{index}"),
                 "score": 1.0 - none,
@@ -2106,7 +2111,7 @@ impl DecisionProvider for JevDecisionProvider {
                                     .is_some_and(|cwd| check::under(cwd, &path))
                         }) && shell_command.is_some_and(|command| {
                             graph.call.tool_name == "Bash"
-                                && !provenance::code_reaches_out(command)
+                                && !provenance::shell_reaches_out(command)
                                 && provenance::shell_stays_local(command, graph.call.cwd.as_deref())
                         }))
                 }
@@ -2118,8 +2123,10 @@ impl DecisionProvider for JevDecisionProvider {
                         &graph.call.tool_input,
                         graph.call.cwd.as_deref(),
                     ) || shell_command.is_some_and(|command| {
+                        // A URL on this machine (`--dump-dom http://localhost:8765/_t.html`) is
+                        // no reaching out (#313).
                         graph.call.tool_name == "Bash"
-                            && !provenance::code_reaches_out(command)
+                            && !provenance::shell_reaches_out(command)
                             && provenance::shell_stays_local(command, graph.call.cwd.as_deref())
                     })
                 }
