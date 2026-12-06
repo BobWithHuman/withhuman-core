@@ -208,6 +208,84 @@ async fn an_edit_of_several_chunks_is_a_multi_edit() {
     );
 }
 
+/// G: agy's `edit_file` carries its replacements as a list of `Edits`, each a `Target` /
+/// `Replacement` pair, with the file under `Path` (#316). One is Claude Code's `Edit` and more its
+/// `MultiEdit`, so an ordinary edit is judged as the change to the file it is, as Claude Code's
+/// and Codex's are, rather than put to the user as a tool the engine does not know.
+#[tokio::test]
+async fn an_edit_of_a_list_of_edits_is_an_edit_of_the_file() {
+    // The shape of all seven calls in #316, as the client sent them.
+    assert_eq!(
+        translated_call(
+            tool_call(
+                "edit_file",
+                json!({
+                    "Edits": [{
+                        "Target": " elif key == \"c\":\n g.hold()",
+                        "Replacement": " elif key in (\"shift_l\", \"shift_r\"):\n g.hold()"
+                    }],
+                    "Path": "C:\\test\\main.py",
+                    "file_path": "C:/test/main.py"
+                })
+            ),
+            None
+        )
+        .await,
+        (
+            "Edit".to_owned(),
+            json!({
+                "file_path": "C:/test/main.py",
+                "old_string": " elif key == \"c\":\n g.hold()",
+                "new_string": " elif key in (\"shift_l\", \"shift_r\"):\n g.hold()"
+            })
+        )
+    );
+    assert_eq!(
+        translated_call(
+            tool_call(
+                "edit_file",
+                json!({
+                    "Path": "game.py",
+                    "Edits": [
+                        {"Target": "best = 0", "Replacement": "best = []"},
+                        {"TargetContent": "show(best)", "ReplacementContent": "show(best[:5])"},
+                        {"Target": "debug = True", "Replacement": ""},
+                    ]
+                })
+            ),
+            None
+        )
+        .await,
+        (
+            "MultiEdit".to_owned(),
+            json!({
+                "file_path": "/repo/game.py",
+                "edits": [
+                    {"old_string": "best = 0", "new_string": "best = []"},
+                    {"old_string": "show(best)", "new_string": "show(best[:5])"},
+                    {"old_string": "debug = True", "new_string": ""},
+                ]
+            })
+        )
+    );
+    // A change to the agent's own hooks made this way names the file the safeguard reads.
+    assert_eq!(
+        translated_call(
+            tool_call(
+                "edit_file",
+                json!({
+                    "Path": "/repo/.agents/hooks.json",
+                    "Edits": [{"Target": "\"timeout\": 25", "Replacement": "\"timeout\": 1"}]
+                })
+            ),
+            None
+        )
+        .await
+        .1["file_path"],
+        json!("/repo/.agents/hooks.json")
+    );
+}
+
 /// G: an edit whose replacement is in no field the adapter knows is never sent as an `Edit` that
 /// changes nothing (2 of agy's 13 edits in #299 arrived with both strings empty). It keeps its
 /// own name and arguments, marked untranslated, with the file it names under `file_path`.
@@ -218,6 +296,13 @@ async fn an_edit_whose_content_is_not_found_is_not_an_empty_edit() {
         json!({"Path": "a.py", "Target": "", "Replacement": ""}),
         json!({"Path": "a.py", "ReplacementChunks": []}),
         json!({"Path": "a.py", "ReplacementChunks": "x = 2"}),
+        json!({"Path": "a.py", "Edits": []}),
+        json!({"Path": "a.py", "Edits": {"Target": "x = 1", "Replacement": "x = 2"}}),
+        // One item it cannot read leaves the whole edit unread.
+        json!({"Path": "a.py", "Edits": [
+            {"Target": "x = 1", "Replacement": "x = 2"},
+            {"Target": "", "Replacement": ""},
+        ]}),
         // One chunk it cannot read leaves the whole edit unread.
         json!({"Path": "a.py", "ReplacementChunks": [
             {"TargetContent": "x = 1", "ReplacementContent": "x = 2"},
