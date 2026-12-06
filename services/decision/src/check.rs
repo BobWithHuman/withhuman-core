@@ -2234,8 +2234,13 @@ pub fn under(path: &str, root: &str) -> bool {
     let root = normalize_path(root);
     let windows = root.as_bytes().get(1) == Some(&b':');
     let root = root.trim_end_matches(if windows { '\\' } else { '/' });
-    !root.is_empty()
-        && path.strip_prefix(root).is_some_and(|rest| {
+    let (path_cmp, root_cmp) = if windows {
+        (path.to_ascii_lowercase(), root.to_ascii_lowercase())
+    } else {
+        (path, root.to_owned())
+    };
+    !root_cmp.is_empty()
+        && path_cmp.strip_prefix(&root_cmp).is_some_and(|rest| {
             rest.is_empty() || rest.starts_with('/') || (windows && rest.starts_with('\\'))
         })
 }
