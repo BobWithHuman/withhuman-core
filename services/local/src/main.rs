@@ -30,6 +30,11 @@ const PG_VERSION: &str = "=16.16.0";
 const DATABASE: &str = "withhuman";
 /// How long a part may take to listen before the next one starts anyway.
 const READY_WAIT: Duration = Duration::from_secs(60);
+/// How long one look at a part's port may take. Windows answers a connection to a loopback port
+/// nothing listens on yet with silence, not a refusal, and that connection never completes, even
+/// once the port listens: without a bound, the first look, made before the part has bound its
+/// port, waits forever and the parts after it never start.
+const CONNECT_WAIT: Duration = Duration::from_millis(500);
 
 #[tokio::main]
 async fn main() {
@@ -200,7 +205,9 @@ async fn listening(
         if part.is_finished() {
             return Err(io::Error::other(format!("{name} did not start")));
         }
-        if tokio::net::TcpStream::connect(address).await.is_ok() {
+        if let Ok(Ok(_)) =
+            tokio::time::timeout(CONNECT_WAIT, tokio::net::TcpStream::connect(address)).await
+        {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -397,6 +404,27 @@ mod tests {
         let _ = stop.send(true);
         end_the_rest(&mut parts).await;
         assert!(parts.iter().all(|(_, part)| part.is_none()));
+    }
+
+    #[tokio::test]
+    async fn a_part_that_binds_its_port_late_is_found_listening() {
+        // A free port, nothing on it yet: the first look is made before the part binds, as the
+        // Decision's is while it connects to PostgreSQL. On Windows that look gets no answer.
+        let address = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|probe| probe.local_addr())
+            .expect("a free port");
+        let part: JoinHandle<io::Result<()>> = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let listener = tokio::net::TcpListener::bind(address).await?;
+            loop {
+                listener.accept().await?;
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), listening("Late", address, &part))
+            .await
+            .expect("found listening well before READY_WAIT")
+            .expect("listening");
+        part.abort();
     }
 
     #[test]
