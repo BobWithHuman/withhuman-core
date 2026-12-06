@@ -364,6 +364,12 @@ async fn the_option_denies_instead_of_holding() {
     assert!(response.reason.contains("신뢰하지 않는 출처"));
     assert!(response.reason.contains("차단"));
     assert!(!response.reason.contains("docs/setup.md"));
+    // Nor the session and call: the record is the viewer's.
+    assert!(
+        !response.reason.contains("세션") && !response.reason.contains("호출 10"),
+        "{}",
+        response.reason
+    );
     assert_eq!(
         graph.traces.lock().unwrap()[0].trace["source"]["effect"],
         "DENY"
