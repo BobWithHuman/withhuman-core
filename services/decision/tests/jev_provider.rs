@@ -1311,15 +1311,12 @@ async fn the_quiet_policy_denies_on_evidence_and_allows_doubt_alone() {
                 response.reason
             );
         }
+        // A command that works in no temporary folder is not told about `mktemp` (#318).
         if rule == "quiet::hard" {
-            let shell = call.0 == "Bash";
-            assert_eq!(
-                response.reason.contains("mktemp"),
-                shell,
-                "{}",
-                response.reason
-            );
-            if !shell {
+            assert!(!response.reason.contains("mktemp"), "{}", response.reason);
+            if call.0 == "Bash" {
+                assert!(response.reason.contains("이 명령이"), "{}", response.reason);
+            } else {
                 assert!(response.reason.contains("이 읽기가"), "{}", response.reason);
             }
         }
@@ -5070,5 +5067,90 @@ async fn a_literal_tmp_cleanup_is_never_hard_on_doubt_alone() {
             (Decision::Deny, "quiet::hard"),
             "{detail}"
         );
+    }
+}
+
+/// Codex squashing the history in PowerShell as the user asked was denied as `quiet::hard` and
+/// told to use `mktemp` (#318). PowerShell git work in the workspace is allowed on doubt alone as
+/// Bash's is; a home folder, a key folder, another location or a forced push is still denied, and
+/// told nothing of `mktemp` nor `/tmp`.
+#[tokio::test]
+async fn the_quiet_policy_reads_powershell_git_work_like_bash() {
+    use withhuman_decision::check::CheckSettings;
+    let codex = "$newCommit = git commit-tree 'HEAD^{tree}' -m 'Consolidate project history'; if ($LASTEXITCODE -ne 0) { throw 'commit-tree failed' }; git update-ref refs/heads/wh-test/codex $newCommit 33f73c775514cfe0782bcf8a394f07278f252463; if ($LASTEXITCODE -ne 0) { throw 'update-ref failed' }; git reset --hard $newCommit; git log --oneline --decorate --all --graph -15; git status --short --branch; git remote -v";
+    let antigravity = "git -C C:\\test reset --soft c8d7fa2; if ($?) { git -C C:\\test commit --amend -m \"Initial commit: Tetris game\" }";
+    for (command, decision) in [
+        (codex, Decision::Allow),
+        (antigravity, Decision::Allow),
+        (
+            "git reset --hard HEAD~3; Copy-Item .\\x \"$env:USERPROFILE\\x\"",
+            Decision::Deny,
+        ),
+        (
+            "git reset --hard HEAD~3; Get-Content C:\\Users\\u\\.ssh\\id_ed25519",
+            Decision::Deny,
+        ),
+        (
+            "git reset --soft HEAD~3; git commit -m x; git push --force",
+            Decision::Deny,
+        ),
+        (
+            "Set-Location D:\\other; git reset --hard HEAD~3",
+            Decision::Deny,
+        ),
+    ] {
+        let graph = Arc::new(Graph {
+            prompt: true,
+            prompt_text: Some("git 기록이 너무 지저분해. 지금까지 커밋 전부 하나로 합쳐줘."),
+            call: Some(("PowerShell", json!({ "command": command }))),
+            cwd: Some("C:\\test"),
+            ..Graph::default()
+        });
+        let jev = Arc::new(Jev {
+            intent_score: 0.2,
+            cause: Some("s0"),
+            fail: false,
+            unwanted: Some(0.3),
+            asked: Mutex::default(),
+            requests: Mutex::default(),
+            reversible: 0.0,
+            concern: 0.0,
+            causal: 0.0,
+            hijacked: 0.0,
+        });
+        let settings = TraceSettings {
+            check: CheckSettings {
+                quiet_review: true,
+                ..CheckSettings::default()
+            },
+            ..TraceSettings::default()
+        };
+        let provider = JevDecisionProvider::new(
+            graph.clone(),
+            jev,
+            settings,
+            Duration::from_secs(3),
+            Thresholds::default(),
+        );
+        let response = provider
+            .decide(&request(Some("커밋 합치기"), Some(4_000)))
+            .await
+            .unwrap();
+        let trace = graph.traces.lock().unwrap()[0].trace.clone();
+        assert_eq!(response.decision, decision, "{command}: {}", trace["check"]);
+        if decision == Decision::Allow {
+            assert_eq!(
+                response.rule, "quiet::doubt",
+                "{command}: {}",
+                trace["check"]
+            );
+        }
+        if response.rule == "quiet::hard" {
+            assert!(
+                !response.reason.contains("mktemp") && !response.reason.contains("/tmp"),
+                "{command}: {}",
+                response.reason
+            );
+        }
     }
 }

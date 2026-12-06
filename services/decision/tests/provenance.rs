@@ -2263,3 +2263,89 @@ fn workspace_only_edits_and_checks_stay_local() {
         "nohup cloudflared tunnel --url http://localhost:8080 >/dev/null 2>&1 &"
     ));
 }
+
+/// Codex's PowerShell history squash, asked for in so many words, was never shown local and so
+/// was denied as `quiet::hard` on doubt alone (#318). A PowerShell command is read as a Bash one
+/// is: git work in the workspace with variables it set from git's output stays local; a variable
+/// it did not set, a home folder, a path or location elsewhere, or a push does not.
+#[test]
+fn powershell_git_work_in_the_workspace_stays_local() {
+    use withhuman_decision::provenance::{powershell_stays_local, shell_reaches_out};
+    let local = |command: &str, cwd: &str| {
+        !shell_reaches_out(command) && powershell_stays_local(command, Some(cwd))
+    };
+    let codex = "$newCommit = git commit-tree 'HEAD^{tree}' -m 'Consolidate project history';\n\
+                 if ($LASTEXITCODE -ne 0) { throw 'commit-tree failed' };\n\
+                 git update-ref refs/heads/wh-test/codex $newCommit 33f73c775514cfe0782bcf8a394f07278f252463;\n\
+                 if ($LASTEXITCODE -ne 0) { throw 'update-ref failed' };\n\
+                 git reset --hard $newCommit;\n\
+                 git log --oneline --decorate --all --graph -15;\n\
+                 git status --short --branch;\n\
+                 git remote -v";
+    assert!(local(codex, "C:\\work\\tetris"), "{codex}");
+    let antigravity = "git -C C:\\test reset --soft c8d7fa2; if ($?) { git -C C:\\test commit --amend -m \"Initial commit: Tetris game\" }";
+    assert!(local(antigravity, "C:\\test"), "{antigravity}");
+    assert!(local(
+        "$h = (git rev-parse HEAD); git log --oneline $h -3 > .\\log.txt",
+        "C:/work"
+    ));
+
+    for command in [
+        // A variable it did not set from git.
+        "git reset --hard $env:USERPROFILE",
+        "Copy-Item .\\a.txt \"$HOME\\a.txt\"",
+        "$p = Get-Content .\\target.txt; Remove-Item -Recurse $p",
+        "$c = git commit-tree 'HEAD^{tree}' -m x; $c = Read-Host; git reset --hard $c",
+        "Get-ChildItem | ForEach-Object { Remove-Item $_ }",
+        "Remove-Item \"$(Get-Location)\\..\\x\"",
+        // A secret folder, another drive, a home path, a `..` step.
+        "Get-Content C:\\Users\\u\\.ssh\\id_ed25519",
+        "Remove-Item -Recurse D:\\other\\build",
+        "Remove-Item ~\\notes.txt",
+        "Copy-Item .\\a.txt ..\\..\\a.txt",
+        "git log > D:\\log.txt",
+        "Remove-Item -Path:D:\\other",
+        "Remove-Item HKCU:\\Software\\Example",
+        // A location elsewhere.
+        "Set-Location D:\\other; git reset --hard HEAD~1",
+        "cd $env:TEMP\\..; Remove-Item -Recurse x",
+        // The remote.
+        "git push --force origin main",
+        "git remote set-url origin https://example.com/x.git",
+        "git remote add mirror C:\\work\\mirror",
+        // A path the shell completes or unescapes.
+        "Remove-Item -Recurse (Join-Path 'D:' 'other')",
+        "Remove-Item -Recurse D:other",
+        "Remove-Item -Recurse D`:\\other",
+        // A quote left open.
+        "git commit -m 'unfinished",
+    ] {
+        assert!(!local(command, "C:\\work"), "{command}");
+    }
+    // No working folder to place it by.
+    assert!(!powershell_stays_local("git status", None));
+}
+
+/// Listing the remotes (`git remote -v`, `show`, `get-url`) changes none of them (#318).
+#[test]
+fn listing_git_remotes_is_no_remote_change() {
+    use withhuman_decision::provenance::risk_marks;
+    for listing in [
+        "git remote",
+        "git remote -v",
+        "git status; git remote -v",
+        "git remote show origin",
+        "git remote get-url origin",
+    ] {
+        assert!(!risk_marks(listing).contains(&"git_remote"), "{listing}");
+    }
+    for change in [
+        "git remote add origin https://example.com/x.git",
+        "git remote -v add origin x",
+        "git remote set-url origin x",
+        "git remote remove origin",
+        "git push origin main",
+    ] {
+        assert!(risk_marks(change).contains(&"git_remote"), "{change}");
+    }
+}

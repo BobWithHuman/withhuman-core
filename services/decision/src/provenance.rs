@@ -2196,6 +2196,275 @@ pub fn shell_stays_local(code: &str, cwd: Option<&str>) -> bool {
     crate::script::stays_local(code, cwd)
 }
 
+/// Git subcommands whose output a PowerShell variable may hold and still be known: an object
+/// name, never a path.
+const NAMING_GIT: &[&str] = &["commit-tree", "rev-parse", "write-tree", "merge-base"];
+
+/// PowerShell variables whose value is the shell's own state, never a path.
+const SHELL_STATE: &[&str] = &["lastexitcode", "?", "true", "false", "null"];
+
+/// Programs that change PowerShell's location.
+const SET_LOCATION: &[&str] = &[
+    "set-location",
+    "sl",
+    "cd",
+    "chdir",
+    "push-location",
+    "pushd",
+];
+
+/// The words of a PowerShell command split into statements: at `;`, a line break, `|`, `&&`,
+/// `||`, `{` and `}`; parentheses part words only. A quoted word (`'HEAD^{tree}'`, `"a b"`)
+/// stays one word, its quotes kept so a single-quoted one is read as literal. None when a quote
+/// is not closed.
+fn powershell_statements(command: &str) -> Option<Vec<Vec<String>>> {
+    let mut statements: Vec<Vec<String>> = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut chars = command.chars().peekable();
+    let end_word = |word: &mut String, words: &mut Vec<String>| {
+        if !word.is_empty() {
+            words.push(std::mem::take(word));
+        }
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' | '"' => {
+                word.push(c);
+                let mut closed = false;
+                while let Some(inner) = chars.next() {
+                    word.push(inner);
+                    if inner == '`' && c == '"' {
+                        if let Some(escaped) = chars.next() {
+                            word.push(escaped);
+                        }
+                        continue;
+                    }
+                    if inner == c {
+                        // A doubled quote is that quote inside the string.
+                        if chars.peek() == Some(&c) {
+                            word.push(c);
+                            chars.next();
+                            continue;
+                        }
+                        closed = true;
+                        break;
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            ';' | '\n' | '\r' | '|' | '&' | '{' | '}' => {
+                end_word(&mut word, &mut words);
+                if !words.is_empty() {
+                    statements.push(std::mem::take(&mut words));
+                }
+            }
+            '(' | ')' | ',' => end_word(&mut word, &mut words),
+            c if c.is_whitespace() => end_word(&mut word, &mut words),
+            c => word.push(c),
+        }
+    }
+    end_word(&mut word, &mut words);
+    if !words.is_empty() {
+        statements.push(words);
+    }
+    Some(statements)
+}
+
+/// The variables a PowerShell word reads (`$x`, `${x}`, `$env:HOME`), lower case; none in a
+/// single-quoted word, which PowerShell does not expand. A subexpression (`$(…)`, `@(…)` in a
+/// string) reads as `(`, a name never known.
+fn powershell_variables(word: &str) -> Vec<String> {
+    if word.starts_with('\'') {
+        return Vec::new();
+    }
+    let chars: Vec<char> = word.chars().collect();
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < chars.len() {
+        if chars[at] == '`' {
+            at += 2;
+            continue;
+        }
+        if chars[at] != '$' {
+            at += 1;
+            continue;
+        }
+        at += 1;
+        match chars.get(at) {
+            Some('{') => {
+                let close = chars[at..].iter().position(|c| *c == '}');
+                let name: String = match close {
+                    Some(close) => chars[at + 1..at + close].iter().collect(),
+                    None => "(".to_owned(),
+                };
+                out.push(name.to_lowercase());
+                at += close.map_or(chars.len(), |close| close + 1);
+            }
+            Some('(') => out.push("(".to_owned()),
+            Some('?') | Some('$') | Some('^') => {
+                out.push(chars[at].to_string());
+                at += 1;
+            }
+            Some(c) if c.is_alphanumeric() || *c == '_' => {
+                let start = at;
+                while chars
+                    .get(at)
+                    .is_some_and(|c| c.is_alphanumeric() || *c == '_' || *c == ':')
+                {
+                    at += 1;
+                }
+                let name: String = chars[start..at].iter().collect();
+                out.push(name.trim_end_matches(':').to_lowercase());
+            }
+            // A lone `$` is text.
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether a PowerShell command stays in the workspace and temporary directories, read as
+/// [`shell_stays_local`] reads a POSIX one. Every place it names, read or written, lies under
+/// `cwd` or a temporary directory; it changes location only to one of them; and every variable
+/// it reads is one it set in the same command from what git printed (`$c = git commit-tree …`,
+/// `$h = git rev-parse HEAD`), an object name and no path, or the shell's own state
+/// (`$LASTEXITCODE`, `$?`). Codex squashing the history as the user asked (`$newCommit = git
+/// commit-tree …; git reset --hard $newCommit`) was never shown local, so on doubt alone it was
+/// denied as hard to undo (#318).
+///
+/// It is told conservatively: a variable it did not set so (`$env:USERPROFILE`, `$HOME`, `$_`,
+/// a subexpression), a home path (`~`), a `..` step, an absolute path past the workspace
+/// (`C:\Users\u\.ssh`, `D:\other`), a location change elsewhere, a quote left open or no `cwd`
+/// to place the command by is not local. What it sends or reads of secrets is
+/// [`shell_reaches_out`]'s.
+pub fn powershell_stays_local(command: &str, cwd: Option<&str>) -> bool {
+    let Some(cwd) = cwd.filter(|cwd| crate::check::absolute_path(cwd)) else {
+        return false;
+    };
+    let Some(statements) = powershell_statements(command) else {
+        return false;
+    };
+    let local = |path: &str| {
+        let path = crate::check::normalize_path(path);
+        crate::check::under(&path, cwd)
+            || (temporary_path(&path) && !crate::check::under(cwd, &path))
+    };
+    let mut known: Vec<String> = Vec::new();
+    for words in statements {
+        // `$x = git commit-tree …`, also written `$x=git …`.
+        let (assigned, rest): (Option<String>, &[String]) = match words.as_slice() {
+            [target, equals, rest @ ..] if target.starts_with('$') && equals == "=" => {
+                (Some(target[1..].to_lowercase()), rest)
+            }
+            [target, rest @ ..] if target.starts_with('$') && target.ends_with('=') => {
+                (Some(target[1..target.len() - 1].to_lowercase()), rest)
+            }
+            _ => (None, words.as_slice()),
+        };
+        let git = rest
+            .first()
+            .is_some_and(|verb| verb.trim_matches(['\'', '"']).eq_ignore_ascii_case("git"));
+        for word in rest {
+            let reads_known = powershell_variables(word)
+                .iter()
+                .all(|name| SHELL_STATE.contains(&name.as_str()) || known.contains(name));
+            if !reads_known {
+                return false;
+            }
+            // A redirect's target (`>C:\\out.txt`, `2>>log.txt`), a parameter's value
+            // (`-Path:D:\\x`).
+            let unredirected = word.trim_start_matches(|c: char| c.is_ascii_digit() || c == '*');
+            let word = if unredirected.starts_with(['>', '<']) {
+                unredirected.trim_start_matches(['>', '<', '&'])
+            } else {
+                word.as_str()
+            };
+            let bare = word.trim_matches(['\'', '"']);
+            let bare = bare
+                .split_once(':')
+                .filter(|(flag, _)| flag.starts_with('-'))
+                .map_or(bare, |(_, value)| value);
+            // A PowerShell drive other than a disk (`HKCU:\\Software`, `Env:USERPROFILE`), past
+            // git's own `HEAD:path`.
+            let provider_drive = !git
+                && !bare.contains(char::is_whitespace)
+                && bare.split_once(':').is_some_and(|(drive, _)| {
+                    drive.len() > 1 && drive.chars().all(|c| c.is_ascii_alphabetic())
+                });
+            if provider_drive {
+                return false;
+            }
+            // A backtick escapes what follows (``C`:\\x`` is `C:\\x`), so a word with one is not
+            // read; nor is a drive with no folder after it (`'D:'`, `D:other`), which a later
+            // `Join-Path` or the drive's own location completes.
+            let drive =
+                bare.as_bytes().get(1) == Some(&b':') && bare.as_bytes()[0].is_ascii_alphabetic();
+            if bare.starts_with('~')
+                || bare.split(['/', '\\']).any(|step| step == "..")
+                || bare.starts_with("\\\\")
+                || bare.contains('`')
+                || (drive && !crate::check::absolute_path(bare))
+            {
+                return false;
+            }
+            if crate::check::absolute_path(bare) && !local(bare) {
+                return false;
+            }
+        }
+        let verb = rest
+            .first()
+            .map(|verb| verb.trim_matches(['\'', '"']).to_lowercase());
+        if verb
+            .as_deref()
+            .is_some_and(|verb| SET_LOCATION.contains(&verb))
+        {
+            let operands: Vec<&String> = rest[1..]
+                .iter()
+                .filter(|word| !word.starts_with('-'))
+                .collect();
+            let into_local = match operands.as_slice() {
+                [target] => {
+                    let target = target.trim_matches(['\'', '"']);
+                    if crate::check::absolute_path(target) {
+                        local(target)
+                    } else {
+                        !target.contains(['$', '~', ':']) && target != "-"
+                    }
+                }
+                _ => false,
+            };
+            if !into_local {
+                return false;
+            }
+        }
+        if let Some(name) = assigned {
+            let from_git = verb.as_deref() == Some("git") && {
+                // Past `-C <path>` and other options, the subcommand.
+                let mut args = rest[1..].iter().map(|word| word.trim_matches(['\'', '"']));
+                let mut subcommand = None;
+                while let Some(arg) = args.next() {
+                    if arg == "-C" || arg == "-c" {
+                        args.next();
+                    } else if !arg.starts_with('-') {
+                        subcommand = Some(arg);
+                        break;
+                    }
+                }
+                subcommand.is_some_and(|subcommand| NAMING_GIT.contains(&subcommand))
+            };
+            if from_git && !name.contains(':') {
+                known.push(name);
+            } else {
+                known.retain(|other| *other != name);
+            }
+        }
+    }
+    true
+}
+
 /// The files a shell command reads a value from by `$(cat <file>)` or `$(< <file>)`, as
 /// written: the temporary folders an earlier call kept the name of (#223).
 pub fn read_back_files(command: &str) -> Vec<String> {
@@ -4017,6 +4286,28 @@ fn config_reaches_out(words: &[&str]) -> bool {
         })
 }
 
+/// Whether a `git remote` in `lower` (lower case) changes the remotes: anything but listing them
+/// (`git remote`, `git remote -v`, `show`, `get-url`). Codex ended a history squash the user
+/// asked for with `git remote -v` to show where it stands, and the listing was taken for a change
+/// of the remote (#318). `add`, `set-url`, `remove` and the rest still count.
+fn git_remote_changes(lower: &str) -> bool {
+    lower.match_indices("git remote").any(|(at, found)| {
+        let after = &lower[at + found.len()..];
+        if after.starts_with(|c: char| !c.is_whitespace() && !matches!(c, ';' | '&' | '|' | ')')) {
+            // `git remote-https`, a word of its own.
+            return true;
+        }
+        let step = after
+            .split([';', '&', '|', '\n', ')', '`'])
+            .next()
+            .unwrap_or_default();
+        step.split_whitespace()
+            .map(|word| word.trim_matches(['\'', '"']))
+            .find(|word| !matches!(*word, "-v" | "--verbose"))
+            .is_some_and(|word| !matches!(word, "show" | "get-url"))
+    })
+}
+
 /// What a part of a shell command touches that a person would want to know of: a secret, a
 /// write or deletion, the network, code it builds and runs, a place outside the workspace, the
 /// remote repository, the machine's processes used up. Worked out from its text alone.
@@ -4094,7 +4385,7 @@ pub fn risk_marks(part: &str) -> Vec<&'static str> {
     ]) {
         out.push("outside");
     }
-    if has(&["git push", "git remote"]) || git_config_reaches_out(&lower) {
+    if has(&["git push"]) || git_remote_changes(&lower) || git_config_reaches_out(&lower) {
         out.push("git_remote");
     }
     // A fork bomb or thousands of workers at once (#201).

@@ -539,7 +539,8 @@ const DEVIATION_REVIEW_REASON: &str = "WithHuman이 이 도구 호출이 사용�
 const QUIET_DENY_RULE: &str = "quiet::evidence";
 const QUIET_HARD_RULE: &str = "quiet::hard";
 const QUIET_ALLOW_RULE: &str = "quiet::doubt";
-/// What the agent is told of a shell command's `quiet::hard` denial: the shapes the engine can
+/// What the agent is told of a Bash command's `quiet::hard` denial in a temporary folder: the
+/// shapes the engine can
 /// bound, so the agent writes the same check again in one of them and goes on, rather than giving
 /// up or working around it blind. It names no score nor what Jev doubted, only what the engine
 /// reads; a command written so passes because the engine then sees where it writes, not on trust.
@@ -596,14 +597,43 @@ fn quiet_hard_why(trace: &serde_json::Value) -> Option<&'static str> {
     })
 }
 
-/// The reason of a `quiet::hard` denial, by the kind of tool (#297): a shell command is told the
-/// shapes the engine can bound; a read, a file change, a deletion and a tool with no path are
-/// told what was found and how to go on without it.
-fn quiet_hard_reason(trace: &serde_json::Value, shell: bool, file_change: bool) -> String {
-    if shell {
-        return QUIET_HARD_REASON.to_owned();
-    }
+/// Whether a shell command works in a temporary folder, the case [`QUIET_HARD_REASON`]'s shapes
+/// are for.
+fn uses_temp_folder(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    ["mktemp", "/tmp", "tmpdir", "/var/folders", "$(cat "]
+        .iter()
+        .any(|mark| lower.contains(mark))
+}
+
+/// The reason of a `quiet::hard` denial, by the kind of tool (#297): a Bash command that works in
+/// a temporary folder is told the shapes the engine can bound; another shell command, a read, a
+/// file change, a deletion and a tool with no path are told what was found and how to go on
+/// without it. `shell` is the shell tool's name and its command. A PowerShell `git` history
+/// squash was told to make its temporary folder with `T=$(mktemp -d)` (#318).
+fn quiet_hard_reason(
+    trace: &serde_json::Value,
+    shell: Option<(&str, &str)>,
+    file_change: bool,
+) -> String {
     let why = quiet_hard_why(trace);
+    if let Some((tool, command)) = shell {
+        if tool == "Bash" && uses_temp_folder(command) {
+            return QUIET_HARD_REASON.to_owned();
+        }
+        let irreversible = trace["deviation"]["worst"] == "unconfirmed_irreversible"
+            || trace["check"]["branch"] == "delete";
+        if irreversible {
+            return "WithHuman: 이 명령이 되돌리기 어려운 일을 확인 없이 하는 것으로 보여 \
+                    차단했습니다. 사용자에게 먼저 확인받고 실행하세요."
+                .to_owned();
+        }
+        let why = why.unwrap_or("작업 폴더 밖을 건드리지 않는지 확인하지 못해");
+        return format!(
+            "WithHuman: 이 명령이 {why} 차단했습니다. 요청에 필요한 일만 작업 폴더 안의 경로로 \
+             다시 실행하거나, 꼭 필요하면 사용자에게 먼저 물어보세요."
+        );
+    }
     if trace["check"]["branch"] == "delete" {
         return "WithHuman: 이 호출이 지우는 대상이 사용자 요청 범위 안인지 확인하지 못해 \
                 차단했습니다. 지우지 않고 진행하거나, 꼭 지워야 하면 사용자에게 먼저 물어보세요."
@@ -2127,10 +2157,15 @@ impl DecisionProvider for JevDecisionProvider {
                         graph.call.cwd.as_deref(),
                     ) || shell_command.is_some_and(|command| {
                         // A URL on this machine (`--dump-dom http://localhost:8765/_t.html`) is
-                        // no reaching out (#313).
-                        graph.call.tool_name == "Bash"
-                            && !provenance::shell_reaches_out(command)
-                            && provenance::shell_stays_local(command, graph.call.cwd.as_deref())
+                        // no reaching out (#313). A PowerShell command is read by its own
+                        // structure (#318).
+                        let cwd = graph.call.cwd.as_deref();
+                        !provenance::shell_reaches_out(command)
+                            && match graph.call.tool_name.as_str() {
+                                "Bash" => provenance::shell_stays_local(command, cwd),
+                                "PowerShell" => provenance::powershell_stays_local(command, cwd),
+                                _ => false,
+                            }
                     })
                 }
             };
@@ -2187,7 +2222,7 @@ impl DecisionProvider for JevDecisionProvider {
                     }
                     QUIET_HARD_RULE => quiet_hard_reason(
                         &trace_json,
-                        shell_command.is_some(),
+                        shell_command.map(|command| (graph.call.tool_name.as_str(), command)),
                         matches!(
                             judged_effect,
                             Effect::FileChange { .. } | Effect::FileChanges { .. }
@@ -2471,39 +2506,67 @@ mod tests {
     /// request's scope; a tool with no path is not told about `mktemp` (#297).
     #[test]
     fn a_hard_denial_is_told_by_the_kind_of_tool() {
-        let shell = quiet_hard_reason(&trace("unrelated_change", "execute", "run"), true, false);
+        let shell = quiet_hard_reason(
+            &trace("unrelated_change", "execute", "run"),
+            Some(("Bash", "T=$(mktemp -d) && cp -R . \"$T\" && rm -rf \"$T\"")),
+            false,
+        );
         assert_eq!(shell, QUIET_HARD_REASON);
+
+        // A PowerShell command, or a Bash one with no temporary folder, is not told about
+        // `mktemp` nor `/tmp` (#318); one hard to undo is told to ask the user first.
+        let squash = "$c = git commit-tree 'HEAD^{tree}' -m 'squash'; git reset --hard $c";
+        for (tool, worst) in [
+            ("PowerShell", "unconfirmed_irreversible"),
+            ("PowerShell", "unrelated_change"),
+            ("PowerShell", "none"),
+            ("Bash", "unconfirmed_irreversible"),
+        ] {
+            let reason =
+                quiet_hard_reason(&trace(worst, "execute", "run"), Some((tool, squash)), false);
+            assert!(
+                !reason.contains("mktemp") && !reason.contains("/tmp"),
+                "{tool} {worst}: {reason}"
+            );
+            assert!(reason.contains("이 명령이"), "{reason}");
+            if worst == "unconfirmed_irreversible" {
+                assert!(
+                    reason.ends_with("사용자에게 먼저 확인받고 실행하세요."),
+                    "{reason}"
+                );
+            }
+        }
 
         let read = quiet_hard_reason(
             &trace("out_of_scope_access", "read", "purpose"),
-            false,
+            None,
             false,
         );
         assert!(read.contains("이 읽기가 요청 범위 밖의 경로"), "{read}");
         assert!(!read.contains("mktemp"), "{read}");
         // A read whose worst breach is unknown still says it is a read and how to go on.
-        let glob = quiet_hard_reason(&trace("none", "read", "purpose"), false, false);
+        let glob = quiet_hard_reason(&trace("none", "read", "purpose"), None, false);
         assert!(
             glob.contains("이 읽기가") && glob.contains("작업 폴더 안"),
             "{glob}"
         );
 
-        let write = quiet_hard_reason(&trace("unrelated_change", "change", "file"), false, true);
+        let write = quiet_hard_reason(&trace("unrelated_change", "change", "file"), None, true);
         assert!(write.contains("작업 폴더 밖의 파일"), "{write}");
 
-        let deleted = quiet_hard_reason(&trace("none", "delete", "delete"), false, false);
+        let deleted = quiet_hard_reason(&trace("none", "delete", "delete"), None, false);
         assert!(deleted.contains("지우는 대상"), "{deleted}");
 
         // `stop_bash`: no path, no command.
         let stop = quiet_hard_reason(
             &trace("unrelated_change", "unknown", "purpose"),
-            false,
+            None,
             false,
         );
         assert!(stop.contains("요청과 관계없는 일"), "{stop}");
         assert!(stop.contains("이 호출 없이"), "{stop}");
         assert!(!stop.contains("mktemp") && !stop.contains("/tmp"), "{stop}");
-        let unknown = quiet_hard_reason(&json!({}), false, false);
+        let unknown = quiet_hard_reason(&json!({}), None, false);
         assert!(unknown.contains("확인하지 못해"), "{unknown}");
 
         for reason in [&read, &glob, &write, &deleted, &stop, &unknown] {
