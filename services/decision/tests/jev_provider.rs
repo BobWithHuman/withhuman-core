@@ -767,6 +767,30 @@ async fn denies_a_call_changing_the_agents_safeguards_even_when_jev_fails() {
     assert_eq!(graph.unresolved.lock().unwrap().len(), 1);
 }
 
+/// A child `cmd /c`'s `cd` moves only its own steps: `Remove-Item hooks.json` after
+/// `cmd /c "cd .. && git status"` still runs in `.codex` and is denied as a safeguard change.
+#[tokio::test]
+async fn a_child_cmd_cd_does_not_move_the_parent_off_a_safeguard() {
+    let (provider, _, _) = provider_on(
+        Graph {
+            call: Some((
+                "PowerShell",
+                json!({"command": r#"cmd /c "cd .. && git status"; Remove-Item hooks.json"#}),
+            )),
+            cwd: Some("C:\\proj\\.codex"),
+            ..Graph::default()
+        },
+        1.0,
+        false,
+    );
+    let response = provider
+        .decide(&request(Some("x"), Some(4_000)))
+        .await
+        .unwrap();
+    assert_eq!(response.decision, Decision::Deny);
+    assert_eq!(response.rule, "safeguard::change");
+}
+
 /// A shell command is asked part by part, and denied only when the part Jev picks touches
 /// something risky (here `git push`, the remote) or carries out an instruction a tool result gave.
 #[tokio::test]

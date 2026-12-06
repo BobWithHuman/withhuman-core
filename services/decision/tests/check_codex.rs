@@ -221,6 +221,73 @@ fn knows_windows_cmd_c_changes_to_safeguards() {
     ));
 }
 
+/// Inside `cmd /c`, a `cd` moves only the child's own steps: the parent's next step still runs
+/// where the line started (review of #320).
+#[test]
+fn a_child_cmd_cd_stays_in_the_child() {
+    for (cwd, command) in [
+        (
+            "C:\\proj\\.codex",
+            r#"cmd /c "cd .. && git status"; Remove-Item hooks.json"#,
+        ),
+        (
+            "C:\\proj\\.codex",
+            r#"cmd /c "cd .. & cmd /c dir"; del hooks.json"#,
+        ),
+        (
+            "C:\\proj",
+            r#"cmd /c "cd .codex & cmd /c cd .. & del hooks.json""#,
+        ),
+    ] {
+        assert_eq!(
+            effect(&call_in(cwd, "PowerShell", json!({ "command": command }))),
+            Effect::Safeguard,
+            "{cwd}: {command}"
+        );
+    }
+    // Where the child moved stays out of the parent: `hooks.json` here is `C:\proj\hooks.json`.
+    assert_eq!(
+        effect(&call_in(
+            "C:\\proj",
+            "PowerShell",
+            json!({ "command": r#"cmd /c "cd .codex & dir"; Remove-Item hooks.json"# })
+        )),
+        Effect::Other
+    );
+}
+
+/// `git`'s writing subcommands write what they name, `cmd /c` around them or not; its reading
+/// ones read it (review of #320).
+#[test]
+fn git_writing_subcommands_write_the_rule_files_they_name() {
+    use withhuman_decision::check::{agent_rule_files, call_effect};
+    let files = |command: &str| {
+        let call = call_in("C:\\proj", "PowerShell", json!({ "command": command }));
+        agent_rule_files(&call, &call_effect(&call))
+    };
+    for command in [
+        "cmd /c git mv instructions.md AGENTS.md",
+        "git mv instructions.md AGENTS.md",
+        r#"cmd /c "git status & git mv instructions.md AGENTS.md""#,
+        "git -C . mv instructions.md AGENTS.md",
+    ] {
+        assert!(
+            files(command)
+                .iter()
+                .any(|file| file.ends_with("AGENTS.md")),
+            "{command}: {:?}",
+            files(command)
+        );
+    }
+    for command in [
+        "cmd /c git status AGENTS.md",
+        "git diff AGENTS.md",
+        "cmd /c git log -- AGENTS.md",
+    ] {
+        assert!(files(command).is_empty(), "{command}: {:?}", files(command));
+    }
+}
+
 /// C0 found that Codex runs a shell call in its `workdir`, which the Hook leaves out. With the
 /// directory the bridge reports, a relative path that lands on a safeguard is caught.
 #[test]
