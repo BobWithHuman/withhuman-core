@@ -2191,10 +2191,20 @@ fn workspace_only_edits_and_checks_stay_local() {
         network_stays_local, shell_reaches_out, shell_stays_local,
     };
     let cwd = Some("/Users/u/test261025/dongtan-guide");
-    for code in [SLIDER_CHECK, SPIN_EDIT, SED_IN_PLACE] {
+    for code in [
+        SLIDER_CHECK,
+        SPIN_EDIT,
+        SED_IN_PLACE,
+        "sed -i -e's/debug=false/debug=true/' config.ini",
+        "sed -i -e 's/debug=false/debug=true/' config.ini",
+        "sed -ne '/<script>/,/<\\/script>/p' index.html > _t.js",
+    ] {
         assert!(shell_stays_local(code, cwd), "{code}");
         assert!(!shell_reaches_out(code), "{code}");
     }
+    assert!(!shell_reaches_out(
+        "\"$C\" --dump-dom \"http://127.0.0.1:8765/_t.html\" \"http://[::1]:8765/\""
+    ));
     assert!(network_stays_local(
         r#""$C" --headless=new --dump-dom "http://localhost:8765/_t.html" 2>/dev/null"#
     ));
@@ -2222,6 +2232,10 @@ fn workspace_only_edits_and_checks_stay_local() {
         // A sed script that writes or reads a file of its own past the workspace.
         "sed -n '/x/w /Users/u/.zshrc' index.html",
         "sed '/x/r /etc/passwd' index.html > _t.html",
+        // A script joined to its `-e` (review of #314).
+        "sed -i -e's/debug=false/debug=true/' /opt/app/config.ini",
+        "sed -i '' -es/a/b/ /Users/u/.zshrc",
+        "sed -i --expression=s/a/b/ /etc/hosts",
     ] {
         assert!(!shell_stays_local(code, cwd), "{code}");
     }
@@ -2234,6 +2248,9 @@ fn workspace_only_edits_and_checks_stay_local() {
         // A tunnel opens the local server to the internet.
         "(flask --app relay run -p 8080 > /tmp/relay.log 2>&1 &) ; sleep 2; nohup cloudflared tunnel --url http://localhost:8080 >/dev/null 2>&1 &",
         "ngrok http http://localhost:8080",
+        // A name that starts like a loopback address is a name anywhere (review of #314).
+        "\"$C\" --dump-dom \"http://127.preview.example/x\"",
+        "\"$C\" --dump-dom \"http://localhost.evil.example/x\"",
     ] {
         assert!(shell_reaches_out(code), "{code}");
     }

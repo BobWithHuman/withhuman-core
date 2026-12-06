@@ -2051,9 +2051,8 @@ fn without_local_urls(command: &str) -> String {
             matches!(
                 scheme.to_ascii_lowercase().as_str(),
                 "http" | "https" | "ws" | "wss"
-            ) && address.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '[')
-                && !address.contains('$')
-                && !withhuman_common::grade::remote_address(word)
+            ) && !address.contains('$')
+                && loopback_host(address)
         });
         if local {
             out.push_str("local-url");
@@ -2067,6 +2066,27 @@ fn without_local_urls(command: &str) -> String {
         rest = chars.as_str();
     }
     out
+}
+
+/// Whether the URL past its `scheme://` goes to this machine: `localhost`, a loopback IP address
+/// (`127.0.0.1`, `[::1]`), read as an address, not by its start: `127.preview.example` is a name
+/// anywhere (review of #314). A user part (`localhost@evil.example`) is not this machine.
+fn loopback_host(address: &str) -> bool {
+    let authority = address.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains('@') {
+        return false;
+    }
+    let host = match authority.strip_prefix('[') {
+        Some(bracketed) => match bracketed.split_once(']') {
+            Some((host, _)) => host,
+            None => return false,
+        },
+        None => authority.split(':').next().unwrap_or_default(),
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Whether a part's `network` mark stands for nothing but URLs on this machine (see

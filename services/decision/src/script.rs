@@ -1228,21 +1228,48 @@ fn script_and_files(args: &[&str]) -> (Vec<usize>, Vec<usize>) {
             options = false;
             continue;
         }
-        if options && arg.starts_with('-') && arg.len() > 1 {
-            let (text, file) = if arg.starts_with("--") {
-                (matches!(arg, "--expression" | "--regexp"), arg == "--file")
-            } else {
-                let short = !arg.starts_with("-i");
-                (short && arg.ends_with('e'), short && arg.ends_with('f'))
-            };
+        if options && arg.starts_with("--") && arg.len() > 2 {
+            let text = matches!(arg, "--expression" | "--regexp");
+            let joined = arg.starts_with("--expression=") || arg.starts_with("--regexp=");
+            if joined {
+                scripts.push(at - 1);
+            }
             if text && at < args.len() {
                 scripts.push(at);
             }
-            if text || file {
+            if text || arg == "--file" {
                 at += 1;
-                script_given = true;
-            } else if arg == "-i" && args.get(at) == Some(&"") {
-                at += 1;
+            }
+            script_given |= text || joined || arg == "--file" || arg.starts_with("--file=");
+            continue;
+        }
+        if options && arg.starts_with('-') && arg.len() > 1 {
+            // A cluster of short options, letter by letter: `-n`, `-ne 's/…/'`, `-e's/…/'` (the
+            // script joined to its `e`, review of #314), `-i.bak` (all past `i` is the suffix).
+            let letters: Vec<char> = arg[1..].chars().collect();
+            for (index, letter) in letters.iter().enumerate() {
+                let last = index + 1 == letters.len();
+                match letter {
+                    'i' => {
+                        if arg == "-i" && args.get(at) == Some(&"") {
+                            at += 1;
+                        }
+                        break;
+                    }
+                    'e' | 'f' => {
+                        script_given = true;
+                        if last {
+                            if *letter == 'e' && at < args.len() {
+                                scripts.push(at);
+                            }
+                            at += 1;
+                        } else if *letter == 'e' {
+                            scripts.push(at - 1);
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
             }
             continue;
         }
