@@ -162,6 +162,7 @@ fn an_undoing_is_only_lines_earlier_changes_took_out_or_put_in() {
         path: "C:/repo/src/core.py".to_owned(),
         added: vec!["    Materialize the iterable once.".to_owned()],
         removed: vec!["    BUG: consumes the iterator twice.".to_owned()],
+        command: None,
     }];
     let change = |added: &[&str], removed: &[&str]| Effect::FileChange {
         path: r"C:\repo\src\core.py".to_owned(),

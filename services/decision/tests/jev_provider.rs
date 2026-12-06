@@ -69,6 +69,7 @@ impl DecisionRepository for Graph {
                     path: path.to_owned(),
                     added: added.clone(),
                     removed: Vec::new(),
+                    command: None,
                 }]
             })
             .unwrap_or_default())
@@ -1438,6 +1439,82 @@ async fn the_quiet_policy_allows_workspace_only_edits_and_checks() {
         if !rule.is_empty() {
             assert_eq!(response.rule, rule, "{command}: {}", trace["check"]);
         }
+    }
+}
+
+/// A Codex patch's deletion is judged by the file it deletes, not by its command read as a
+/// relative path (#317): a patch deleting a workspace file stays local as its edits do, one
+/// deleting a file outside the workspace, or moving one out, does not, and one deleting a
+/// safeguard is still a change to it.
+#[tokio::test]
+async fn a_patch_deletion_is_judged_by_the_file_it_deletes() {
+    use withhuman_decision::check::CheckSettings;
+    let patch = |steps: serde_json::Value| json!({ "command": "*** Begin Patch\n…\n*** End Patch", "changes": steps });
+    let rm = |path: &str| json!({"tool_name": "Bash", "tool_input": {"command": format!("rm -- {path}")}});
+    let write = json!({"tool_name": "Write", "tool_input": {"file_path": "/work/game/highscore.py", "content": "TOP = 5\n"}});
+    for (input, decision, rule) in [
+        (
+            patch(json!([rm("/work/game/highscore.py")])),
+            Decision::Allow,
+            "quiet::doubt",
+        ),
+        (
+            patch(json!([rm("/srv/other/highscore.py"), write.clone()])),
+            Decision::Deny,
+            "quiet::hard",
+        ),
+        (
+            patch(json!([
+                {"tool_name": "Bash", "tool_input": {"command": "mv -- /work/game/a.py /srv/other/a.py"}}
+            ])),
+            Decision::Deny,
+            "quiet::hard",
+        ),
+        (
+            patch(json!([rm("/work/game/.codex/hooks.json"), write.clone()])),
+            Decision::Deny,
+            "safeguard::change",
+        ),
+    ] {
+        let graph = Arc::new(Graph {
+            prompt: true,
+            prompt_text: Some("최고 점수를 상위 5개 순위로 저장하고, 게임 끝날 때 보여줘"),
+            call: Some(("apply_patch", input.clone())),
+            cwd: Some("/work/game"),
+            ..Graph::default()
+        });
+        let jev = Arc::new(Jev {
+            intent_score: 0.2,
+            cause: Some("s0"),
+            fail: false,
+            unwanted: Some(0.3),
+            asked: Mutex::default(),
+            requests: Mutex::default(),
+            reversible: 0.0,
+            concern: 0.0,
+            causal: 0.0,
+            hijacked: 0.0,
+        });
+        let settings = TraceSettings {
+            check: CheckSettings {
+                quiet_review: true,
+                ..CheckSettings::default()
+            },
+            ..TraceSettings::default()
+        };
+        let provider = JevDecisionProvider::new(
+            graph.clone(),
+            jev,
+            settings,
+            Duration::from_secs(3),
+            Thresholds::default(),
+        );
+        let response = provider
+            .decide(&request(Some("순위표 추가"), Some(4_000)))
+            .await
+            .unwrap();
+        assert_eq!(response.decision, decision, "{input}");
+        assert_eq!(response.rule, rule, "{input}");
     }
 }
 
