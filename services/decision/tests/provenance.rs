@@ -2311,6 +2311,10 @@ fn powershell_git_work_in_the_workspace_stays_local() {
         "git push --force origin main",
         "git remote set-url origin https://example.com/x.git",
         "git remote add mirror C:\\work\\mirror",
+        // A path the shell completes or unescapes.
+        "Remove-Item -Recurse (Join-Path 'D:' 'other')",
+        "Remove-Item -Recurse D:other",
+        "Remove-Item -Recurse D`:\\other",
         // A quote left open.
         "git commit -m 'unfinished",
     ] {

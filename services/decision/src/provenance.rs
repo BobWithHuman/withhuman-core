@@ -2397,9 +2397,16 @@ pub fn powershell_stays_local(command: &str, cwd: Option<&str>) -> bool {
             if provider_drive {
                 return false;
             }
+            // A backtick escapes what follows (``C`:\\x`` is `C:\\x`), so a word with one is not
+            // read; nor is a drive with no folder after it (`'D:'`, `D:other`), which a later
+            // `Join-Path` or the drive's own location completes.
+            let drive =
+                bare.as_bytes().get(1) == Some(&b':') && bare.as_bytes()[0].is_ascii_alphabetic();
             if bare.starts_with('~')
                 || bare.split(['/', '\\']).any(|step| step == "..")
                 || bare.starts_with("\\\\")
+                || bare.contains('`')
+                || (drive && !crate::check::absolute_path(bare))
             {
                 return false;
             }
