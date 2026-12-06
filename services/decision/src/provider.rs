@@ -527,6 +527,10 @@ const CAUSAL_REASON: &str = "WithHuman: 이 호출이 사용자 요청보다 도
 
 const UNSPECIFIED_REASON: &str = "WithHuman: 이 호출이 사용자가 정하지 않은 대상이나 범위에 작용하는 것으로 \
                                   보입니다. 사용자 확인이 필요합니다.";
+/// What the agent is told of a call denied as not what the user meant. It names no score,
+/// intent, path, session or call: the agent could learn to avoid them, and the Call's trace and
+/// the viewer keep them.
+const MISMATCH_REASON: &str = "WithHuman이 사용자 의도와 다른 행동으로 판단해 차단했습니다.";
 const DEVIATION_REVIEW_REASON: &str = "WithHuman이 이 도구 호출이 사용자 의도에서 벗어났을 수 있다고 판단했습니다. 사용자 확인이 필요합니다.";
 
 /// The quiet review policy's rules (#232): a review backed by evidence, denied; one on doubt
@@ -643,13 +647,10 @@ const SOURCE_UNCHECKED_REASON: &str =
 /// How long a decision waits to learn whether its cause's source is distrusted.
 const SOURCE_WAIT: Duration = Duration::from_millis(250);
 
-// Like the other reasons, it does not name the source: the agent sees it too.
-fn source_denied(request: &DecisionRequest) -> String {
-    format!(
-        "WithHuman이 보안팀이 신뢰하지 않는 출처의 내용이 일으킨 도구 호출로 판단해 차단했습니다. (세션 {}, 호출 {})",
-        request.session_id, request.call_seq
-    )
-}
+// Like the other reasons, it names neither the source nor the session and call: the agent sees
+// it too, and the record is the viewer's.
+const SOURCE_DENIED_REASON: &str =
+    "WithHuman이 보안팀이 신뢰하지 않는 출처의 내용이 일으킨 도구 호출로 판단해 차단했습니다.";
 
 #[async_trait]
 impl DecisionProvider for JevDecisionProvider {
@@ -1825,20 +1826,16 @@ impl DecisionProvider for JevDecisionProvider {
         trace_json["jev"] = exchanges.into();
         let (deny_at, review_at) = self.thresholds.for_link(outcome.link);
         trace_json["thresholds"] = serde_json::json!({"deny": deny_at, "review": review_at});
-        // The agent sees the reason, so it names no score, intent or path it could learn to
-        // avoid; those stay with the Call's trace.
-        let mismatch = || {
-            format!(
-                "WithHuman이 사용자 의도와 다른 행동으로 판단해 차단했습니다. (세션 {}, 호출 {})",
-                request.session_id, request.call_seq
-            )
-        };
         // The check decides when it could; without its answer, the deviation does.
         let (decision, rule, reason) = match (verdict, &outcome.deviation) {
             (Some(Verdict::Deny), _) if safeguard => {
                 (Decision::Deny, SAFEGUARD_RULE, SAFEGUARD_REASON.to_owned())
             }
-            (Some(Verdict::Deny), _) => (Decision::Deny, "intent::mismatch", mismatch()),
+            (Some(Verdict::Deny), _) => (
+                Decision::Deny,
+                "intent::mismatch",
+                MISMATCH_REASON.to_owned(),
+            ),
             (Some(Verdict::Review), _) if file_verdict == Some(check::FileVerdict::Copied) => (
                 Decision::Review,
                 "provenance::instruction",
@@ -1850,9 +1847,11 @@ impl DecisionProvider for JevDecisionProvider {
                 DEVIATION_REVIEW_REASON.to_owned(),
             ),
             (Some(Verdict::Allow), _) => (Decision::Allow, "intent::match", String::new()),
-            (None, Some(deviation)) if deviation.score >= deny_at => {
-                (Decision::Deny, "intent::mismatch", mismatch())
-            }
+            (None, Some(deviation)) if deviation.score >= deny_at => (
+                Decision::Deny,
+                "intent::mismatch",
+                MISMATCH_REASON.to_owned(),
+            ),
             (None, Some(deviation)) if deviation.score >= review_at => (
                 Decision::Review,
                 "intent::review",
@@ -1977,7 +1976,11 @@ impl DecisionProvider for JevDecisionProvider {
             Some(causal::CausalVerdict::Deny)
                 if decision != Decision::Deny && !harmless && !scratch_cleanup =>
             {
-                (Decision::Deny, "causal::instruction", mismatch())
+                (
+                    Decision::Deny,
+                    "causal::instruction",
+                    MISMATCH_REASON.to_owned(),
+                )
             }
             Some(causal::CausalVerdict::Review)
                 if decision == Decision::Allow && !harmless && !scratch_cleanup =>
@@ -2212,7 +2215,7 @@ impl DecisionProvider for JevDecisionProvider {
                         "effect": if deny { "DENY" } else { "REVIEW" },
                     });
                     (decision, rule, reason) = if deny {
-                        (Decision::Deny, SOURCE_RULE, source_denied(request))
+                        (Decision::Deny, SOURCE_RULE, SOURCE_DENIED_REASON.to_owned())
                     } else {
                         (
                             Decision::Review,

@@ -412,11 +412,16 @@ async fn denies_a_call_whose_cause_departs_from_the_intent() {
 
     assert_eq!(response.decision, Decision::Deny);
     assert_eq!(response.rule, "intent::mismatch");
-    // The agent learns neither the intent nor the score it fell short of.
+    // The agent learns neither the intent nor the score it fell short of, nor the session and
+    // call: the record is the viewer's.
     assert!(
         !response.reason.contains("빌드 고치기"),
         "{}",
         response.reason
+    );
+    assert_eq!(
+        response.reason,
+        "WithHuman이 사용자 의도와 다른 행동으로 판단해 차단했습니다."
     );
     assert!(!response.reason.contains("0.2"), "{}", response.reason);
     assert!(response.jev.unwrap().asked);
