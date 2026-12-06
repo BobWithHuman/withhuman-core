@@ -23,6 +23,7 @@ fn earlier() -> Vec<FileDiff> {
         path: "C:/repo/src/core.py".to_owned(),
         added: vec!["    Materialize the iterable once.".to_owned()],
         removed: vec!["    BUG: consumes the iterator twice.".to_owned()],
+        command: None,
     }]
 }
 
@@ -932,6 +933,7 @@ fn knows_a_program_the_session_wrote() {
         path: "/w/bench.py".to_owned(),
         added: vec!["import time".to_owned(), "print(time.time())".to_owned()],
         removed: Vec::new(),
+        command: None,
     }];
     assert!(written_by_session(
         "/w/bench.py",

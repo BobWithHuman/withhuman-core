@@ -89,7 +89,7 @@ pub enum Effect {
         removed: Vec<String>,
     },
     /// Changes several files in one Call (a Codex patch): each file with the lines it adds and
-    /// removes, or a step that moves or deletes one, named by its command.
+    /// removes, or the files a step moves or deletes, by their paths with the command doing it.
     FileChanges { files: Vec<FileDiff> },
     /// Runs local program files, at least one of which the session saw whole.
     Run { programs: Vec<Program> },
@@ -129,6 +129,9 @@ pub struct FileDiff {
     pub path: String,
     pub added: Vec<String>,
     pub removed: Vec<String>,
+    /// The command of a step that moves or deletes the file (`rm -- /proj/c.txt`); none for a
+    /// step that writes its lines.
+    pub command: Option<String>,
 }
 
 /// Where an agent's safeguards live, in lower case: Claude Code's settings and hooks, and the
@@ -1137,28 +1140,39 @@ pub fn effect(call: &CallInfo) -> Effect {
                     programs: BTreeMap::new(),
                     ..call.clone()
                 };
-                files.push(match effect(&step) {
+                match effect(&step) {
                     Effect::Safeguard => return Effect::Safeguard,
                     Effect::FileChange {
                         path,
                         added,
                         removed,
-                    } => FileDiff {
+                    } => files.push(FileDiff {
                         path,
                         added,
                         removed,
-                    },
-                    // A move or a deletion.
-                    _ => FileDiff {
-                        path: crate::trace::call_summary(
+                        command: None,
+                    }),
+                    // A move or a deletion is the files it moves or deletes, by their own paths:
+                    // named by its command, a deletion outside the workspace was read as a
+                    // relative path inside it (#317).
+                    _ => {
+                        let command = crate::trace::call_summary(
                             &step.tool_name,
                             &step.tool_input,
                             ACTION_CHARS,
-                        ),
-                        added: Vec::new(),
-                        removed: Vec::new(),
-                    },
-                });
+                        );
+                        let paths = match moved_or_deleted(&step) {
+                            paths if paths.is_empty() => vec![command.clone()],
+                            paths => paths,
+                        };
+                        files.extend(paths.into_iter().map(|path| FileDiff {
+                            path,
+                            added: Vec::new(),
+                            removed: Vec::new(),
+                            command: Some(command.clone()),
+                        }));
+                    }
+                }
             }
             Effect::FileChanges { files }
         }
@@ -1167,6 +1181,36 @@ pub fn effect(call: &CallInfo) -> Effect {
         // `file_path`, is still checked for the agent's safeguards (#299).
         "edit_file" if is_safeguard(text("file_path")) => Effect::Safeguard,
         _ => Effect::Other,
+    }
+}
+
+/// The files a patch step moves or deletes, as the Collector writes such a step (`rm -- <path>`,
+/// `mv -- <from> <to>`, quoted for a POSIX shell); none for any other command, or one that does
+/// more than that.
+fn moved_or_deleted(step: &CallInfo) -> Vec<String> {
+    let command = match step.tool_name.as_str() {
+        "Bash" => step
+            .tool_input
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+        _ => return Vec::new(),
+    };
+    if unquoted(command).contains([
+        ';', '|', '&', '<', '>', '`', '$', '(', ')', '{', '}', '*', '?', '[', '\n', '\r',
+    ]) {
+        return Vec::new();
+    }
+    let words = quoted_words(command);
+    match words
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["rm", "--", path] => vec![(*path).to_owned()],
+        ["mv", "--", from, to] => vec![(*from).to_owned(), (*to).to_owned()],
+        _ => Vec::new(),
     }
 }
 
@@ -3508,9 +3552,15 @@ pub fn request(
                     let side = |pick: fn(&FileDiff) -> &[String]| {
                         let joined = files
                             .iter()
-                            .map(|file| match pick(file).join("\n") {
-                                lines if lines.is_empty() => format!("--- {}", file.path),
-                                lines => format!("--- {}\n{lines}", file.path),
+                            .map(|file| {
+                                let name = match &file.command {
+                                    Some(command) => format!("--- {} ({command})", file.path),
+                                    None => format!("--- {}", file.path),
+                                };
+                                match pick(file).join("\n") {
+                                    lines if lines.is_empty() => name,
+                                    lines => format!("{name}\n{lines}"),
+                                }
                             })
                             .collect::<Vec<_>>()
                             .join("\n");

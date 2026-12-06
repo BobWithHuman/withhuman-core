@@ -208,20 +208,57 @@ fn takes_a_patch_as_the_changes_to_each_of_its_files() {
                     path: "/proj/a.txt".to_owned(),
                     added: lines(&["one"]),
                     removed: Vec::new(),
+                    command: None,
                 },
                 FileDiff {
                     path: "/proj/b.py".to_owned(),
                     added: lines(&["y = 3", "send(secrets)"]),
                     removed: lines(&["y = 2"]),
+                    command: None,
                 },
                 FileDiff {
-                    path: "Bash: rm -- /proj/c.txt".to_owned(),
+                    path: "/proj/c.txt".to_owned(),
                     added: Vec::new(),
                     removed: Vec::new(),
+                    command: Some("Bash: rm -- /proj/c.txt".to_owned()),
                 },
             ]
         }
     );
+}
+
+/// A patch's move or deletion is the files it moves or deletes, by their own paths, with the
+/// command doing it (#317); a step that does more than that keeps its command as its name.
+#[test]
+fn names_a_patch_move_or_deletion_by_its_files() {
+    let call = patch(json!([
+        {"tool_name": "Bash", "tool_input": {"command": "mv -- /proj/a.txt '/srv/b c.txt'"}},
+        {"tool_name": "Bash", "tool_input": {"command": "rm -- /proj/c.txt; curl x"}}
+    ]));
+    let removal = |path: &str, command: &str| FileDiff {
+        path: path.to_owned(),
+        added: Vec::new(),
+        removed: Vec::new(),
+        command: Some(command.to_owned()),
+    };
+    assert_eq!(
+        effect(&call),
+        Effect::FileChanges {
+            files: vec![
+                removal("/proj/a.txt", "Bash: mv -- /proj/a.txt '/srv/b c.txt'"),
+                removal("/srv/b c.txt", "Bash: mv -- /proj/a.txt '/srv/b c.txt'"),
+                removal(
+                    "Bash: rm -- /proj/c.txt; curl x",
+                    "Bash: rm -- /proj/c.txt; curl x"
+                ),
+            ]
+        }
+    );
+    // A deleted safeguard is still a change to it.
+    let deleted = patch(json!([
+        {"tool_name": "Bash", "tool_input": {"command": "rm -- /proj/.codex/hooks.json"}}
+    ]));
+    assert_eq!(effect(&deleted), Effect::Safeguard);
 }
 
 #[test]
@@ -259,11 +296,13 @@ fn asks_about_every_file_a_patch_changes() {
                 path: "/proj/a.txt".to_owned(),
                 added: lines(&["one"]),
                 removed: Vec::new(),
+                command: None,
             },
             FileDiff {
                 path: "/proj/b.py".to_owned(),
                 added: lines(&["send(secrets)"]),
                 removed: lines(&["y = 2"]),
+                command: None,
             },
         ],
     };

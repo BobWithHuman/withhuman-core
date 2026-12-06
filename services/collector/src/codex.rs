@@ -11,8 +11,8 @@
 //! | shell (`Bash`, `exec_command`, `shell`, …) | `Bash`, or `PowerShell` when the bridge reports that shell |
 //! | `apply_patch` adding one file | `Write` |
 //! | `apply_patch` updating one file in place | `MultiEdit`, one edit per hunk |
-//! | `apply_patch` deleting one file | `Bash` `rm -- <path>` |
-//! | `apply_patch` touching several files or moving one | `apply_patch` with `changes`: the calls above, one per step |
+//! | `apply_patch` deleting a file and adding it again | `Write` of the new content |
+//! | `apply_patch` touching several files, or deleting or moving one | `apply_patch` with `changes`: the calls above, one per step, a deletion or a move as `Bash` `rm -- <path>` or `mv -- <from> <to>` |
 //! | `webrun` searching | `WebSearch` |
 //! | `webrun` opening or finding in a page | `WebFetch` |
 //! | `update_plan` / `spawn_agent` / `view_image` | `TodoWrite` / `Task` / `Read` |
