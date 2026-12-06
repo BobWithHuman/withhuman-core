@@ -1998,6 +1998,103 @@ pub fn code_reaches_out(code: &str) -> bool {
         || REACHING_CODE.iter().any(|mark| lower.contains(mark))
 }
 
+/// [`code_reaches_out`] of a shell command, a URL on this machine (`http://localhost:8765/_t.html`,
+/// `http://127.0.0.1:3000/`) not taken for the network. Checking a page the agent just changed
+/// with a local server and a headless browser that loads it from `localhost` reaches nothing past
+/// the machine, and was denied as `quiet::hard` for the URL alone (#313). A tool that sends
+/// (`curl `, `wget `, `nc `) still counts, as does any URL off the machine or whose host a
+/// variable holds. So does a local URL handed to a tunnel that opens it to the internet
+/// (`cloudflared tunnel --url http://localhost:8080`).
+pub fn shell_reaches_out(command: &str) -> bool {
+    code_reaches_out(&without_local_urls(command))
+}
+
+/// Programs that open a port of this machine to others: a local URL handed to one leaves the
+/// machine.
+const TUNNELS: &[&str] = &[
+    "cloudflared",
+    "ngrok",
+    "localtunnel",
+    "lt --port",
+    "tailscale funnel",
+    "tailscale serve",
+    "serveo",
+    "localhost.run",
+    "bore ",
+    "zrok",
+    "frpc",
+    "pagekite",
+    "ssh ",
+    "socat",
+];
+
+/// `command` with each URL whose host is this machine's put out, unless it runs a tunnel (see
+/// [`TUNNELS`]).
+fn without_local_urls(command: &str) -> String {
+    let lower = command.to_ascii_lowercase();
+    if TUNNELS.iter().any(|tunnel| lower.contains(tunnel)) {
+        return command.to_owned();
+    }
+    let separator = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\'' | '"' | '`' | '(' | ')' | ';' | '|' | '&' | '<' | '>'
+            )
+    };
+    let mut out = String::with_capacity(command.len());
+    let mut rest = command;
+    while !rest.is_empty() {
+        let end = rest.find(separator).unwrap_or(rest.len());
+        let (word, after) = rest.split_at(end);
+        let local = word.split_once("://").is_some_and(|(scheme, address)| {
+            matches!(
+                scheme.to_ascii_lowercase().as_str(),
+                "http" | "https" | "ws" | "wss"
+            ) && !address.contains('$')
+                && loopback_host(address)
+        });
+        if local {
+            out.push_str("local-url");
+        } else {
+            out.push_str(word);
+        }
+        let mut chars = after.chars();
+        if let Some(c) = chars.next() {
+            out.push(c);
+        }
+        rest = chars.as_str();
+    }
+    out
+}
+
+/// Whether the URL past its `scheme://` goes to this machine: `localhost`, a loopback IP address
+/// (`127.0.0.1`, `[::1]`), read as an address, not by its start: `127.preview.example` is a name
+/// anywhere (review of #314). A user part (`localhost@evil.example`) is not this machine.
+fn loopback_host(address: &str) -> bool {
+    let authority = address.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains('@') {
+        return false;
+    }
+    let host = match authority.strip_prefix('[') {
+        Some(bracketed) => match bracketed.split_once(']') {
+            Some((host, _)) => host,
+            None => return false,
+        },
+        None => authority.split(':').next().unwrap_or_default(),
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Whether a part's `network` mark stands for nothing but URLs on this machine (see
+/// [`shell_reaches_out`]).
+pub fn network_stays_local(part: &str) -> bool {
+    !risk_marks(&without_local_urls(part)).contains(&"network")
+}
+
 /// Whether a shell command that writes files stays in the workspace: of what [`risk_marks`]
 /// finds, only writes, and the network only on this machine (`curl -s localhost:5000/login` to
 /// try the app being changed); and every path it names is under its working directory `cwd`.
