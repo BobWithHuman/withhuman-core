@@ -2200,6 +2200,11 @@ pub fn shell_stays_local(code: &str, cwd: Option<&str>) -> bool {
 /// name, never a path.
 const NAMING_GIT: &[&str] = &["commit-tree", "rev-parse", "write-tree", "merge-base"];
 
+/// The drives PowerShell's own providers always have, none a disk.
+const POWERSHELL_DRIVES: &[&str] = &[
+    "hkcu", "hklm", "env", "variable", "function", "alias", "cert", "wsman", "temp",
+];
+
 /// PowerShell variables whose value is the shell's own state, never a path.
 const SHELL_STATE: &[&str] = &["lastexitcode", "?", "true", "false", "null"];
 
@@ -2383,16 +2388,23 @@ pub fn powershell_stays_local(command: &str, cwd: Option<&str>) -> bool {
                 word.as_str()
             };
             let bare = word.trim_matches(['\'', '"']);
-            let bare = bare
-                .split_once(':')
-                .filter(|(flag, _)| flag.starts_with('-'))
-                .map_or(bare, |(_, value)| value);
+            // An option's value, joined by `:` (`-Path:D:\\x`) or `=` (`--work-tree=../other`).
+            let bare = if bare.starts_with('-') {
+                bare.split_once([':', '=']).map_or(bare, |(_, value)| value)
+            } else {
+                bare
+            };
             // A PowerShell drive other than a disk (`HKCU:\\Software`, `Env:USERPROFILE`), past
-            // git's own `HEAD:path`.
+            // git's own `HEAD:path`: one PowerShell always has, quoted with spaces too (`'HKCU:\\…\\
+            // Internet Settings'`), and any name of letters followed by its root or with no space
+            // in the word. A sentence (`'Build: done'`) is none.
             let provider_drive = !git
-                && !bare.contains(char::is_whitespace)
-                && bare.split_once(':').is_some_and(|(drive, _)| {
-                    drive.len() > 1 && drive.chars().all(|c| c.is_ascii_alphabetic())
+                && bare.split_once(':').is_some_and(|(drive, after)| {
+                    drive.len() > 1
+                        && drive.chars().all(|c| c.is_ascii_alphabetic())
+                        && (POWERSHELL_DRIVES.contains(&drive.to_ascii_lowercase().as_str())
+                            || after.starts_with(['\\', '/'])
+                            || !bare.contains(char::is_whitespace))
                 });
             if provider_drive {
                 return false;
@@ -2453,7 +2465,18 @@ pub fn powershell_stays_local(command: &str, cwd: Option<&str>) -> bool {
                         break;
                     }
                 }
+                // `rev-parse --show-toplevel` and the like print a path, not an object name.
                 subcommand.is_some_and(|subcommand| NAMING_GIT.contains(&subcommand))
+                    && !rest.iter().any(|word| {
+                        let word = word.trim_matches(['\'', '"']);
+                        word.starts_with("--show-")
+                            || word.starts_with("--git-")
+                            || word.starts_with("--absolute-git-dir")
+                            || word.starts_with("--path-format")
+                            || word.starts_with("--resolve-git-dir")
+                            || word == "--git-path"
+                            || word == "--local-env-vars"
+                    })
             };
             if from_git && !name.contains(':') {
                 known.push(name);

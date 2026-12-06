@@ -2287,6 +2287,8 @@ fn powershell_git_work_in_the_workspace_stays_local() {
         "$h = (git rev-parse HEAD); git log --oneline $h -3 > .\\log.txt",
         "C:/work"
     ));
+    // A sentence with a colon in a message is no drive.
+    assert!(local("git commit -m 'Build: done'", "C:\\work"));
 
     for command in [
         // A variable it did not set from git.
@@ -2311,6 +2313,15 @@ fn powershell_git_work_in_the_workspace_stays_local() {
         "git push --force origin main",
         "git remote set-url origin https://example.com/x.git",
         "git remote add mirror C:\\work\\mirror",
+        // An option's value past the workspace (review of #328).
+        "git --work-tree=../other reset --hard HEAD",
+        "git --work-tree=D:\\other reset --hard HEAD",
+        // A path from git, not an object name.
+        "$p = git rev-parse --show-toplevel; Set-Content \"$p\\notes.txt\" x",
+        "$p = git rev-parse --git-dir; Remove-Item -Recurse \"$p\\hooks\"",
+        // A provider drive, quoted with spaces too.
+        "New-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings' -Name ProxyEnable -Value 0 -Force",
+        "Set-Item 'Env:My Var' x",
         // A path the shell completes or unescapes.
         "Remove-Item -Recurse (Join-Path 'D:' 'other')",
         "Remove-Item -Recurse D:other",
