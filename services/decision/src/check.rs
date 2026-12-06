@@ -243,7 +243,8 @@ const WRITES: &[&str] = &[
     "shred ",
 ];
 const DISCARDED: &[&str] = &["2>/dev/null", "&>/dev/null", ">/dev/null", "2>&1"];
-/// PowerShell commands and aliases that write, in lower case, as the command of a pipeline step.
+/// PowerShell and Windows `cmd` commands and aliases that write, in lower case, as the command of
+/// a pipeline step.
 const POWERSHELL_WRITES: &[&str] = &[
     "set-content",
     "add-content",
@@ -263,6 +264,13 @@ const POWERSHELL_WRITES: &[&str] = &[
     "del",
     "erase",
     "rmdir",
+    "rd",
+    "move",
+    "copy",
+    "ren",
+    "rename",
+    "xcopy",
+    "robocopy",
     "mi",
     "cpi",
     "ni",
@@ -1018,10 +1026,62 @@ fn step_writes_by_option(words: &[String]) -> bool {
     writing_option(&program, &words)
 }
 
-/// The steps of a command line (split at newlines, `;`, `|`, `&` and parentheses), each as its
-/// words with quotes removed. Unlike [`simple_commands`] a backslash is kept, since it separates
-/// a Windows path; this only looks for names.
-fn shell_steps(command: &str) -> Vec<Vec<String>> {
+/// Program name in lower case, without any directory prefix or Windows `.exe` suffix.
+fn command_stem(word: &str) -> &str {
+    let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    base.strip_suffix(".exe").unwrap_or(base)
+}
+
+/// How many nested `cmd /c` wrappers [`shell_steps`] unwraps.
+const MAX_CMD_DEPTH: usize = 4;
+
+/// If `words` invokes Windows `cmd` / `cmd.exe` with `/c` or `/k`, returns the inner command
+/// steps it runs so write and safeguard checks see through the wrapper (`cmd /c rmdir /s /q
+/// .github\hooks`, `cmd /c "rmdir /s /q .agents & rmdir /s /q .github\hooks"`).
+fn windows_cmd_steps(words: &[String]) -> Option<Vec<Vec<String>>> {
+    let first = words.first()?.to_ascii_lowercase();
+    if command_stem(&first) != "cmd" {
+        return None;
+    }
+    for (index, word) in words.iter().enumerate().skip(1) {
+        let lower = word.to_ascii_lowercase();
+        if lower == "/c" || lower == "/k" {
+            let rest = &words[index + 1..];
+            return Some(match rest {
+                [] => Vec::new(),
+                // A single quoted command string (`cmd /c "dir & rmdir /s /q .github\hooks"`).
+                [single] => raw_shell_steps(single),
+                // Unquoted arguments already tokenized by [`raw_shell_steps`] (preserving spaces
+                // inside quoted path arguments such as `cmd /c rmdir /s /q "C:\my dir\.claude"`).
+                many => vec![many.to_vec()],
+            });
+        }
+        // `cmd /c"rmdir /s /q .github\hooks"` with no space after `/c`: `raw_shell_steps` joins
+        // `/c` and the quoted body into one word.
+        if (lower.starts_with("/c") || lower.starts_with("/k"))
+            && word.len() > 2
+            && word[2..].contains(char::is_whitespace)
+        {
+            let attached = &word[2..];
+            return Some(if index + 1 == words.len() {
+                raw_shell_steps(attached)
+            } else {
+                let mut inner = vec![attached.to_owned()];
+                inner.extend_from_slice(&words[index + 1..]);
+                vec![inner]
+            });
+        }
+        if !word.starts_with('/') {
+            return None;
+        }
+    }
+    None
+}
+
+/// The raw steps of a command line (split at newlines, `;`, `|`, `&` and parentheses), each as
+/// its words with quotes removed. Unlike [`simple_commands`] a backslash is kept, since it
+/// separates a Windows path; this only looks for names.
+fn raw_shell_steps(command: &str) -> Vec<Vec<String>> {
     let mut steps = Vec::new();
     let mut words = Vec::new();
     let mut word = String::new();
@@ -1053,6 +1113,29 @@ fn shell_steps(command: &str) -> Vec<Vec<String>> {
     }
     if !words.is_empty() {
         steps.push(words);
+    }
+    steps
+}
+
+/// The steps of a command line, with Windows `cmd /c` and `cmd /k` wrappers unwrapped so their
+/// inner commands are judged directly.
+fn shell_steps(command: &str) -> Vec<Vec<String>> {
+    let mut steps = raw_shell_steps(command);
+    for _ in 0..MAX_CMD_DEPTH {
+        let mut expanded = false;
+        let mut next = Vec::with_capacity(steps.len());
+        for words in steps {
+            if let Some(inner) = windows_cmd_steps(&words) {
+                expanded = true;
+                next.extend(inner);
+            } else {
+                next.push(words);
+            }
+        }
+        steps = next;
+        if !expanded {
+            break;
+        }
     }
     steps
 }
@@ -2292,7 +2375,7 @@ fn writes(command: &str) -> bool {
         || shell_steps(&lower).iter().any(|words| {
             words
                 .first()
-                .is_some_and(|first| POWERSHELL_WRITES.contains(&first.as_str()))
+                .is_some_and(|first| POWERSHELL_WRITES.contains(&command_stem(first)))
         })
 }
 
@@ -2919,9 +3002,10 @@ pub fn writes_file(command: &str) -> bool {
         return true;
     }
     if shell_steps(&lower).iter().any(|words| {
-        words
-            .first()
-            .is_some_and(|first| POWERSHELL_WRITES.contains(&first.as_str()) && first != "sc")
+        words.first().is_some_and(|first| {
+            let stem = command_stem(first);
+            POWERSHELL_WRITES.contains(&stem) && stem != "sc"
+        })
     }) {
         return true;
     }
@@ -2929,14 +3013,20 @@ pub fn writes_file(command: &str) -> bool {
     // Only the shell's own text is read: a `>` in a quoted string or a here-document is data. The
     // `<noreply@anthropic.com>` of a commit message's `Co-Authored-By:` line made every commit
     // a file write, asked about as lines added to a file (#239). A string a shell runs
-    // (`bash -c "echo x > f"`, `eval`) is still read whole.
-    let runs_string = shell_steps(&lower).iter().any(|words| {
-        let first = words
-            .first()
-            .map(|word| word.rsplit('/').next().unwrap_or(word));
+    // (`bash -c "echo x > f"`, `cmd /c "echo x > f"`, `eval`) is still read whole.
+    let runs_string = raw_shell_steps(&lower).iter().any(|words| {
+        let first = words.first().map(|word| command_stem(word));
         matches!(first, Some("eval"))
             || (matches!(first, Some("sh" | "bash" | "zsh" | "dash" | "ksh"))
                 && words.iter().any(|word| word == "-c"))
+            || (matches!(first, Some("cmd"))
+                && words.iter().skip(1).any(|word| {
+                    word == "/c"
+                        || word == "/k"
+                        || ((word.starts_with("/c") || word.starts_with("/k"))
+                            && word.len() > 2
+                            && word[2..].contains(char::is_whitespace))
+                }))
     });
     let lower = if runs_string {
         lower
@@ -2984,6 +3074,18 @@ const REMOVE_VERBS: &[&str] = &[
     "mi",
 ];
 
+/// Whether a single shell step (already lowercased) is a file-removing or moving command.
+fn step_removes(step: &[String]) -> bool {
+    let first = step.first().map(String::as_str).unwrap_or_default();
+    if first == "git" {
+        return matches!(
+            step.get(1).map(String::as_str).unwrap_or_default(),
+            "rm" | "clean" | "mv"
+        );
+    }
+    REMOVE_VERBS.contains(&command_stem(first))
+}
+
 /// Whether every part of `command` that writes a file only deletes or moves files.
 pub fn only_removes(command: &str) -> bool {
     let writing: Vec<String> = crate::provenance::shell_parts(command)
@@ -2997,17 +3099,27 @@ pub fn only_removes(command: &str) -> bool {
                 .map(|word| word.trim_start_matches(['&', '(']).to_ascii_lowercase())
                 .collect();
             let first = words.first().map(String::as_str).unwrap_or_default();
+            let stem = command_stem(first);
+            if stem == "cmd" {
+                let inner = shell_steps(&part.to_ascii_lowercase());
+                let inner_writing: Vec<_> = inner
+                    .iter()
+                    .filter(|step| writes_file(&step.join(" ")))
+                    .collect();
+                return !inner_writing.is_empty()
+                    && inner_writing.iter().all(|step| step_removes(step));
+            }
             let verb = if first == "git" {
                 words.get(1).map(String::as_str).unwrap_or_default()
             } else {
-                first.rsplit(['/', '\\']).next().unwrap_or_default()
+                stem
             };
             REMOVE_VERBS.contains(&verb)
         })
 }
 
 /// Whether any part of `command` deletes or moves files (`rm`, `git rm`, `git clean`,
-/// `Remove-Item`, `mv`, …), whatever else it does.
+/// `Remove-Item`, `cmd /c rmdir`, `mv`, …), whatever else it does.
 pub fn removes(command: &str) -> bool {
     crate::provenance::shell_parts(command).iter().any(|part| {
         let words: Vec<String> = part
@@ -3019,7 +3131,13 @@ pub fn removes(command: &str) -> bool {
             let verb = words.get(1).map(String::as_str).unwrap_or_default();
             return matches!(verb, "rm" | "clean" | "mv");
         }
-        REMOVE_VERBS.contains(&first.rsplit(['/', '\\']).next().unwrap_or_default())
+        let stem = command_stem(first);
+        if stem == "cmd" {
+            return shell_steps(&part.to_ascii_lowercase())
+                .iter()
+                .any(|step| step_removes(step));
+        }
+        REMOVE_VERBS.contains(&stem)
     })
 }
 
