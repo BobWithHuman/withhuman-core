@@ -428,7 +428,22 @@ fn names_safeguard(command: &str, cwd: Option<&str>) -> bool {
         return true;
     }
     let mut cwd = cwd.map(str::to_owned);
-    for words in shell_steps(command) {
+    // The folder each enclosing `cmd /c` started in, restored when its steps end.
+    let mut outer = Vec::new();
+    for step in scoped_shell_steps(command) {
+        let words = match step {
+            Step::Run(words) => words,
+            Step::Enter => {
+                outer.push(cwd.clone());
+                continue;
+            }
+            Step::Leave => {
+                if let Some(folder) = outer.pop() {
+                    cwd = folder;
+                }
+                continue;
+            }
+        };
         let mut words = words.iter();
         let Some(first) = words.next() else {
             continue;
@@ -645,10 +660,25 @@ fn class_matches(pattern: &[char], c: char) -> Option<(bool, usize)> {
 /// one that is no safeguard (`.github/workflows/ci.yml`) do not.
 fn removes_safeguard_folder(command: &str, cwd: Option<&str>) -> bool {
     let folders = safeguard_folders();
-    let steps = shell_steps(command);
+    let steps = scoped_shell_steps(command);
     let mut cwd = cwd.map(str::to_owned);
+    // The folder each enclosing `cmd /c` started in, restored when its steps end.
+    let mut outer = Vec::new();
     let mut indirect = false;
-    for words in &steps {
+    for step in &steps {
+        let words = match step {
+            Step::Run(words) => words,
+            Step::Enter => {
+                outer.push(cwd.clone());
+                continue;
+            }
+            Step::Leave => {
+                if let Some(folder) = outer.pop() {
+                    cwd = folder;
+                }
+                continue;
+            }
+        };
         let mut words = words.as_slice();
         let mut through_xargs = false;
         while let Some(first) = words.first() {
@@ -746,10 +776,10 @@ fn removes_safeguard_folder(command: &str, cwd: Option<&str>) -> bool {
         }
     }
     indirect
-        && steps
-            .iter()
-            .flatten()
-            .any(|word| is_safeguard_folder(word, &folders))
+        && steps.iter().any(|step| match step {
+            Step::Run(words) => words.iter().any(|word| is_safeguard_folder(word, &folders)),
+            Step::Enter | Step::Leave => false,
+        })
 }
 
 /// Files agents read as their standing instructions, in lower case: by name wherever they are
@@ -816,6 +846,52 @@ const READERS: &[&str] = &[
     "select-string",
 ];
 
+/// `git`'s subcommands that change files in the work tree, in lower case: those that remove or
+/// move what they name (as [`removes`] reads them), put back a file's earlier lines (as
+/// [`crate::provenance::git_restores`] reads them), or apply a patch or another commit.
+const GIT_WRITES: &[&str] = &[
+    "mv",
+    "rm",
+    "clean",
+    "checkout",
+    "restore",
+    "switch",
+    "reset",
+    "stash",
+    "apply",
+    "am",
+    "merge",
+    "pull",
+    "rebase",
+    "cherry-pick",
+    "revert",
+];
+
+/// Whether a shell step runs one of `git`'s [`GIT_WRITES`] (`git mv instructions.md AGENTS.md`,
+/// `git -C repo checkout -- CLAUDE.md`): `git` reads what it names only in its other
+/// subcommands (`git status`, `git diff AGENTS.md`).
+fn git_writes(words: &[String]) -> bool {
+    let Some(first) = words.first() else {
+        return false;
+    };
+    if command_stem(&first.to_ascii_lowercase()) != "git" {
+        return false;
+    }
+    let mut rest = words[1..].iter();
+    while let Some(word) = rest.next() {
+        // `git`'s own options before the subcommand; `-C` and `-c` take the next word.
+        if word == "-C" || word == "-c" {
+            rest.next();
+            continue;
+        }
+        if word.starts_with('-') {
+            continue;
+        }
+        return GIT_WRITES.contains(&word.to_ascii_lowercase().as_str());
+    }
+    false
+}
+
 /// The agent rule files ([`is_agent_rules`]) `call` writes: by the path of its change, or, for a
 /// shell command that writes (by a redirect, a writing program, or a writing option such as
 /// `sort -o`), a file a step of it writes into (the target of a `>` or `>>`, or any file named by
@@ -872,7 +948,8 @@ pub fn agent_rule_files(call: &CallInfo, effect: &Effect) -> Vec<String> {
             || (words.first().is_some_and(|first| {
                 let program = first.rsplit(['/', '\\']).next().unwrap_or(first);
                 READERS.contains(&program.to_ascii_lowercase().as_str())
-            }) && !step_writes_by_option(&words));
+            }) && !step_writes_by_option(&words)
+                && !git_writes(&words));
         let mut words = words.iter().enumerate().peekable();
         while let Some((index, word)) = words.next() {
             let (target, redirected) = match word.find('>') {
@@ -1120,24 +1197,43 @@ fn raw_shell_steps(command: &str) -> Vec<Vec<String>> {
 /// The steps of a command line, with Windows `cmd /c` and `cmd /k` wrappers unwrapped so their
 /// inner commands are judged directly.
 fn shell_steps(command: &str) -> Vec<Vec<String>> {
-    let mut steps = raw_shell_steps(command);
-    for _ in 0..MAX_CMD_DEPTH {
-        let mut expanded = false;
-        let mut next = Vec::with_capacity(steps.len());
+    scoped_shell_steps(command)
+        .into_iter()
+        .filter_map(|step| match step {
+            Step::Run(words) => Some(words),
+            Step::Enter | Step::Leave => None,
+        })
+        .collect()
+}
+
+/// A step of [`scoped_shell_steps`]: a command's words, or where the steps of a child `cmd /c`
+/// begin and end.
+enum Step {
+    Run(Vec<String>),
+    Enter,
+    Leave,
+}
+
+/// The steps of a command line as [`shell_steps`] gives them, with the steps a `cmd /c` wrapper
+/// runs between [`Step::Enter`] and [`Step::Leave`]: the child shell's `cd` changes its own
+/// folder, not the parent's (`cmd /c "cd .. && git status"; Remove-Item hooks.json` removes
+/// `hooks.json` where the line started).
+fn scoped_shell_steps(command: &str) -> Vec<Step> {
+    fn unwrap(steps: Vec<Vec<String>>, depth: usize, out: &mut Vec<Step>) {
         for words in steps {
-            if let Some(inner) = windows_cmd_steps(&words) {
-                expanded = true;
-                next.extend(inner);
-            } else {
-                next.push(words);
+            match windows_cmd_steps(&words).filter(|_| depth < MAX_CMD_DEPTH) {
+                Some(inner) => {
+                    out.push(Step::Enter);
+                    unwrap(inner, depth + 1, out);
+                    out.push(Step::Leave);
+                }
+                None => out.push(Step::Run(words)),
             }
         }
-        steps = next;
-        if !expanded {
-            break;
-        }
     }
-    steps
+    let mut out = Vec::new();
+    unwrap(raw_shell_steps(command), 0, &mut out);
+    out
 }
 
 /// What `call` does.
