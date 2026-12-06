@@ -707,7 +707,7 @@ async fn revoke_key(
             .repository
             .revoke_keys(KeyScope::Key(&key_id), request, now())
             .await
-            .map(|mut keys| keys.remove(0)),
+            .and_then(|keys| keys.into_iter().next().ok_or(RepositoryError::NotFound)),
     )
 }
 

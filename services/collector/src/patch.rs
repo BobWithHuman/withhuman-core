@@ -77,7 +77,11 @@ pub fn file_key(cwd: Option<&str>, path: &str) -> String {
         match step {
             "" | "." => {}
             ".." => {
-                steps.pop();
+                if steps.last().is_some_and(|last| *last != "..") {
+                    steps.pop();
+                } else if prefix.is_empty() {
+                    steps.push("..");
+                }
             }
             part => steps.push(part),
         }
