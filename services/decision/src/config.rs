@@ -84,8 +84,10 @@ impl DecisionConfig {
                 .ok()
                 .filter(|url| !url.trim().is_empty())
                 .unwrap_or_else(|| preset.url.into());
-            if environment == RuntimeEnvironment::Production && !url.starts_with("https://") {
-                return Err(invalid("JEV_URL must use https in production"));
+            if environment == RuntimeEnvironment::Production && !secure_enough(&url) {
+                return Err(invalid(
+                    "JEV_URL must use https in production, or http to this machine (loopback)",
+                ));
             }
             let timeout_ms: u64 = parse_env("JEV_TIMEOUT_MS", 3_000)?;
             if !(1..=10_000).contains(&timeout_ms) {
@@ -308,6 +310,27 @@ where
     Ok(value)
 }
 
+/// Whether a production engine may send its calls to `url`: over https to anywhere, or over
+/// plain http only to this machine (a loopback address or `localhost`), where nothing crosses
+/// the network. The host is the parsed URL's, so `http://127.0.0.1.evil.com` or
+/// `http://localhost@evil.com` is not this machine.
+fn secure_enough(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    match url.scheme() {
+        "https" => true,
+        "http" => url.host_str().is_some_and(|host| {
+            let host = host.trim_start_matches('[').trim_end_matches(']');
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        }),
+        _ => false,
+    }
+}
+
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
@@ -315,6 +338,42 @@ fn invalid(message: impl Into<String>) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn production_takes_http_only_to_this_machine() {
+        for url in [
+            "http://127.0.0.1:8080",
+            "http://127.0.0.1",
+            "http://127.1.2.3:9000/",
+            "http://localhost:8080",
+            "http://LOCALHOST:8080",
+            "http://[::1]:8080",
+            "https://api.typesafe.ai",
+            "https://example.com:8443/jev",
+            "https://127.0.0.1",
+        ] {
+            assert!(secure_enough(url), "{url} should be accepted");
+        }
+        for url in [
+            "http://api.typesafe.ai",
+            "http://10.0.0.5:8080",
+            "http://192.168.1.2",
+            "http://0.0.0.0:8080",
+            "http://[::]:8080",
+            "http://127.0.0.1.evil.com",
+            "http://localhost.evil.com",
+            "http://localhost@evil.com",
+            "http://127.0.0.1@evil.com:8080",
+            "http://evil.com/127.0.0.1",
+            "http://evil.com?localhost",
+            "ftp://127.0.0.1",
+            "127.0.0.1:8080",
+            "localhost",
+            "",
+        ] {
+            assert!(!secure_enough(url), "{url} should be rejected");
+        }
+    }
 
     #[test]
     fn jevstyle_fits_its_hosted_limit_and_jev_keeps_the_trace_defaults() {
