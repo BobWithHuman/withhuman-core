@@ -16,7 +16,7 @@
 <p align="center">
   <a href="https://withhuman.org">Official</a>
   &nbsp;•&nbsp;
-  <a href="https://github.com/BobWithHuman/withhuman-core/releases">Installation</a>
+  <a href="#installation">Installation</a>
   &nbsp;•&nbsp;
   <a href="https://withhuman.org/docs">Docs</a>
   &nbsp;•&nbsp;
@@ -39,6 +39,19 @@ call — you, or something the agent read?**
 - **Works with the agent you use** — Claude Code, Codex, Cursor, Hermes, OpenClaw, Copilot CLI,
   Antigravity CLI.
 - **Runs on your machine** — one `docker compose up`, secrets masked before anything is stored.
+
+## Installation
+
+Download the app for your OS from the [latest release](https://github.com/BobWithHuman/withhuman-core/releases/latest) and run it.
+
+| OS | File |
+|---|---|
+| macOS (Apple Silicon) | [`WithHuman-Personal-AppleSilicon.dmg`](https://github.com/BobWithHuman/withhuman-core/releases/latest/download/WithHuman-Personal-AppleSilicon.dmg) |
+| Windows | [`WithHuman-Personal-Windows.exe`](https://github.com/BobWithHuman/withhuman-core/releases/latest/download/WithHuman-Personal-Windows.exe) |
+| Linux (x86_64) | [`WithHuman-Personal-Linux-x86_64.AppImage`](https://github.com/BobWithHuman/withhuman-core/releases/latest/download/WithHuman-Personal-Linux-x86_64.AppImage) |
+| Linux (arm64) | [`WithHuman-Personal-Linux-aarch64.AppImage`](https://github.com/BobWithHuman/withhuman-core/releases/latest/download/WithHuman-Personal-Linux-aarch64.AppImage) |
+
+On macOS you can also install it with Homebrew: `brew install --cask bobwithhuman/tap/withhuman`.
 
 ## Supported agents
 
