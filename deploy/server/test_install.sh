@@ -64,4 +64,35 @@ if INSTALL_ROOT="$root3" bash "$install_sh" --dry-run </dev/null >"$root3/out" 2
 grep -q "public-name" "$root3/out" || fail "error does not mention --public-name"
 rm -rf "$root3"
 
+# upgrades must restart the service: enable --now would leave the old binary running
+grep "systemctl restart withhuman-server" "$root/out1" >/dev/null || fail "restart command missing from dry-run output"
+
+# a dry run without INSTALL_ROOT must not write to the real /etc or /opt
+before="$(ls -d /etc/withhuman /opt/withhuman 2>/dev/null || true)"
+root4="$(mktemp -d)"
+env -u INSTALL_ROOT bash "$install_sh" --dry-run --public-name test.local --jev-key k </dev/null >"$root4/out" 2>&1 \
+    || { cat "$root4/out"; fail "dry-run without INSTALL_ROOT failed"; }
+after="$(ls -d /etc/withhuman /opt/withhuman 2>/dev/null || true)"
+[ "$before" = "$after" ] || fail "dry-run without INSTALL_ROOT touched /etc or /opt"
+grep "scratch root" "$root4/out" >/dev/null || fail "scratch root not announced"
+rm -rf "$root4"
+
+# --with-wazuh: wazuh.sh printing nothing, or failing, must stop with a message.
+# Fake systemctl/useradd/chown so the real (non-dry) path can run in a scratch root.
+root5="$(mktemp -d)"
+mkdir -p "$root5/pkg" "$root5/fakebin"
+cp "$here/install.sh" "$here/withhuman-server.service" "$here/server.env.example" "$root5/pkg/"
+: >"$root5/pkg/withhuman-server"
+for c in systemctl useradd chown; do printf '#!/bin/sh\nexit 0\n' >"$root5/fakebin/$c"; chmod +x "$root5/fakebin/$c"; done
+printf '#!/bin/sh\nexit 0\n' >"$root5/pkg/wazuh.sh"
+if PATH="$root5/fakebin:$PATH" INSTALL_ROOT="$root5/root" bash "$root5/pkg/install.sh" --with-wazuh --public-name test.local --jev-key k \
+    </dev/null >"$root5/out" 2>&1; then fail "empty wazuh.sh output should fail"; fi
+grep "wazuh.sh returned no settings" "$root5/out" >/dev/null || { cat "$root5/out"; fail "no message for empty wazuh.sh output"; }
+printf '#!/bin/sh\necho boom >&2\nexit 3\n' >"$root5/pkg/wazuh.sh"
+if PATH="$root5/fakebin:$PATH" INSTALL_ROOT="$root5/root" bash "$root5/pkg/install.sh" --with-wazuh --public-name test.local --jev-key k \
+    </dev/null >"$root5/out" 2>&1; then fail "failing wazuh.sh should fail"; fi
+grep "wazuh.sh failed" "$root5/out" >/dev/null || fail "no message for failing wazuh.sh"
+grep "boom" "$root5/out" >/dev/null || fail "wazuh.sh stderr not shown"
+rm -rf "$root5"
+
 echo "PASS: install.sh dry-run"

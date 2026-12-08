@@ -9,12 +9,6 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="${INSTALL_ROOT:-}"
 svc_user=withhuman
-bin_dir="$root/opt/withhuman/bin"
-data_dir="$root/var/lib/withhuman"
-conf_dir="$root/etc/withhuman"
-tls_dir="$conf_dir/tls"
-env_file="$conf_dir/server.env"
-unit_file="$root/etc/systemd/system/withhuman-server.service"
 
 with_wazuh=0
 dry_run=0
@@ -43,6 +37,19 @@ while [ $# -gt 0 ]; do
     shift
 done
 
+# A dry run must not touch the real system: without INSTALL_ROOT it gets a scratch root.
+if [ "$dry_run" = 1 ] && [ -z "$root" ]; then
+    root="$(mktemp -d)"
+    trap 'rm -rf "$root"' EXIT
+    echo "[dry-run] writing under the scratch root $root, removed at exit"
+fi
+bin_dir="$root/opt/withhuman/bin"
+data_dir="$root/var/lib/withhuman"
+conf_dir="$root/etc/withhuman"
+tls_dir="$conf_dir/tls"
+env_file="$conf_dir/server.env"
+unit_file="$root/etc/systemd/system/withhuman-server.service"
+
 if [ -n "$cert_src" ] || [ -n "$key_src" ]; then
     [ -n "$cert_src" ] && [ -n "$key_src" ] || die "--cert and --key go together"
     [ -f "$cert_src" ] || die "certificate not found: $cert_src"
@@ -68,6 +75,17 @@ is_ip() {
 }
 
 env_value() { grep "^$1=" "$env_file" 2>/dev/null | head -n1 | cut -d= -f2- || true; }
+
+# Jev settings are only needed for a fresh server.env; check them before changing anything.
+if [ ! -f "$env_file" ]; then
+    if [ "$jev_url_given" = 0 ] && [ -z "$jev_key" ] && [ "$dry_run" = 0 ] && [ -t 0 ]; then
+        read -r -p "Jev URL (empty = TypeSafe Jev): " jev_url
+        if [ -z "$jev_url" ]; then read -r -s -p "Jev API key: " jev_key; echo; fi
+    fi
+    if [ -z "$jev_url" ] && [ -z "$jev_key" ] && [ "$dry_run" = 0 ]; then
+        die "TypeSafe's Jev needs a key: pass --jev-key KEY (or --jev-url URL for your own Jev)"
+    fi
+fi
 
 # 1. account, directories, binary
 if ! id "$svc_user" >/dev/null 2>&1; then
@@ -115,13 +133,6 @@ give_to_service "$svc_user:$svc_user" "$tls_dir/server.key"
 if [ -f "$env_file" ]; then
     echo "keeping the existing $env_file (secrets unchanged)"
 else
-    if [ "$jev_url_given" = 0 ] && [ -z "$jev_key" ] && [ "$dry_run" = 0 ] && [ -t 0 ]; then
-        read -r -p "Jev URL (empty = TypeSafe Jev): " jev_url
-        if [ -z "$jev_url" ]; then read -r -p "Jev API key: " jev_key; fi
-    fi
-    if [ -z "$jev_url" ] && [ -z "$jev_key" ] && [ "$dry_run" = 0 ]; then
-        die "TypeSafe's Jev needs a key: pass --jev-key KEY (or --jev-url URL for your own Jev)"
-    fi
     (
         umask 077
         {
@@ -146,17 +157,21 @@ if [ "$with_wazuh" = 1 ]; then
     if [ "$dry_run" = 1 ]; then
         echo "[dry-run] bash $here/wazuh.sh   (its WITHHUMAN_WAZUH_* lines go into $env_file)"
     else
-        wazuh_out="$(bash "$here/wazuh.sh")" || die "wazuh.sh failed"
-        echo "$wazuh_out" | grep '^WITHHUMAN_WAZUH_' | while IFS= read -r line; do
+        wazuh_out="$(bash "$here/wazuh.sh")" || die "wazuh.sh failed (its output is above)"
+        wazuh_lines="$(printf '%s\n' "$wazuh_out" | grep '^WITHHUMAN_WAZUH_' || true)"
+        [ -n "$wazuh_lines" ] || die "wazuh.sh returned no settings"
+        while IFS= read -r line; do
             sed -i "/^${line%%=*}=/d" "$env_file"
             echo "$line" >>"$env_file"
-        done
+        done <<<"$wazuh_lines"
     fi
 fi
 
 # 5. start and wait for /healthz
 run systemctl daemon-reload
-run systemctl enable --now withhuman-server
+run systemctl enable withhuman-server
+# restart, not just --now: on an upgrade the old process would keep running the old binary
+run systemctl restart withhuman-server
 public_port="$(env_value WITHHUMAN_PUBLIC_ADDR)"; public_port="${public_port##*:}"; public_port="${public_port:-8080}"
 pg_port="$(env_value WITHHUMAN_PG_PORT)"; pg_port="${pg_port:-15432}"
 if [ "$dry_run" = 1 ]; then
