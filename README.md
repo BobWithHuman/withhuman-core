@@ -67,12 +67,15 @@ Paste your TypeSafe API key under **Jev API**. The model is `jev-1.14.0`.
 Run a Jev-compatible server on your own machine, so no call leaves it, with
 [Ollaya](https://github.com/ollaya-dev/ollaya).
 
-Pick a model that scores at least **0.70** on the typed-decisions benchmark in
-[Ollaya's library](https://ollaya.dev/library), where Jev scores 0.738. Below that a model cannot
-tell whether a call breaks a condition you set, and it denies ordinary calls: `laya` (0.357) did in
-our tests.
+Pick a model that scores at least **70** on typed-decisions (the **Typed** column of
+[Ollaya's benchmark](https://bench.ollaya.dev/)). Below that a model cannot tell whether a call
+breaks a condition you set, and it denies ordinary calls: `laya` (35.8) did in our tests.
 
-We tested with `winnow:e4b` (0.724). The steps below use it.
+<p align="center">
+  <img src="docs/assets/local-jev-models.svg" width="760" alt="Typed-decisions accuracy by model, with 70 marked: d3:mini 73.7, winnow:e4b 72.4, kev:9b 72.2, d3:flash 71.2, decision2:lux 70.7, clef:flash 70.3 and winnow:12b 70.2 clear it; decider:4b 67.8, gliclass-v4:9b 65.0, jevk5:4b 62.9, decider:2b 60.8, nli:deberta-v3-large 53.6, laya:en 35.8 and laya:multilingual 34.9 do not.">
+</p>
+
+We tested with `winnow:e4b` (72.4). The steps below use it.
 
 1. Install Ollaya.
 
