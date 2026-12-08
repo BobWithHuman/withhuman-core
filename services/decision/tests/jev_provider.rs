@@ -2050,7 +2050,7 @@ impl JevClient for Refusing {
     }
 }
 
-fn refusing_provider(status: u16, shared_capacity: bool) -> (JevDecisionProvider, Arc<Refusing>) {
+fn refusing_provider(status: u16) -> (JevDecisionProvider, Arc<Refusing>) {
     let jev = Arc::new(Refusing {
         status,
         asked: Mutex::default(),
@@ -2062,7 +2062,6 @@ fn refusing_provider(status: u16, shared_capacity: bool) -> (JevDecisionProvider
             check: withhuman_decision::check::CheckSettings {
                 degraded_failures: 3,
                 degraded_seconds: 60,
-                shared_capacity,
                 quiet_review: false,
             },
             ..TraceSettings::default()
@@ -2074,31 +2073,14 @@ fn refusing_provider(status: u16, shared_capacity: bool) -> (JevDecisionProvider
 }
 
 #[tokio::test]
-async fn a_busy_shared_judge_counts_as_one_failure_and_a_too_large_request_as_none() {
+async fn a_rate_refusal_starts_the_rules_only_mode_at_once() {
     let call = || request(Some("강제로 올리기"), Some(4_000));
-
-    // Jev's own 429 refuses the key's rate: the rules judge alone at once.
-    let (provider, _) = refusing_provider(429, false);
+    // A 429 refuses the key's rate: the rules judge alone at once.
+    let (provider, _) = refusing_provider(429);
     assert_eq!(
         provider.decide(&call()).await.unwrap().rule,
         "degraded::3-1"
     );
-
-    // A shared judge's 429 is busy now: the mode starts only after failures in a row.
-    let (provider, _) = refusing_provider(429, true);
-    assert!(provider.decide(&call()).await.is_err());
-    assert!(provider.decide(&call()).await.is_err());
-    assert_eq!(
-        provider.decide(&call()).await.unwrap().rule,
-        "degraded::3-1"
-    );
-
-    // A 413 is about the request, not the judge: every Call still asks it.
-    let (provider, jev) = refusing_provider(413, true);
-    for _ in 0..5 {
-        assert!(provider.decide(&call()).await.is_err());
-    }
-    assert_eq!(*jev.asked.lock().unwrap(), 5);
 }
 
 /// A call the second question lets through goes to the user when the first question's own concern
@@ -3425,7 +3407,6 @@ async fn reviews_risky_writes_when_judged_by_the_rules_alone() {
                 check: withhuman_decision::check::CheckSettings {
                     degraded_failures: 3,
                     degraded_seconds: 60,
-                    shared_capacity: false,
                     quiet_review: false,
                 },
                 ..TraceSettings::default()
