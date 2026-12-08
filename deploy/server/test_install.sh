@@ -167,7 +167,7 @@ if bash "$install_sh" --dry-run --renew-cert </dev/null >"$root/renew" 2>&1; the
 grep -q "new CA must be distributed" "$root/renew" || fail "no new-CA message without ca.key"
 bash "$install_sh" --dry-run --renew-cert --new-ca </dev/null >"$root/renew" 2>&1 || { cat "$root/renew"; fail "--renew-cert --new-ca failed"; }
 [ "$(cksum <"$tls/ca.pem")" != "$ca_sum" ] || fail "--new-ca kept the old CA"
-[ -f "$tls/ca.key" ] && [ "$(mode "$tls/ca.key")" = "600" ] || fail "--new-ca did not keep the new ca.key 0600"
+if [ ! -f "$tls/ca.key" ] || [ "$(mode "$tls/ca.key")" != "600" ]; then fail "--new-ca did not keep the new ca.key 0600"; fi
 openssl verify -CAfile "$tls/ca.pem" "$tls/server.crt" >/dev/null || fail "server.crt does not verify against the new CA"
 grep -q "NEW CA" "$root/renew" || fail "--new-ca does not say the CA must be installed again"
 if bash "$install_sh" --dry-run --renew-cert --cert "$tls/server.crt" --key "$tls/server.key" </dev/null >"$root/renew" 2>&1; then

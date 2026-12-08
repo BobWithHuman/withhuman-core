@@ -74,7 +74,7 @@ env_file="$conf_dir/server.env"
 unit_file="$root/etc/systemd/system/withhuman-server.service"
 
 if [ -n "$cert_src" ] || [ -n "$key_src" ]; then
-    [ -n "$cert_src" ] && [ -n "$key_src" ] || die "--cert and --key go together"
+    if [ -z "$cert_src" ] || [ -z "$key_src" ]; then die "--cert and --key go together"; fi
     [ -f "$cert_src" ] || die "certificate not found: $cert_src"
     [ -f "$key_src" ] || die "key not found: $key_src"
 fi
