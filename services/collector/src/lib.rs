@@ -23,6 +23,7 @@ mod triage;
 mod verdicts;
 
 mod serve;
+mod tls;
 
 pub use config::{CollectorConfig, FailurePolicy, ReviewPolicy};
 pub use ext_authz::ExtAuthzService;

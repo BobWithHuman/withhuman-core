@@ -60,6 +60,9 @@ pub struct CollectorConfig {
     /// How long a key's verification is reused before the Generator is asked again; a revoked
     /// key stops working within this time.
     pub key_cache: Duration,
+    /// Certificate and private key (PEM files): the HTTP API is served over TLS when set. Not
+    /// read from the environment; the company server sets it.
+    pub tls: Option<(std::path::PathBuf, std::path::PathBuf)>,
 }
 
 impl Default for CollectorConfig {
@@ -90,6 +93,7 @@ impl Default for CollectorConfig {
             require_key: false,
             admin_token: None,
             key_cache: Duration::from_millis(5_000),
+            tls: None,
         }
     }
 }
@@ -215,6 +219,7 @@ impl CollectorConfig {
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty() && !personal),
             key_cache: Duration::from_millis(parse_env("WITHHUMAN_KEY_CACHE_MS", 5_000)?),
+            tls: None,
         })
     }
 }

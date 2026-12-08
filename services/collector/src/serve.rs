@@ -12,6 +12,11 @@ pub async fn serve(
     config: CollectorConfig,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
+    // The certificate is read before anything listens: a bad one stops the start.
+    let tls = match &config.tls {
+        Some((cert, key)) => Some(crate::tls::acceptor(cert, key)?),
+        None => None,
+    };
     let listener = tokio::net::TcpListener::bind(config.bind_address).await?;
     let generator = Arc::new(GeneratorHttpClient::with_token(
         config.generator_url.clone(),
@@ -34,14 +39,27 @@ pub async fn serve(
         let _ = stop.send(true);
     });
 
-    let http = axum::serve(listener, http_app).with_graceful_shutdown(wait_for(stopped.clone()));
+    let shutdown_http = wait_for(stopped.clone());
+    let http = async move {
+        match tls {
+            None => {
+                axum::serve(listener, http_app)
+                    .with_graceful_shutdown(shutdown_http)
+                    .await
+            }
+            Some(acceptor) => {
+                let listener = crate::tls::TlsListener::new(listener, acceptor)?;
+                axum::serve(listener, http_app)
+                    .with_graceful_shutdown(shutdown_http)
+                    .await
+            }
+        }
+    };
     let grpc = tonic::transport::Server::builder()
         .add_service(AuthorizationServer::new(ext_authz))
         .serve_with_shutdown(config.ext_authz_address, wait_for(stopped));
 
-    tokio::try_join!(async { http.await.map_err(io::Error::other) }, async {
-        grpc.await.map_err(io::Error::other)
-    })?;
+    tokio::try_join!(http, async { grpc.await.map_err(io::Error::other) })?;
     Ok(())
 }
 

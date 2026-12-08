@@ -158,6 +158,10 @@ pub fn apply(
     collector.generator_url = format!("http://{GENERATOR_ADDR}");
     collector.redis_url = None;
     collector.require_key = config.require_key;
+    collector.tls = config
+        .tls
+        .as_ref()
+        .map(|tls| (tls.cert.clone(), tls.key.clone()));
     decision.internal_token = Some(token.to_owned());
     generator.internal_token = Some(token.to_owned());
     collector.internal_token = Some(token.to_owned());
@@ -257,9 +261,20 @@ mod tests {
         assert_eq!(c.bind_address.to_string(), "127.0.0.1:8080");
         assert!(c.ext_authz_address.ip().is_loopback());
         assert!(c.redis_url.is_none() && c.require_key);
+        assert!(c.tls.is_none());
         for token in [&d.internal_token, &g.internal_token, &c.internal_token] {
             assert_eq!(token.as_deref(), Some("inner"));
         }
+    }
+
+    #[test]
+    fn the_collector_serves_the_certificate_it_is_given() {
+        let c = applied(&[
+            ("WITHHUMAN_TLS_CERT", "/etc/cert.pem"),
+            ("WITHHUMAN_TLS_KEY", "/etc/key.pem"),
+        ])
+        .2;
+        assert_eq!(c.tls, Some(("/etc/cert.pem".into(), "/etc/key.pem".into())));
     }
 
     #[test]

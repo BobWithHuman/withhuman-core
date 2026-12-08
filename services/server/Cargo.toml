@@ -20,3 +20,8 @@ withhuman-local = { version = "0.1.0", path = "../local" }
 [features]
 # PostgreSQL inside the binary, as in the personal engine.
 bundled = ["withhuman-local/bundled"]
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+serde_json = "1.0"
+tokio-postgres = "0.7"
