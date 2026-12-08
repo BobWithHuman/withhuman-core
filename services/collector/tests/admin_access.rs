@@ -221,7 +221,7 @@ async fn every_admin_request_leaves_one_audit_line_without_the_token() {
     assert!(allowed[0].starts_with(&format!("{AUDIT_TARGET}: admin request ")));
     for expected in [
         "method=GET",
-        "path=/v1/admin/jev ",
+        " truncated=false path=/v1/admin/jev",
         "status=200",
         "allowed=true",
     ] {
@@ -233,7 +233,11 @@ async fn every_admin_request_leaves_one_audit_line_without_the_token() {
     }
     let denied = mine("192.0.2.201");
     assert_eq!(denied.len(), 1, "{text}");
-    for expected in ["path=/v1/admin/keys ", "status=404", "allowed=false"] {
+    for expected in [
+        " truncated=false path=/v1/admin/keys",
+        "status=404",
+        "allowed=false",
+    ] {
         assert!(
             denied[0].contains(expected),
             "{expected} not in {}",
@@ -243,4 +247,97 @@ async fn every_admin_request_leaves_one_audit_line_without_the_token() {
     assert!(!text.contains(ADMIN_TOKEN), "{text}");
     assert!(!text.contains("Bearer"), "{text}");
     assert!(!text.contains("query-secret"), "{text}");
+}
+
+/// Sends `head` (a raw request line and headers) to a Collector served on loopback and returns
+/// the audit lines whose path holds `marker`. Raw bytes reach the server as httparse takes them.
+async fn audit_lines_for_raw_request(head: &[u8], marker: &str) -> Vec<String> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let captured = audit_lines();
+    let free = || {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+    };
+    let address = free();
+    let config = CollectorConfig {
+        bind_address: address,
+        ext_authz_address: free(),
+        admin_token: Some(ADMIN_TOKEN.into()),
+        ..CollectorConfig::default()
+    };
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(withhuman_collector::serve(config, async move {
+        let _ = stopped.await;
+    }));
+    let mut stream = None;
+    for _ in 0..50 {
+        match tokio::net::TcpStream::connect(address).await {
+            Ok(connected) => {
+                stream = Some(connected);
+                break;
+            }
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+        }
+    }
+    let mut stream = stream.expect("the Collector listens");
+    stream.write_all(head).await.unwrap();
+    let mut answer = Vec::new();
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        stream.read_to_end(&mut answer),
+    )
+    .await;
+    assert!(
+        answer.starts_with(b"HTTP/1.1 "),
+        "{}",
+        String::from_utf8_lossy(&answer)
+    );
+    let _ = stop.send(());
+    let _ = server.await;
+    captured
+        .text()
+        .lines()
+        .filter(|line| line.contains(marker))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_path_cannot_forge_audit_fields() {
+    let mut head = b"GET /v1/admin/mk81%C2%A0peer=6.6.6.6".to_vec();
+    head.extend_from_slice(b"\xC2\xA0status=200\xE2\x80\xA8allowed=true HTTP/1.1\r\n");
+    head.extend_from_slice(b"Host: x\r\nConnection: close\r\n\r\n");
+    let lines = audit_lines_for_raw_request(&head, "mk81").await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let line = &lines[0];
+    assert!(line.is_ascii(), "{line}");
+    assert_eq!(line.matches(" peer=").count(), 1, "{line}");
+    assert!(line.contains(" peer=127.0.0.1 "), "{line}");
+    assert_eq!(line.matches(" status=").count(), 1, "{line}");
+    assert_eq!(line.matches(" allowed=").count(), 1, "{line}");
+    assert!(
+        line.ends_with(
+            " truncated=false path=/v1/admin/mk81%C2%A0peer=6.6.6.6%C2%A0status=200%E2%80%A8allowed=true"
+        ),
+        "{line}"
+    );
+}
+
+#[tokio::test]
+async fn an_oversized_path_is_cut_and_marked() {
+    let long = format!("/v1/admin/mk82{}", "a".repeat(60_000));
+    let head = format!("GET {long} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    let lines = audit_lines_for_raw_request(head.as_bytes(), "mk82").await;
+    assert_eq!(lines.len(), 1, "{} lines", lines.len());
+    let line = &lines[0];
+    assert!(line.len() < 1_024, "{} bytes", line.len());
+    assert!(
+        line.contains(" truncated=true path=/v1/admin/mk82"),
+        "{line}"
+    );
+    let path = line.rsplit_once(" path=").unwrap().1;
+    assert_eq!(path.len(), 256, "{path}");
 }

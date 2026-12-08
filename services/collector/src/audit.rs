@@ -68,11 +68,23 @@ impl Subscriber for AuditLog {
     fn exit(&self, _span: &span::Id) {}
 }
 
-/// `message key=value key=value`.
+/// The most bytes of one field's value in a line. The admin API's own fields are shorter; this
+/// keeps any other from making the journal split the line.
+const MAX_FIELD: usize = 512;
+
+/// `message key=value key=value`. Values are escaped as the admin path is
+/// ([`crate::admin_access::audited`]), so none can carry a space or a line break into the line.
 #[derive(Default)]
 struct Line {
     message: String,
     fields: String,
+}
+
+impl Line {
+    fn field(&mut self, field: &Field, value: &str) {
+        let (value, _) = crate::admin_access::audited(value, MAX_FIELD);
+        let _ = write!(self.fields, " {}={value}", field.name());
+    }
 }
 
 impl Visit for Line {
@@ -80,7 +92,7 @@ impl Visit for Line {
         if field.name() == "message" {
             self.message.push_str(value);
         } else {
-            let _ = write!(self.fields, " {}={value}", field.name());
+            self.field(field, value);
         }
     }
 
@@ -88,7 +100,7 @@ impl Visit for Line {
         if field.name() == "message" {
             let _ = write!(self.message, "{value:?}");
         } else {
-            let _ = write!(self.fields, " {}={value:?}", field.name());
+            self.field(field, &format!("{value:?}"));
         }
     }
 }

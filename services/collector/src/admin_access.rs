@@ -79,9 +79,9 @@ pub(crate) async fn guard(
         return next.run(request).await;
     }
     let started = Instant::now();
-    let method = request.method().clone();
+    let (method, _) = audited(request.method().as_str(), MAX_AUDITED_METHOD);
     // The path alone: a query string is not recorded.
-    let path = request.uri().path().to_owned();
+    let (path, truncated) = audited(request.uri().path(), MAX_AUDITED_PATH);
     let peer = peer_ip(&request);
     let allowed = match allow.as_ref() {
         None => true,
@@ -95,17 +95,43 @@ pub(crate) async fn guard(
     };
     // Neither the Authorization header nor a body is recorded.
     let peer = peer.map_or_else(|| "unknown".to_owned(), |ip| ip.to_string());
+    // The path last: whatever a caller put in it, the fields before it are the server's own.
     tracing::info!(
         target: AUDIT_TARGET,
         method = %method,
-        path = %path,
         peer = %peer,
         status = response.status().as_u16(),
         allowed,
         elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        truncated,
+        path = %path,
         "admin request"
     );
     response
+}
+
+/// Bytes of a path kept in an audit line; the rest is dropped and the line says `truncated`.
+const MAX_AUDITED_PATH: usize = 256;
+const MAX_AUDITED_METHOD: usize = 32;
+
+/// `value` as it goes into an audit line: every byte outside the visible ASCII range
+/// (`0x21..=0x7E`) percent-encoded, so a request cannot write a space, a line break or a Unicode
+/// separator into the line and pass off text as another field or record, and at most `max`
+/// bytes, so it cannot make the journal split the line either. True when it was cut.
+pub(crate) fn audited(value: &str, max: usize) -> (String, bool) {
+    let mut out = String::with_capacity(value.len().min(max));
+    for byte in value.bytes() {
+        let piece = if (0x21..=0x7E).contains(&byte) {
+            char::from(byte).to_string()
+        } else {
+            format!("%{byte:02X}")
+        };
+        if out.len() + piece.len() > max {
+            return (out, true);
+        }
+        out.push_str(&piece);
+    }
+    (out, false)
 }
 
 #[cfg(test)]
@@ -149,6 +175,22 @@ mod tests {
             let e = parse_admin_allow(value).unwrap_err();
             assert!(e.contains("invalid address"), "{value:?}: {e}");
         }
+    }
+
+    #[test]
+    fn an_audited_value_is_visible_ascii_and_capped() {
+        assert_eq!(
+            audited("/v1/admin/keys", 256),
+            ("/v1/admin/keys".into(), false)
+        );
+        let (path, cut) = audited("/v1/admin/a\u{a0}peer=1.2.3.4\u{2028}status=200 x\n", 256);
+        assert_eq!(
+            path,
+            "/v1/admin/a%C2%A0peer=1.2.3.4%E2%80%A8status=200%20x%0A"
+        );
+        assert!(!cut);
+        let (path, cut) = audited(&format!("/v1/admin/{}", "\u{a0}".repeat(100)), 256);
+        assert!(cut && path.len() <= 256 && path.ends_with("%A0"), "{path}");
     }
 
     #[test]
