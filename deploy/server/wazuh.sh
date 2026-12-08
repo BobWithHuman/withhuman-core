@@ -44,7 +44,10 @@ if [ "$dry_run" = 1 ]; then
     run apt-get update
     run apt-get install -y "wazuh-manager=$wazuh_version"
     run apt-mark hold wazuh-manager
-    run systemctl enable --now wazuh-manager
+    run "trim /var/ossec/etc/ossec.conf (backup ossec.conf.withhuman.bak): disable rootcheck, syscheck, sca, vulnerability-detection, indexer, cis-cat, osquery, docker-listener"
+    run "write /var/ossec/etc/shared/default/agent.conf (syscollector hardware/os/packages/processes every 1h; syscheck, rootcheck, sca off)"
+    run systemctl enable wazuh-manager
+    run systemctl restart wazuh-manager
     run "wait for $api_url, then create/reset user $api_user with role $role_name through the API"
     log "$tls_why"
     echo "WITHHUMAN_WAZUH_URL=$api_url"
@@ -75,9 +78,88 @@ fi
 command -v jq >/dev/null || { apt-get install -y -qq jq >&2; }
 
 
-# 3. start it: systemd when it is PID 1, the manager's own control script otherwise
+# Device identification only: the engine reads agents and syscollector inventory, so the
+# security features that need an indexer or a GUI are switched off. Each sed only flips the
+# flag inside its own block, so a second run changes nothing.
+ossec_conf=/var/ossec/etc/ossec.conf
+agent_conf=/var/ossec/etc/shared/default/agent.conf
+agent_marker='<!-- managed by withhuman wazuh.sh -->'
+conf_changed=0
+
+trim_manager_conf() {
+    local before
+    before="$(cksum <"$ossec_conf")"
+    [ -f "$ossec_conf.withhuman.bak" ] || cp -p "$ossec_conf" "$ossec_conf.withhuman.bak"
+    local tag
+    for tag in rootcheck syscheck; do
+        sed -i -E "/<$tag>/,/<\/$tag>/ s|<disabled>no</disabled>|<disabled>yes</disabled>|" "$ossec_conf"
+    done
+    for tag in sca vulnerability-detection indexer; do
+        sed -i -E "/<$tag>/,/<\/$tag>/ s|<enabled>yes</enabled>|<enabled>no</enabled>|" "$ossec_conf"
+    done
+    for tag in cis-cat osquery docker-listener; do
+        sed -i -E "/<wodle name=\"$tag\">/,/<\/wodle>/ s|<disabled>no</disabled>|<disabled>yes</disabled>|" "$ossec_conf"
+    done
+    [ "$before" = "$(cksum <"$ossec_conf")" ] || conf_changed=1
+}
+
+write_agent_conf() {
+    local new
+    new="$(mktemp)"
+    cat >"$new" <<AGENT
+<agent_config>
+  $agent_marker
+  <wodle name="syscollector">
+    <disabled>no</disabled>
+    <interval>1h</interval>
+    <scan_on_start>yes</scan_on_start>
+    <hardware>yes</hardware>
+    <os>yes</os>
+    <packages>yes</packages>
+    <processes>yes</processes>
+    <network>no</network>
+    <ports all="no">no</ports>
+    <users>no</users>
+    <groups>no</groups>
+    <services>no</services>
+    <browser_extensions>no</browser_extensions>
+  </wodle>
+  <syscheck>
+    <disabled>yes</disabled>
+  </syscheck>
+  <rootcheck>
+    <disabled>yes</disabled>
+  </rootcheck>
+  <sca>
+    <enabled>no</enabled>
+  </sca>
+</agent_config>
+AGENT
+    if ! cmp -s "$new" "$agent_conf"; then
+        if [ -f "$agent_conf" ] && ! grep -qF "$agent_marker" "$agent_conf" && [ -s "$agent_conf" ] \
+            && grep -qv -E '^\s*(<\?|<!--|</?agent_config>|$)' "$agent_conf" 2>/dev/null; then
+            [ -f "$agent_conf.withhuman.bak" ] || cp -p "$agent_conf" "$agent_conf.withhuman.bak"
+        fi
+        cat "$new" >"$agent_conf"
+        chown wazuh:wazuh "$agent_conf"
+        chmod 660 "$agent_conf"
+        conf_changed=1
+    fi
+    rm -f "$new"
+    /var/ossec/bin/verify-agent-conf -f "$agent_conf" >&2 || die "Wazuh rejected the agent.conf this script wrote ($agent_conf)"
+}
+
+trim_manager_conf
+write_agent_conf
+log "Log collection set locally in each agent's own ossec.conf is not changed by this."
+
+# 3. start it (restart when the trim above changed the config): systemd when it is PID 1,
+# the manager's own control script otherwise
 if [ -d /run/systemd/system ]; then
-    systemctl enable --now wazuh-manager >&2
+    systemctl enable wazuh-manager >&2
+    if [ "$conf_changed" = 1 ]; then systemctl restart wazuh-manager >&2; else systemctl start wazuh-manager >&2; fi
+elif [ "$conf_changed" = 1 ]; then
+    /var/ossec/bin/wazuh-control restart >&2
 else
     /var/ossec/bin/wazuh-control start >&2 || true
 fi

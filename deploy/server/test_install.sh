@@ -100,6 +100,7 @@ wz="$(mktemp -d)"
 bash "$here/wazuh.sh" --dry-run </dev/null >"$wz/out" 2>"$wz/err" || { cat "$wz/err"; fail "wazuh.sh --dry-run failed"; }
 grep -F "wazuh-manager=4.14.*" "$wz/err" >/dev/null || fail "wazuh dry run lacks the pinned version"
 grep -F "apt-mark hold wazuh-manager" "$wz/err" >/dev/null || fail "wazuh dry run lacks apt-mark hold"
+grep -F "agent.conf" "$wz/err" >/dev/null || fail "wazuh dry run lacks the agent.conf trim"
 grep -q "^WITHHUMAN_WAZUH_URL=https://127.0.0.1:55000$" "$wz/out" || fail "wazuh dry run: URL line missing"
 grep -q "^WITHHUMAN_WAZUH_USER=withhuman$" "$wz/out" || fail "wazuh dry run: user line missing"
 grep -Eq "^WITHHUMAN_WAZUH_PASSWORD=.+" "$wz/out" || fail "wazuh dry run: password line missing"
