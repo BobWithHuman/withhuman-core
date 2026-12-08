@@ -1,9 +1,9 @@
 //! Who may reach the administration API (`/v1/admin/...`), and the record of every request to it.
 //!
-//! The admin API can issue and revoke keys and point every employee's prompts at another Jev, so
-//! a bearer token alone is not enough on a port every PC can reach: the company server lets in
-//! only the addresses `WITHHUMAN_ADMIN_ALLOW_FROM` names. Anyone else gets the answer of a
-//! disabled admin API, so the port does not reveal that one is there. Every admin request, let in
+//! The admin API can issue and revoke keys and point every employee's prompts at another Jev.
+//! When `WITHHUMAN_ADMIN_ALLOW_FROM` is set, only the addresses it names get past the bearer
+//! token's check; anyone else gets the answer of a disabled admin API, so the port does not
+//! reveal that one is there. Unset, the token alone guards it. Every admin request, let in
 //! or not, leaves one line under [`AUDIT_TARGET`]; the server's log (journald under systemd) is
 //! the audit trail.
 

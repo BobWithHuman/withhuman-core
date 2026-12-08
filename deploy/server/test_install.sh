@@ -386,21 +386,22 @@ for good_url in "http://127.1.2.3:9000/" "http://LOCALHOST:11435" "http://[::1]:
     rm -rf "$good_root"
 done
 
-# --admin-from: loopback by default, written when given, kept on a re-run without it
+# --admin-from: nothing written by default (admin token from anywhere), written when given,
+# kept on a re-run without it
 adm="$(mktemp -d)"
 adm_env="$adm/etc/withhuman/server.env"
 INSTALL_ROOT="$adm" bash "$install_sh" --dry-run --public-name test.local --jev-key k </dev/null >"$adm/out1" 2>&1 \
     || { cat "$adm/out1"; fail "admin default dry-run failed"; }
-grep -qx "WITHHUMAN_ADMIN_ALLOW_FROM=127.0.0.1,::1" "$adm_env" || fail "loopback admin allowlist not written by default"
-grep -qF "admin API from:  127.0.0.1,::1" "$adm/out1" || fail "summary lacks the admin allowlist"
-grep -qF "the security officer's app needs its PC's address here (--admin-from 10.0.0.5) or an SSH tunnel" "$adm/out1" \
-    || fail "summary lacks the loopback-only note"
+! grep -q "^WITHHUMAN_ADMIN_ALLOW_FROM=" "$adm_env" || fail "an admin allowlist was written without --admin-from"
+[ "$(grep -c "^관리 API:" "$adm/out1")" = 1 ] || fail "summary must have exactly one admin API line"
+grep -qxF "관리 API: admin 토큰으로 어디서나 (주소 제한: --admin-from)" "$adm/out1" || fail "summary lacks the open admin API line"
+! grep -qF "SSH tunnel" "$adm/out1" || fail "loopback-only note still shown"
 INSTALL_ROOT="$adm" bash "$install_sh" --dry-run --public-name test.local --admin-from "10.0.0.5, 192.168.10.0/24" </dev/null >"$adm/out2" 2>&1 \
     || { cat "$adm/out2"; fail "--admin-from re-run failed"; }
 [ "$(grep -c '^WITHHUMAN_ADMIN_ALLOW_FROM=' "$adm_env")" = 1 ] || fail "--admin-from left more than one line"
 grep -qx "WITHHUMAN_ADMIN_ALLOW_FROM=10.0.0.5,192.168.10.0/24" "$adm_env" || fail "--admin-from not written"
-grep -qF "admin API from:  10.0.0.5,192.168.10.0/24" "$adm/out2" || fail "summary lacks the new admin allowlist"
-! grep -qF "SSH tunnel" "$adm/out2" || fail "loopback-only note shown for a non-loopback allowlist"
+[ "$(grep -c "^관리 API:" "$adm/out2")" = 1 ] || fail "summary must have exactly one admin API line"
+grep -qF "관리 API: 10.0.0.5,192.168.10.0/24 에서만" "$adm/out2" || fail "summary lacks the admin allowlist"
 [ "$(mode "$adm_env")" = "600" ] || fail "server.env mode changed by --admin-from"
 INSTALL_ROOT="$adm" bash "$install_sh" --dry-run --public-name test.local </dev/null >"$adm/out3" 2>&1 \
     || { cat "$adm/out3"; fail "re-run without --admin-from failed"; }

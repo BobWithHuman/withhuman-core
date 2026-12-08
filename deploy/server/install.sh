@@ -4,9 +4,10 @@
 #                     [--jev-url URL] [--jev-model MODEL] [--jev-key KEY] [--admin-from LIST] [--dry-run]
 #   sudo ./install.sh --renew-cert [--new-ca] [--dry-run]
 # --wazuh-package installs the Wazuh manager from that local .deb (closed networks); it
-# implies --with-wazuh. --admin-from names who may use the admin API (comma-separated
-# addresses or networks; this machine only by default). --renew-cert issues a new server
-# certificate from the CA this script made, kept in /etc/withhuman/tls (PCs change nothing);
+# implies --with-wazuh. --admin-from limits the admin API to those addresses or networks
+# (comma-separated; without it the admin token works from anywhere). --renew-cert issues a
+# new server certificate from the CA this script made, kept in /etc/withhuman/tls (PCs change
+# nothing);
 # --new-ca makes a new CA too, which every PC must then trust again.
 # Every path is prefixed with ${INSTALL_ROOT:-} so --dry-run (and the test) can write to a
 # scratch directory instead of the real system.
@@ -51,7 +52,7 @@ while [ $# -gt 0 ]; do
         --admin-from) [ $# -ge 2 ] || die "--admin-from needs a value"; admin_from="$2"; admin_from_given=1; shift ;;
         --renew-cert) renew_cert=1 ;;
         --new-ca) new_ca=1; renew_cert=1 ;;
-        -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
         *) die "unknown option: $1" ;;
     esac
     shift
@@ -333,8 +334,8 @@ else
         } >"$env_file"
     )
 fi
-# Who may use the admin API: given now, or kept from before (the example's loopback default
-# on a fresh install).
+# Who may use the admin API: given now, or kept from before; no line means the admin token
+# alone.
 if [ -n "$admin_from" ]; then
     sed -i '/^WITHHUMAN_ADMIN_ALLOW_FROM=/d' "$env_file"
     echo "WITHHUMAN_ADMIN_ALLOW_FROM=$admin_from" >>"$env_file"
@@ -391,15 +392,11 @@ else
 fi
 echo "viewer password: $(env_value WITHHUMAN_VIEWER_PASSWORD)"
 echo "admin token:     $(env_value WITHHUMAN_ADMIN_TOKEN)"
-admin_allow="$(env_value WITHHUMAN_ADMIN_ALLOW_FROM)"; admin_allow="${admin_allow:-127.0.0.1,::1}"
-echo "admin API from:  $admin_allow  (others get 404; every request is logged: journalctl -u withhuman-server | grep withhuman::audit)"
-only_loopback=1
-IFS=',' read -r -a admin_nets <<<"$admin_allow"
-for net in "${admin_nets[@]}"; do
-    [[ "$net" =~ ^(127\.[0-9.]+|::1)(/[0-9]+)?$ ]] || only_loopback=0
-done
-if [ "$only_loopback" = 1 ]; then
-    echo "  note: the security officer's app needs its PC's address here (--admin-from 10.0.0.5) or an SSH tunnel"
+admin_allow="$(env_value WITHHUMAN_ADMIN_ALLOW_FROM)"
+if [ -n "$admin_allow" ]; then
+    echo "관리 API: $admin_allow 에서만 (admin 토큰 필요)"
+else
+    echo "관리 API: admin 토큰으로 어디서나 (주소 제한: --admin-from)"
 fi
 if [ "$self_signed" = 1 ]; then
     echo "CA file:        /etc/withhuman/tls/ca.pem  (give this to clients)"

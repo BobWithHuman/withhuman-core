@@ -63,7 +63,7 @@ pub struct CollectorConfig {
     pub admin_token: Option<String>,
     /// Who may reach the administration API: requests to `/v1/admin/...` from any other address
     /// get the answer of a disabled API (404). Any address when unset (`WITHHUMAN_ADMIN_ALLOW_FROM`,
-    /// see [`crate::parse_admin_allow`]); the company server always sets it.
+    /// see [`crate::parse_admin_allow`]).
     pub admin_allow: Option<Vec<IpNet>>,
     /// How long a key's verification is reused before the Generator is asked again; a revoked
     /// key stops working within this time.

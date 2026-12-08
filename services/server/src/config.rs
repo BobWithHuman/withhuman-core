@@ -18,8 +18,6 @@ const DEFAULT_PG_PORT: u16 = 15432;
 const DECISION_ADDR: &str = "127.0.0.1:8082";
 const GENERATOR_ADDR: &str = "127.0.0.1:8081";
 const EXT_AUTHZ_ADDR: &str = "127.0.0.1:9000";
-/// Who may use the admin API unless `WITHHUMAN_ADMIN_ALLOW_FROM` says otherwise: this machine.
-const DEFAULT_ADMIN_ALLOW_FROM: &str = "127.0.0.1,::1";
 
 /// A certificate and its private key, as PEM files.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,9 +39,9 @@ pub struct ServerConfig {
     /// Whether agents must present a key: on by default (`on`/`true`/`1`), off with
     /// `WITHHUMAN_REQUIRE_KEY` set to `off`, `false`, or `0`.
     pub require_key: bool,
-    /// The addresses that may use the admin API (`WITHHUMAN_ADMIN_ALLOW_FROM`, this machine by
-    /// default).
-    pub admin_allow: Vec<IpNet>,
+    /// The addresses that may use the admin API (`WITHHUMAN_ADMIN_ALLOW_FROM`); any address with
+    /// the admin token when unset.
+    pub admin_allow: Option<Vec<IpNet>>,
 }
 
 /// Without the passwords: a config printed in a log or a failed test does not leak them.
@@ -127,11 +125,15 @@ pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<ServerConf
         },
     };
 
-    // Read as given: an empty value is an error, never "from anywhere".
-    let admin_allow_value =
-        lookup("WITHHUMAN_ADMIN_ALLOW_FROM").unwrap_or_else(|| DEFAULT_ADMIN_ALLOW_FROM.into());
-    let admin_allow = parse_admin_allow(&admin_allow_value)
-        .map_err(|e| format!("WITHHUMAN_ADMIN_ALLOW_FROM {admin_allow_value:?} {e}"))?;
+    // Unset: the admin token alone, from anywhere. Set, it is read as given: an empty value is
+    // an error, never "from anywhere".
+    let admin_allow = match lookup("WITHHUMAN_ADMIN_ALLOW_FROM") {
+        None => None,
+        Some(value) => Some(
+            parse_admin_allow(&value)
+                .map_err(|e| format!("WITHHUMAN_ADMIN_ALLOW_FROM {value:?} {e}"))?,
+        ),
+    };
 
     Ok(ServerConfig {
         store: StoreSettings {
@@ -187,7 +189,7 @@ pub fn apply(
     collector.decision_url = Some(format!("http://{DECISION_ADDR}"));
     collector.redis_url = None;
     collector.require_key = config.require_key;
-    collector.admin_allow = Some(config.admin_allow.clone());
+    collector.admin_allow = config.admin_allow.clone();
     collector.tls = config
         .tls
         .as_ref()
@@ -357,15 +359,8 @@ mod tests {
     }
 
     #[test]
-    fn the_admin_api_is_for_this_machine_unless_told_otherwise() {
-        let c = applied(&[]).2;
-        let allow: Vec<String> = c
-            .admin_allow
-            .unwrap()
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        assert_eq!(allow, ["127.0.0.1/32", "::1/128"]);
+    fn the_admin_api_is_limited_to_addresses_only_when_told() {
+        assert_eq!(applied(&[]).2.admin_allow, None);
 
         let c = applied(&[(
             "WITHHUMAN_ADMIN_ALLOW_FROM",
