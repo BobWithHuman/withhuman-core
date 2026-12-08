@@ -1,0 +1,22 @@
+[package]
+name = "withhuman-server"
+description = "The company engine: Collector, Generator and Decision in one process, on its own PostgreSQL"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tokio = { version = "1.0", features = ["macros", "rt-multi-thread"] }
+withhuman-collector = { version = "0.1.0", path = "../collector" }
+withhuman-common = { version = "0.1.0", path = "../../crates/common" }
+withhuman-decision = { version = "0.1.0", path = "../decision" }
+withhuman-generator = { version = "0.1.0", path = "../generator" }
+withhuman-local = { version = "0.1.0", path = "../local" }
+
+[features]
+# PostgreSQL inside the binary, as in the personal engine.
+bundled = ["withhuman-local/bundled"]

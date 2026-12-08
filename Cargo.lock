@@ -3053,6 +3053,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "withhuman-server"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+ "withhuman-collector",
+ "withhuman-common",
+ "withhuman-decision",
+ "withhuman-generator",
+ "withhuman-local",
+]
+
+[[package]]
 name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
