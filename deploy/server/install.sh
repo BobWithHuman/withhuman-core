@@ -86,11 +86,77 @@ if [ "$dry_run" = 0 ] && [ -z "$root" ] && [ "$(id -u)" != 0 ]; then
     die "run as root (sudo ./install.sh)"
 fi
 case "$jev_url$jev_key$jev_model$public_name$admin_from" in *$'\n'*) die "values must be single-line" ;; esac
-# The server checks each entry when it starts; here only what could break server.env.
+
+# An IPv4 address as the server reads it: four octets 0-255, no leading zeros.
+valid_ipv4() {
+    local octet
+    [[ "$1" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+    for octet in "${BASH_REMATCH[@]:1}"; do
+        [[ "$octet" =~ ^(0|[1-9][0-9]*)$ ]] && [ "$octet" -le 255 ] || return 1
+    done
+}
+
+# An IPv6 address: groups of 1-4 hex digits, at most one "::", optionally ending in IPv4.
+valid_ipv6() {
+    local addr="$1" groups=0 left right part double=0 group
+    local -a split
+    [[ "$addr" == *:* ]] || return 1
+    if [[ "$addr" =~ ^(.*:)([0-9]+\.[0-9.]+)$ ]]; then
+        addr="${BASH_REMATCH[1]}"
+        valid_ipv4 "${BASH_REMATCH[2]}" || return 1
+        groups=2
+        [[ "$addr" == *:: ]] || addr="${addr%:}"
+    fi
+    if [[ "$addr" == *::* ]]; then
+        double=1
+        left="${addr%%::*}"
+        right="${addr#*::}"
+        [[ "$right" != *::* ]] || return 1
+    else
+        left="$addr"
+        right=""
+    fi
+    for part in "$left" "$right"; do
+        [ -n "$part" ] || continue
+        IFS=':' read -r -a split <<<"$part"
+        [[ "$part" != :* && "$part" != *: ]] || return 1
+        for group in "${split[@]}"; do
+            [[ "$group" =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1
+            groups=$((groups + 1))
+        done
+    done
+    if [ "$double" = 1 ]; then [ "$groups" -le 7 ]; else [ "$groups" = 8 ]; fi
+}
+
+# One --admin-from entry: an address, or a network with a prefix (/0-32 or /0-128).
+valid_net() {
+    local addr="${1%%/*}" prefix="" max
+    if [[ "$1" == */* ]]; then
+        prefix="${1#*/}"
+        [[ "$prefix" =~ ^(0|[1-9][0-9]{0,2})$ ]] || return 1
+    fi
+    if valid_ipv4 "$addr"; then
+        max=32
+    elif valid_ipv6 "$addr"; then
+        max=128
+    else
+        return 1
+    fi
+    [ -z "$prefix" ] || [ "$prefix" -le "$max" ]
+}
+
+# Checked entry by entry before anything is written: the server refuses to start on a bad
+# value, and a typo must not leave it restarting in a loop.
 if [ "$admin_from_given" = 1 ]; then
     admin_from="${admin_from// /}"
-    [[ "$admin_from" =~ ^[0-9A-Fa-f.:/,]+$ ]] && [[ "$admin_from" =~ [0-9A-Fa-f] ]] \
+    [ -n "${admin_from//,/}" ] \
         || die "--admin-from takes IP addresses or networks separated by commas, e.g. 10.0.0.5,192.168.10.0/24"
+    IFS=',' read -r -a admin_entries <<<"$admin_from"
+    for entry in "${admin_entries[@]}"; do
+        [ -n "$entry" ] || continue
+        valid_net "$entry" \
+            || die "--admin-from: '$entry' is not an IP address or network (e.g. 10.0.0.5, 192.168.10.0/24, fd00::/8)"
+    done
 fi
 # The name goes into certificate extensions, where a comma or space would change their meaning.
 if [ -n "$public_name" ] && ! [[ "$public_name" =~ ^[A-Za-z0-9.:-]+$ ]]; then

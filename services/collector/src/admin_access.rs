@@ -154,6 +154,27 @@ mod tests {
         );
     }
 
+    /// What `install.sh --admin-from` lets through (its test lists the same values) must start
+    /// the server.
+    #[test]
+    fn every_form_install_sh_accepts_is_read() {
+        for value in [
+            "10.0.0.5",
+            "0.0.0.0/0",
+            "192.168.10.0/24",
+            "fd00::/8",
+            "::1",
+            "::",
+            "::ffff:10.0.0.5",
+            "1:2:3:4:5:6:7:8/128",
+            "1:2:3:4:5:6:1.2.3.4",
+            "FE80::1",
+            "10.0.0.5,fd00::5,",
+        ] {
+            assert!(parse_admin_allow(value).is_ok(), "{value}");
+        }
+    }
+
     #[test]
     fn an_ipv4_mapped_address_is_read_as_ipv4() {
         let nets = parse_admin_allow("::ffff:10.0.0.5").unwrap();

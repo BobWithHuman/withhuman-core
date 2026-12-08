@@ -438,7 +438,9 @@ INSTALL_ROOT="$adm" bash "$install_sh" --dry-run --public-name test.local </dev/
     || { cat "$adm/out3"; fail "re-run without --admin-from failed"; }
 grep -qx "WITHHUMAN_ADMIN_ALLOW_FROM=10.0.0.5,192.168.10.0/24" "$adm_env" || fail "admin allowlist not kept on re-run"
 rm -rf "$adm"
-for bad_from in "" "," "10.0.0.5;rm -rf /" "any" "10.0.0.5 # x"; do
+for bad_from in "" "," "10.0.0.5;rm -rf /" "any" "10.0.0.5 # x" \
+    "10.0.0.5/" "abc" "1.2.3.4.5" "256.1.1.1" "010.0.0.1" "10.0.0.0/33" "10.0.0.0/08" "1.2.3" \
+    "fd00::/129" "1::2::3" "12345::" ":1::2" "1:2:3:4:5:6:7" "::ffff:1.2.3" "fd00::5/" "10.0.0.5,abc"; do
     bad_root="$(mktemp -d)"
     if INSTALL_ROOT="$bad_root" bash "$install_sh" --dry-run --public-name test.local --jev-key k --admin-from "$bad_from" \
         </dev/null >"$bad_root/out" 2>&1; then
@@ -448,6 +450,14 @@ for bad_from in "" "," "10.0.0.5;rm -rf /" "any" "10.0.0.5 # x"; do
     grep -q -- "--admin-from" "$bad_root/out" || { cat "$bad_root/out"; rm -rf "$bad_root"; fail "error for --admin-from '$bad_from' unclear"; }
     [ ! -e "$bad_root/etc" ] || { rm -rf "$bad_root"; fail "install.sh wrote files before rejecting --admin-from '$bad_from'"; }
     rm -rf "$bad_root"
+done
+# every form the server accepts (see parse_admin_allow's tests) passes
+for good_from in "10.0.0.5" "0.0.0.0/0" "192.168.10.0/24" "fd00::/8" "::1" "::" "::ffff:10.0.0.5" \
+    "1:2:3:4:5:6:7:8/128" "1:2:3:4:5:6:1.2.3.4" "FE80::1" "10.0.0.5,fd00::5,"; do
+    good_root="$(mktemp -d)"
+    INSTALL_ROOT="$good_root" bash "$install_sh" --dry-run --public-name test.local --jev-key k --admin-from "$good_from" \
+        </dev/null >"$good_root/out" 2>&1 || { cat "$good_root/out"; rm -rf "$good_root"; fail "--admin-from '$good_from' refused"; }
+    rm -rf "$good_root"
 done
 
 echo "PASS: install.sh dry-run"
