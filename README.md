@@ -53,6 +53,54 @@ Download the app for your OS from the [latest release](https://github.com/BobWit
 
 On macOS you can also install it with Homebrew: `brew install --cask bobwithhuman/tap/withhuman`.
 
+## Judging
+
+The engine asks a decision model, Jev, what caused each call and whether it goes against what you
+asked. Pick where Jev runs in the app's **Settings**.
+
+### Jev API
+
+Paste your TypeSafe API key under **Jev API**. The model is `jev-1.14.0`.
+
+### Local Jev
+
+Run a Jev-compatible server on your own machine, so no call leaves it. We use
+[Ollaya](https://github.com/ollaya-dev/ollaya) with `winnow:e4b`.
+
+1. Install Ollaya.
+
+   ```sh
+   curl -fsSL https://ollaya.dev/install.sh | sh
+   ```
+
+2. Pull the model (8 GB).
+
+   ```sh
+   ollaya pull winnow:e4b
+   ```
+
+3. Start the server and keep the model loaded. Loading it takes 4–25 s, longer than the engine
+   waits for an answer (10 s).
+
+   ```sh
+   OLLAYA_KEEP_ALIVE=-1 ollaya serve
+   ```
+
+4. In **Settings → Local Jev**, enter `http://127.0.0.1:11435` and pick `winnow:e4b`.
+
+| | `winnow:e4b`, measured on an Apple M5 with 24 GB |
+|---|---|
+| Memory while loaded | 6–8 GB |
+| Disk | 8 GB |
+| One question | 0.5 s |
+| One call (five questions) | 1.3–1.7 s |
+
+Use a model of a few billion parameters. Small classifiers such as `laya` (322M–421M parameters,
+512–1,024 tokens of context) cannot tell whether a call breaks a condition you set, and they deny
+ordinary calls.
+
+An address other than this machine must use `https`.
+
 ## Supported agents
 
 <table align="center">
