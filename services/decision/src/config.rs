@@ -169,7 +169,7 @@ impl DecisionConfig {
             mock_delay,
             jev,
             jev_ca_cert: path_env("JEV_CA_CERT"),
-            jev_override_path: path_env("WITHHUMAN_JEV_CONFIG"),
+            jev_override_path: override_path_for_profile(profile, path_env("WITHHUMAN_JEV_CONFIG")),
             thresholds,
             trace,
             internal_token: withhuman_common::internal::token_from_env(),
@@ -295,6 +295,15 @@ fn path_env(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// The personal profile (`withhuman-local`) does not load runtime Jev override files.
+fn override_path_for_profile(profile: Profile, configured: Option<PathBuf>) -> Option<PathBuf> {
+    if profile.is_personal() {
+        None
+    } else {
+        configured
+    }
+}
+
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
@@ -337,5 +346,18 @@ mod tests {
         ] {
             assert!(!secure_enough(url), "{url} should be rejected");
         }
+    }
+
+    #[test]
+    fn personal_profile_ignores_jev_override_path() {
+        let configured = Some(PathBuf::from("/tmp/jev.json"));
+        assert_eq!(
+            override_path_for_profile(Profile::Personal, configured.clone()),
+            None
+        );
+        assert_eq!(
+            override_path_for_profile(Profile::Enterprise, configured.clone()),
+            configured
+        );
     }
 }

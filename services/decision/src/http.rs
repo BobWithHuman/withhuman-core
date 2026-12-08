@@ -243,11 +243,16 @@ async fn test_jev(State(service): State<DecisionService>, request: Request) -> R
 }
 
 fn jev_admin_error(err: JevAdminError) -> Response {
-    let status = match &err {
-        JevAdminError::BadRequest(_) => StatusCode::BAD_REQUEST,
-        JevAdminError::Persistence(_) => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    error(status, err.code())
+    match err {
+        JevAdminError::BadRequest(code) => error(StatusCode::BAD_REQUEST, code),
+        JevAdminError::Persistence(message) => {
+            eprintln!("decision: failed to persist Jev override: {message}");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "jev_config_persist_failed",
+            )
+        }
+    }
 }
 
 fn error(status: StatusCode, message: &'static str) -> Response {

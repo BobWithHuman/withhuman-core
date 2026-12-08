@@ -9,7 +9,7 @@ use std::{
         Arc, Mutex, RwLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
@@ -23,7 +23,7 @@ use crate::{
     DecisionConfig, DecisionProvider, DecisionRepository, JevDecisionProvider,
     MockDecisionProvider, ProviderError, RuntimeEnvironment,
     config::{JEV_DEFAULT_URL, secure_enough},
-    jev::{HttpJevClient, parse_ca_pem, probe_jev},
+    jev::{ClientInitError, HttpJevClient, build_http_client, probe_jev},
     trace::{Thresholds, TraceSettings},
 };
 
@@ -155,7 +155,11 @@ impl JevAdmin {
                 .map_err(|error| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
-                        format!("invalid Jev override {}: {error}", path.display()),
+                        format!(
+                            "invalid Jev override {}: {}",
+                            path.display(),
+                            client_init_message(&error)
+                        ),
                     )
                 })?,
                 None => baseline.clone(),
@@ -203,12 +207,12 @@ impl JevAdmin {
             },
             current_jev.as_ref(),
         )?;
-        let client = HttpJevClient::with_ca_pem(
+        let client = HttpJevClient::init(
             &resolved.url,
             resolved.api_key,
             resolved.ca_cert_pem.as_deref(),
         )
-        .map_err(|_| JevAdminError::BadRequest("invalid_jev_url"))?;
+        .map_err(map_client_init_error)?;
 
         let started = Instant::now();
         let outcome = probe_jev(
@@ -268,7 +272,7 @@ impl JevAdmin {
             resolved.clone(),
             "override",
         )
-        .map_err(|_| JevAdminError::BadRequest("invalid_jev_url"))?;
+        .map_err(map_client_init_error)?;
 
         if let Some(path) = &self.override_path {
             let stored = StoredJevOverride {
@@ -320,7 +324,7 @@ impl JevAdmin {
         active_jev: Option<&ActiveJev>,
     ) -> Result<ActiveJev, JevAdminError> {
         if let Some(raw_url) = &input.url {
-            if has_newline(raw_url) {
+            if has_control_char(raw_url) {
                 return Err(JevAdminError::BadRequest("invalid_jev_url"));
             }
         }
@@ -337,7 +341,7 @@ impl JevAdmin {
         }
 
         if let Some(raw_model) = &input.model {
-            if has_newline(raw_model) {
+            if has_control_char(raw_model) {
                 return Err(JevAdminError::BadRequest("invalid_model"));
             }
         }
@@ -357,7 +361,7 @@ impl JevAdmin {
         };
 
         if let Some(raw_key) = &input.api_key {
-            if has_newline(raw_key) {
+            if has_control_char(raw_key) {
                 return Err(JevAdminError::BadRequest("invalid_api_key"));
             }
         }
@@ -387,6 +391,9 @@ impl JevAdmin {
                 }
             }
         };
+        if !is_valid_bearer_key(&api_key) {
+            return Err(JevAdminError::BadRequest("invalid_api_key"));
+        }
 
         let timeout_ms = match input.timeout_ms {
             Some(ms) => ms,
@@ -406,7 +413,8 @@ impl JevAdmin {
             }
             Some(pem) if pem.trim().is_empty() => None,
             Some(pem) => {
-                parse_ca_pem(&pem).map_err(|_| JevAdminError::BadRequest("invalid_ca_cert"))?;
+                build_http_client(Some(&pem))
+                    .map_err(|_| JevAdminError::BadRequest("invalid_ca_cert"))?;
                 Some(pem)
             }
         };
@@ -449,7 +457,7 @@ fn build_baseline(
                             format!("failed to read JEV_CA_CERT {}: {error}", path.display()),
                         )
                     })?;
-                    parse_ca_pem(&pem).map_err(|error| {
+                    build_http_client(Some(&pem)).map_err(|error| {
                         io::Error::new(
                             io::ErrorKind::InvalidData,
                             format!("invalid JEV_CA_CERT {}: {error}", path.display()),
@@ -474,7 +482,7 @@ fn build_baseline(
                 active_jev,
                 "env",
             )
-            .map_err(io::Error::other)
+            .map_err(|error| io::Error::other(client_init_message(&error)))
         }
         None if config.provider.eq_ignore_ascii_case("rules") => Ok(ActiveState {
             provider: Arc::new(JevDecisionProvider::rules_only(
@@ -503,10 +511,8 @@ fn build_jev_state(
     thresholds: Thresholds,
     jev: ActiveJev,
     source: &'static str,
-) -> Result<ActiveState, String> {
-    let client =
-        HttpJevClient::with_ca_pem(&jev.url, jev.api_key.clone(), jev.ca_cert_pem.as_deref())
-            .map_err(|error| error.to_string())?;
+) -> Result<ActiveState, ClientInitError> {
+    let client = HttpJevClient::init(&jev.url, jev.api_key.clone(), jev.ca_cert_pem.as_deref())?;
     let mut trace = base_trace.clone();
     trace.model = jev.model.clone();
     let provider: Arc<dyn DecisionProvider> = Arc::new(JevDecisionProvider::new(
@@ -523,6 +529,19 @@ fn build_jev_state(
         jev: Some(jev),
         source,
     })
+}
+
+fn map_client_init_error(error: ClientInitError) -> JevAdminError {
+    match error {
+        ClientInitError::InvalidUrl(_) => JevAdminError::BadRequest("invalid_jev_url"),
+        ClientInitError::InvalidCaCert(_) => JevAdminError::BadRequest("invalid_ca_cert"),
+    }
+}
+
+fn client_init_message(error: &ClientInitError) -> &str {
+    match error {
+        ClientInitError::InvalidUrl(message) | ClientInitError::InvalidCaCert(message) => message,
+    }
 }
 
 fn load_override(path: &Path, environment: RuntimeEnvironment) -> io::Result<Option<ActiveJev>> {
@@ -556,8 +575,8 @@ fn validate_stored_override(
     stored: StoredJevOverride,
     environment: RuntimeEnvironment,
 ) -> Result<ActiveJev, String> {
-    if has_newline(&stored.url) {
-        return Err("url contains newline".to_owned());
+    if has_control_char(&stored.url) {
+        return Err("url contains control character".to_owned());
     }
     let url = stored.url.trim().to_owned();
     if url.is_empty() || normalize_http_url(&url).is_none() {
@@ -568,11 +587,11 @@ fn validate_stored_override(
             "url {url:?} must use https in production, or http to loopback"
         ));
     }
-    if has_newline(&stored.model) || stored.model.trim().is_empty() {
+    if has_control_char(&stored.model) || stored.model.trim().is_empty() {
         return Err("invalid model".to_owned());
     }
     let model = stored.model.trim().to_owned();
-    if has_newline(&stored.api_key) || stored.api_key.trim().is_empty() {
+    if !is_valid_bearer_key(&stored.api_key) {
         return Err("invalid api_key".to_owned());
     }
     let api_key = stored.api_key.trim().to_owned();
@@ -585,7 +604,7 @@ fn validate_stored_override(
     let ca_cert_pem = match stored.ca_cert_pem {
         None => None,
         Some(pem) => {
-            parse_ca_pem(&pem)?;
+            build_http_client(Some(&pem))?;
             Some(pem)
         }
     };
@@ -610,23 +629,46 @@ fn atomic_write_json(path: &Path, stored: &StoredJevOverride) -> io::Result<()> 
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("jev.json");
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
-    let tmp_path = path.with_file_name(tmp_name);
 
-    if let Err(error) = write_private_new(&tmp_path, &bytes) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(error);
+    let mut last_collision = None;
+    for _ in 0..16 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".{file_name}.tmp.{}.{nanos}.{seq}", std::process::id());
+        let tmp_path = path.with_file_name(tmp_name);
+
+        let mut file = match create_private_new(&tmp_path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                last_collision = Some(error);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        if let Err(error) = write_and_sync(&mut file, &bytes) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(error);
+        }
+        drop(file);
+        if let Err(error) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(error);
+        }
+        return Ok(());
     }
-    if let Err(error) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(error);
-    }
-    Ok(())
+
+    Err(last_collision.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "failed to allocate unique temporary file for Jev override",
+        )
+    }))
 }
 
-fn write_private_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    use std::io::Write;
+fn create_private_new(path: &Path) -> io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -634,18 +676,32 @@ fn write_private_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
+    options.open(path)
 }
 
-fn has_newline(value: &str) -> bool {
-    value.contains(['\r', '\n'])
+fn write_and_sync(file: &mut fs::File, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+fn has_control_char(value: &str) -> bool {
+    value.chars().any(char::is_control)
+}
+
+fn is_valid_bearer_key(value: &str) -> bool {
+    if has_control_char(value) {
+        return false;
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() || !trimmed.is_ascii() {
+        return false;
+    }
+    reqwest::header::HeaderValue::from_str(&format!("Bearer {trimmed}")).is_ok()
 }
 
 fn normalize_http_url(url: &str) -> Option<String> {
-    if has_newline(url) {
+    if has_control_char(url) {
         return None;
     }
     let parsed = reqwest::Url::parse(url).ok()?;
@@ -653,6 +709,13 @@ fn normalize_http_url(url: &str) -> Option<String> {
         return None;
     }
     parsed.host_str()?;
+    if parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
     Some(parsed.as_str().trim_end_matches('/').to_owned())
 }
 

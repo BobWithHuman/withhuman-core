@@ -828,3 +828,191 @@ async fn returns_404_when_jev_admin_is_not_wired() {
         assert_eq!(body["error"], "jev_admin_disabled");
     }
 }
+
+#[tokio::test]
+async fn http_jev_client_does_not_follow_redirects() {
+    let target = MockJevServer::start(StatusCode::OK).await;
+    let target_location = format!("{}/v1/systemone", target.url);
+
+    for redirect_status in [
+        StatusCode::TEMPORARY_REDIRECT,
+        StatusCode::PERMANENT_REDIRECT,
+    ] {
+        let location = target_location.clone();
+        let redirector = Router::new().route(
+            "/v1/systemone",
+            post(move || {
+                let location = location.clone();
+                async move { (redirect_status, [(header::LOCATION, location)]) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, redirector).await.unwrap();
+        });
+
+        let config = rules_config(None);
+        let router = build_app(&config);
+        let (status, body) = send(
+            &router,
+            "POST",
+            "/v1/internal/jev/test",
+            Some(json!({
+                "url": format!("http://{addr}"),
+                "api_key": "sk-do-not-redirect"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let result: TestJevResponse = serde_json::from_value(body).unwrap();
+        assert!(!result.ok);
+        assert_eq!(
+            result.error.as_deref(),
+            Some(format!("Jev returned HTTP {}", redirect_status.as_u16()).as_str())
+        );
+    }
+    assert!(target.calls().is_empty());
+}
+
+#[tokio::test]
+async fn rejects_control_chars_non_ascii_keys_url_components_and_malformed_der_ca() {
+    let config = rules_config(None);
+    let router = build_app(&config);
+
+    for (method, path) in [
+        ("PUT", "/v1/internal/jev"),
+        ("POST", "/v1/internal/jev/test"),
+    ] {
+        // Query, fragment, userinfo, and control characters in URL are rejected.
+        for bad_url in [
+            "http://127.0.0.1:8080?x=1",
+            "http://127.0.0.1:8080#frag",
+            "http://user:pass@127.0.0.1:8080",
+            "http://user@127.0.0.1:8080",
+            "http://127.0.0.1:8080\t",
+            "http://127.0.0.1:8080\x00",
+        ] {
+            let (status, body) = send(&router, method, path, Some(json!({ "url": bad_url }))).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{method} {path} {bad_url:?}"
+            );
+            assert_eq!(body["error"], "invalid_jev_url", "{bad_url:?}");
+        }
+
+        // Control characters in model are rejected.
+        for bad_model in ["jev\t1", "jev\x001", "jev\x1b[31m"] {
+            let (status, body) = send(
+                &router,
+                method,
+                path,
+                Some(json!({
+                    "url": "http://127.0.0.1:8080",
+                    "model": bad_model
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_model:?}");
+            assert_eq!(body["error"], "invalid_model", "{bad_model:?}");
+        }
+
+        // Non-ASCII and control characters in api_key are rejected.
+        for bad_key in ["sk-한글", "sk\tkey", "sk\x07key", "sk\x7fkey"] {
+            let (status, body) = send(
+                &router,
+                method,
+                path,
+                Some(json!({
+                    "url": "http://127.0.0.1:8080",
+                    "api_key": bad_key
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_key:?}");
+            assert_eq!(body["error"], "invalid_api_key", "{bad_key:?}");
+        }
+
+        // Valid base64 PEM framing with malformed X.509 DER maps to invalid_ca_cert (not invalid_jev_url).
+        let (status, body) = send(
+            &router,
+            method,
+            path,
+            Some(json!({
+                "url": "http://127.0.0.1:8080",
+                "ca_cert_pem": "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {path}");
+        assert_eq!(body["error"], "invalid_ca_cert", "{method} {path}");
+    }
+
+    // Stored override validation enforces the same rules on startup.
+    let dir = TempDir::new("strict-stored-override");
+    let override_path = dir.path().join("jev.json");
+    let repo: Arc<dyn DecisionRepository> = Arc::new(TraceRepo);
+    let stored_config = rules_config(Some(override_path.clone()));
+    for bad_override in [
+        json!({
+            "url": "http://127.0.0.1:8080?x=1",
+            "model": "jev",
+            "api_key": "local",
+            "timeout_ms": 3000,
+            "ca_cert_pem": null
+        }),
+        json!({
+            "url": "http://127.0.0.1:8080",
+            "model": "jev",
+            "api_key": "sk-한글",
+            "timeout_ms": 3000,
+            "ca_cert_pem": null
+        }),
+        json!({
+            "url": "http://127.0.0.1:8080",
+            "model": "jev",
+            "api_key": "local",
+            "timeout_ms": 3000,
+            "ca_cert_pem": "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
+        }),
+    ] {
+        fs::write(&override_path, bad_override.to_string()).unwrap();
+        assert!(
+            JevAdmin::from_config(&stored_config, repo.clone()).is_err(),
+            "{bad_override}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn probe_rejects_200_ok_empty_json_without_ping_answer() {
+    let fake_server = Router::new().route(
+        "/v1/systemone",
+        post(|| async { (StatusCode::OK, Json(json!({}))) }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, fake_server).await.unwrap();
+    });
+
+    let config = rules_config(None);
+    let router = build_app(&config);
+    let (status, body) = send(
+        &router,
+        "POST",
+        "/v1/internal/jev/test",
+        Some(json!({
+            "url": format!("http://{addr}")
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let result: TestJevResponse = serde_json::from_value(body).unwrap();
+    assert!(!result.ok);
+    assert_eq!(
+        result.error.as_deref(),
+        Some("invalid Jev response: missing ping answer")
+    );
+}

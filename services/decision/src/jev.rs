@@ -82,6 +82,21 @@ pub struct HttpJevClient {
     api_key: String,
 }
 
+pub(crate) enum ClientInitError {
+    InvalidUrl(String),
+    InvalidCaCert(String),
+}
+
+impl ClientInitError {
+    fn into_jev_error(self) -> JevError {
+        match self {
+            Self::InvalidUrl(message) | Self::InvalidCaCert(message) => {
+                JevError::Unavailable(message)
+            }
+        }
+    }
+}
+
 impl HttpJevClient {
     /// `base_url` may carry a path prefix (`https://proxy/jev`); the endpoint goes below it.
     pub fn new(base_url: &str, api_key: impl Into<String>) -> Result<Self, JevError> {
@@ -89,30 +104,44 @@ impl HttpJevClient {
     }
 
     /// Like [`Self::new`], adding trusted root certificates from `ca_pem` when provided.
+    /// Redirects are disabled so bearer credentials are never forwarded to another endpoint.
     pub fn with_ca_pem(
         base_url: &str,
         api_key: impl Into<String>,
         ca_pem: Option<&str>,
     ) -> Result<Self, JevError> {
+        Self::init(base_url, api_key, ca_pem).map_err(ClientInitError::into_jev_error)
+    }
+
+    pub(crate) fn init(
+        base_url: &str,
+        api_key: impl Into<String>,
+        ca_pem: Option<&str>,
+    ) -> Result<Self, ClientInitError> {
         let endpoint = reqwest::Url::parse(&format!("{}/", base_url.trim_end_matches('/')))
             .and_then(|url| url.join("v1/systemone"))
-            .map_err(|error| JevError::Unavailable(format!("invalid JEV_URL: {error}")))?;
-        let mut builder = reqwest::Client::builder();
-        if let Some(pem) = ca_pem {
-            let certs = parse_ca_pem(pem).map_err(JevError::Unavailable)?;
-            for cert in certs {
-                builder = builder.add_root_certificate(cert);
-            }
-        }
-        let client = builder.build().map_err(|error| {
-            JevError::Unavailable(format!("failed to build Jev HTTP client: {error}"))
-        })?;
+            .map_err(|error| ClientInitError::InvalidUrl(format!("invalid JEV_URL: {error}")))?;
+        let client = build_http_client(ca_pem).map_err(ClientInitError::InvalidCaCert)?;
         Ok(Self {
             client,
             endpoint,
             api_key: api_key.into(),
         })
     }
+}
+
+/// Builds the Jev HTTP client with redirects disabled and optional custom CA root certificates.
+pub(crate) fn build_http_client(ca_pem: Option<&str>) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    if let Some(pem) = ca_pem {
+        let certs = parse_ca_pem(pem)?;
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    builder
+        .build()
+        .map_err(|error| format!("invalid CA certificate or TLS client configuration: {error}"))
 }
 
 /// Parses a PEM certificate bundle, requiring at least one valid X.509 certificate.
@@ -125,7 +154,8 @@ pub(crate) fn parse_ca_pem(pem: &str) -> Result<Vec<reqwest::Certificate>, Strin
     Ok(certs)
 }
 
-/// Sends a minimal valid `/v1/systemone` probe request to verify connectivity and credentials.
+/// Sends a minimal valid `/v1/systemone` probe request to verify connectivity, credentials, and
+/// that the upstream returns a valid Jev answer payload.
 pub async fn probe_jev(
     client: &dyn JevClient,
     model: &str,
@@ -153,8 +183,17 @@ pub async fn probe_jev(
         state,
         questions,
     };
-    client.ask(&request, timeout).await?;
-    Ok(())
+    let response = client.ask(&request, timeout).await?;
+    if response
+        .answers
+        .get("ping")
+        .and_then(|answer| answer.noul)
+        .is_some_and(f64::is_finite)
+    {
+        Ok(())
+    } else {
+        Err(JevError::InvalidResponse("missing ping answer".to_owned()))
+    }
 }
 
 #[async_trait]
