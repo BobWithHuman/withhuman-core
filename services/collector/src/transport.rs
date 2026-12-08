@@ -13,6 +13,8 @@ use crate::NormalizedEvent;
 
 /// Bounds the lookups that restore session state the Collector lost.
 const CURSOR_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bounds a read of a user's records: a whole history or a large graph takes longer than a lookup.
+const RECORDS_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[async_trait]
 pub trait GeneratorTransport: Send + Sync {
@@ -256,7 +258,7 @@ impl GeneratorTransport for GeneratorHttpClient {
             .map_err(|()| GeneratorError::InvalidRequest("Generator URL has no path".to_owned()))?
             .push("v1")
             .extend(segments);
-        self.call(method, url, body).await
+        self.call(method, url, body, CURSOR_TIMEOUT).await
     }
 
     async fn records(
@@ -267,7 +269,7 @@ impl GeneratorTransport for GeneratorHttpClient {
     ) -> Result<(u16, Value), GeneratorError> {
         let url = reqwest::Url::parse(&format!("{}{path_and_query}", self.base_url))
             .map_err(invalid_request)?;
-        self.call(method, url, body).await
+        self.call(method, url, body, RECORDS_TIMEOUT).await
     }
 }
 
@@ -282,8 +284,9 @@ impl GeneratorHttpClient {
         method: reqwest::Method,
         url: reqwest::Url,
         body: Option<Value>,
+        timeout: Duration,
     ) -> Result<(u16, Value), GeneratorError> {
-        let mut request = self.client.request(method, url).timeout(CURSOR_TIMEOUT);
+        let mut request = self.client.request(method, url).timeout(timeout);
         if let Some(body) = body {
             request = request.json(&body);
         }
@@ -380,3 +383,13 @@ impl fmt::Display for GeneratorError {
 }
 
 impl Error for GeneratorError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_reads_get_more_time_than_lookups() {
+        assert!(RECORDS_TIMEOUT > CURSOR_TIMEOUT);
+    }
+}
