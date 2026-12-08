@@ -31,6 +31,9 @@ pub struct CollectorConfig {
     pub bind_address: SocketAddr,
     pub ext_authz_address: SocketAddr,
     pub generator_url: String,
+    /// Decision service base URL for runtime Jev administration (`/v1/admin/jev`); disabled when
+    /// unset.
+    pub decision_url: Option<String>,
     pub decision_budget: Duration,
     pub enforcement_mode: EnforcementMode,
     pub failure_policy: FailurePolicy,
@@ -77,6 +80,7 @@ impl Default for CollectorConfig {
                 .parse()
                 .expect("default extAuthz address is valid"),
             generator_url: DEFAULT_GENERATOR_URL.to_owned(),
+            decision_url: None,
             decision_budget: Duration::from_millis(4_200),
             enforcement_mode: EnforcementMode::Enforce,
             failure_policy: FailurePolicy::Closed,
@@ -175,6 +179,10 @@ impl CollectorConfig {
             generator_url: env::var("GENERATOR_URL").unwrap_or_else(|_| {
                 profile.service_url(DEFAULT_GENERATOR_URL, personal::GENERATOR_PORT)
             }),
+            decision_url: env::var("DECISION_URL")
+                .ok()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty() && !personal),
             decision_budget,
             enforcement_mode,
             failure_policy: match_env("WITHHUMAN_ON_FAILURE", FailurePolicy::Closed, |value| {

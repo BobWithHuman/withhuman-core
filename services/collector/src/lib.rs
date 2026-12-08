@@ -12,6 +12,7 @@ pub mod hermes;
 mod http;
 mod intent;
 mod inventory;
+mod jev_admin;
 pub mod keys;
 mod me;
 mod normalize;

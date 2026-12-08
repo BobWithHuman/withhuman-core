@@ -12,9 +12,15 @@ use axum::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use utoipa::{OpenApi, ToSchema};
-use withhuman_contracts::decisions::{DecisionRequest, DecisionResponse};
+use withhuman_contracts::{
+    decisions::{DecisionRequest, DecisionResponse},
+    jev::{TestJevRequest, UpdateJevRequest},
+};
 
-use crate::{DecisionProvider, DecisionRepository, RepositoryError};
+use crate::{
+    DecisionProvider, DecisionRepository, RepositoryError,
+    jev_admin::{JevAdmin, JevAdminError},
+};
 
 const SWAGGER_UI_HTML: &str = r##"<!doctype html>
 <html lang="en">
@@ -35,6 +41,7 @@ const SWAGGER_UI_HTML: &str = r##"<!doctype html>
 pub struct DecisionService {
     repository: Arc<dyn DecisionRepository>,
     provider: Arc<dyn DecisionProvider>,
+    jev_admin: Option<Arc<JevAdmin>>,
 }
 
 impl DecisionService {
@@ -42,6 +49,7 @@ impl DecisionService {
         Self {
             repository: Arc::new(repository),
             provider: Arc::new(provider),
+            jev_admin: None,
         }
     }
 
@@ -52,6 +60,18 @@ impl DecisionService {
         Self {
             repository,
             provider,
+            jev_admin: None,
+        }
+    }
+
+    pub fn with_jev_admin(
+        repository: Arc<dyn DecisionRepository>,
+        jev_admin: Arc<JevAdmin>,
+    ) -> Self {
+        Self {
+            repository,
+            provider: jev_admin.clone(),
+            jev_admin: Some(jev_admin),
         }
     }
 }
@@ -60,6 +80,11 @@ pub fn app(service: DecisionService) -> Router {
     Router::new()
         .route("/healthz", get(health))
         .route("/v1/decide", post(decide))
+        .route(
+            "/v1/internal/jev",
+            get(get_jev).put(update_jev).delete(reset_jev),
+        )
+        .route("/v1/internal/jev/test", post(test_jev))
         .route("/api-docs/openapi.json", get(openapi_document))
         .route("/swagger-ui", get(swagger_ui))
         .route("/swagger-ui/", get(swagger_ui))
@@ -168,6 +193,61 @@ async fn decide(
         None => persist.await.is_ok(),
     };
     Json(response).into_response()
+}
+
+async fn get_jev(State(service): State<DecisionService>) -> Response {
+    let Some(admin) = &service.jev_admin else {
+        return error(StatusCode::NOT_FOUND, "jev_admin_disabled");
+    };
+    Json(admin.view()).into_response()
+}
+
+async fn update_jev(State(service): State<DecisionService>, request: Request) -> Response {
+    let Some(admin) = service.jev_admin.clone() else {
+        return error(StatusCode::NOT_FOUND, "jev_admin_disabled");
+    };
+    let StrictJson(body) =
+        match StrictJson::<UpdateJevRequest>::from_request(request, &service).await {
+            Ok(parsed) => parsed,
+            Err(rejection) => return rejection,
+        };
+    match admin.update(body) {
+        Ok(view) => Json(view).into_response(),
+        Err(err) => jev_admin_error(err),
+    }
+}
+
+async fn reset_jev(State(service): State<DecisionService>) -> Response {
+    let Some(admin) = &service.jev_admin else {
+        return error(StatusCode::NOT_FOUND, "jev_admin_disabled");
+    };
+    match admin.reset() {
+        Ok(view) => Json(view).into_response(),
+        Err(err) => jev_admin_error(err),
+    }
+}
+
+async fn test_jev(State(service): State<DecisionService>, request: Request) -> Response {
+    let Some(admin) = service.jev_admin.clone() else {
+        return error(StatusCode::NOT_FOUND, "jev_admin_disabled");
+    };
+    let StrictJson(body) = match StrictJson::<TestJevRequest>::from_request(request, &service).await
+    {
+        Ok(parsed) => parsed,
+        Err(rejection) => return rejection,
+    };
+    match admin.test(body).await {
+        Ok(result) => Json(result).into_response(),
+        Err(err) => jev_admin_error(err),
+    }
+}
+
+fn jev_admin_error(err: JevAdminError) -> Response {
+    let status = match &err {
+        JevAdminError::BadRequest(_) => StatusCode::BAD_REQUEST,
+        JevAdminError::Persistence(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    error(status, err.code())
 }
 
 fn error(status: StatusCode, message: &'static str) -> Response {

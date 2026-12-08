@@ -47,6 +47,8 @@ async fn verifies_graph_version_and_persists_mock_verdict_over_real_http() {
         mock_reason: Some("Blocked by integration policy.".into()),
         mock_delay: Duration::ZERO,
         jev: None,
+        jev_ca_cert: None,
+        jev_override_path: None,
         thresholds: Thresholds::default(),
         trace: Default::default(),
     };

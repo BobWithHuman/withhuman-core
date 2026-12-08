@@ -85,15 +85,76 @@ pub struct HttpJevClient {
 impl HttpJevClient {
     /// `base_url` may carry a path prefix (`https://proxy/jev`); the endpoint goes below it.
     pub fn new(base_url: &str, api_key: impl Into<String>) -> Result<Self, JevError> {
+        Self::with_ca_pem(base_url, api_key, None)
+    }
+
+    /// Like [`Self::new`], adding trusted root certificates from `ca_pem` when provided.
+    pub fn with_ca_pem(
+        base_url: &str,
+        api_key: impl Into<String>,
+        ca_pem: Option<&str>,
+    ) -> Result<Self, JevError> {
         let endpoint = reqwest::Url::parse(&format!("{}/", base_url.trim_end_matches('/')))
             .and_then(|url| url.join("v1/systemone"))
             .map_err(|error| JevError::Unavailable(format!("invalid JEV_URL: {error}")))?;
+        let mut builder = reqwest::Client::builder();
+        if let Some(pem) = ca_pem {
+            let certs = parse_ca_pem(pem).map_err(JevError::Unavailable)?;
+            for cert in certs {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+        let client = builder.build().map_err(|error| {
+            JevError::Unavailable(format!("failed to build Jev HTTP client: {error}"))
+        })?;
         Ok(Self {
-            client: reqwest::Client::new(),
+            client,
             endpoint,
             api_key: api_key.into(),
         })
     }
+}
+
+/// Parses a PEM certificate bundle, requiring at least one valid X.509 certificate.
+pub(crate) fn parse_ca_pem(pem: &str) -> Result<Vec<reqwest::Certificate>, String> {
+    let certs = reqwest::Certificate::from_pem_bundle(pem.as_bytes())
+        .map_err(|error| format!("invalid CA certificate PEM: {error}"))?;
+    if certs.is_empty() {
+        return Err("invalid CA certificate PEM: no certificates found".to_owned());
+    }
+    Ok(certs)
+}
+
+/// Sends a minimal valid `/v1/systemone` probe request to verify connectivity and credentials.
+pub async fn probe_jev(
+    client: &dyn JevClient,
+    model: &str,
+    timeout: Duration,
+) -> Result<(), JevError> {
+    let mut state = BTreeMap::new();
+    state.insert("text".to_owned(), Value::String("ok".to_owned()));
+
+    let mut criteria = BTreeMap::new();
+    criteria.insert("true".to_owned(), Some("ok".to_owned()));
+    criteria.insert("false".to_owned(), Some("not ok".to_owned()));
+
+    let mut questions = BTreeMap::new();
+    questions.insert(
+        "ping".to_owned(),
+        JevQuestion {
+            kind: QuestionKind::Noul,
+            instructions: "Return true if text is ok.".to_owned(),
+            criteria,
+        },
+    );
+
+    let request = JevRequest {
+        model: model.to_owned(),
+        state,
+        questions,
+    };
+    client.ask(&request, timeout).await?;
+    Ok(())
 }
 
 #[async_trait]

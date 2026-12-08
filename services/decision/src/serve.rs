@@ -6,8 +6,7 @@ use std::{future::Future, io, sync::Arc};
 use withhuman_common::graph_store::PostgresSettings;
 
 use crate::{
-    DecisionConfig, DecisionProvider, DecisionRepository, DecisionService, JevDecisionProvider,
-    MockDecisionProvider, PgDecisionRepository, app, jev::HttpJevClient,
+    DecisionConfig, DecisionRepository, DecisionService, JevAdmin, PgDecisionRepository, app,
 };
 
 pub async fn serve(
@@ -25,23 +24,7 @@ pub async fn serve(
             .await
             .map_err(io::Error::other)?,
     );
-    let provider: Arc<dyn DecisionProvider> = match &config.jev {
-        Some(jev) => Arc::new(JevDecisionProvider::new(
-            repository.clone(),
-            Arc::new(HttpJevClient::new(&jev.url, jev.api_key.clone()).map_err(io::Error::other)?),
-            config.trace.clone(),
-            jev.timeout,
-            config.thresholds,
-        )),
-        None if config.provider.eq_ignore_ascii_case("rules") => {
-            Arc::new(JevDecisionProvider::rules_only(
-                repository.clone(),
-                config.trace.clone(),
-                config.thresholds,
-            ))
-        }
-        None => Arc::new(MockDecisionProvider::new(&config)),
-    };
+    let jev_admin = Arc::new(JevAdmin::from_config(&config, repository.clone())?);
     let listener = tokio::net::TcpListener::bind(config.bind_address).await?;
     eprintln!(
         "decision listening on {} with PostgreSQL",
@@ -51,7 +34,7 @@ pub async fn serve(
     axum::serve(
         listener,
         guarded(
-            app(DecisionService::from_shared(repository, provider)),
+            app(DecisionService::with_jev_admin(repository, jev_admin)),
             config.internal_token.clone(),
         ),
     )

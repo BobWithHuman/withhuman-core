@@ -33,6 +33,7 @@ use crate::{
     agent::{self, Tag, tagged},
     devices::DeviceStops,
     inventory::{self, USER_HEADER},
+    jev_admin,
     keys::KeyVerifier,
     redis_connection, triage,
 };
@@ -77,11 +78,13 @@ pub struct CollectorService {
     pub keys: KeyVerifier,
     pub devices: DeviceStops,
     pub(crate) deliveries: Arc<crate::codex_delivery::Deliveries>,
+    pub(crate) decision_client: reqwest::Client,
 }
 
 impl CollectorService {
     pub fn new(config: CollectorConfig, generator: Arc<dyn GeneratorTransport>) -> Self {
         let verdicts = Arc::new(InMemoryVerdictStore::new(config.verdict_capacity));
+        let decision_client = jev_admin::decision_http_client(config.internal_token.as_deref());
         Self {
             keys: KeyVerifier::new(generator.clone(), config.key_cache),
             devices: DeviceStops::new(generator.clone(), config.key_cache),
@@ -93,6 +96,7 @@ impl CollectorService {
             generator,
             verdicts,
             deliveries: Arc::default(),
+            decision_client,
         }
     }
 
@@ -105,6 +109,7 @@ impl CollectorService {
             return Ok(Self::new(config, generator));
         };
         let connection = redis_connection(&url)?;
+        let decision_client = jev_admin::decision_http_client(config.internal_token.as_deref());
         Ok(Self {
             keys: KeyVerifier::new(generator.clone(), config.key_cache),
             devices: DeviceStops::new(generator.clone(), config.key_cache),
@@ -119,6 +124,7 @@ impl CollectorService {
                 .with_intent_capture(config.intent_capture),
             config,
             generator,
+            decision_client,
         })
     }
 }
@@ -197,6 +203,13 @@ pub fn app_with_transport(service: CollectorService) -> Router {
             "/v1/admin/sessions/{session_id}/calls/{seq}/evidence",
             get(triage::evidence),
         )
+        .route(
+            "/v1/admin/jev",
+            get(jev_admin::get_jev)
+                .put(jev_admin::update_jev)
+                .delete(jev_admin::reset_jev),
+        )
+        .route("/v1/admin/jev/test", post(jev_admin::test_jev))
         .route("/api-docs/openapi.json", get(openapi_document))
         .route("/swagger-ui", get(swagger_ui))
         .route("/swagger-ui/", get(swagger_ui));
@@ -241,17 +254,26 @@ pub fn app_with_transport(service: CollectorService) -> Router {
         triage::mark_session,
         triage::mark_sessions,
         triage::distrust_source,
-        triage::evidence
+        triage::evidence,
+        jev_admin::get_jev,
+        jev_admin::update_jev,
+        jev_admin::reset_jev,
+        jev_admin::test_jev
     ),
     components(schemas(
         withhuman_contracts::codex::CodexHookInput,
         withhuman_contracts::cursor::CursorHookInput,
-        withhuman_contracts::hermes::HermesHookInput
+        withhuman_contracts::hermes::HermesHookInput,
+        withhuman_contracts::jev::JevConfigView,
+        withhuman_contracts::jev::UpdateJevRequest,
+        withhuman_contracts::jev::TestJevRequest,
+        withhuman_contracts::jev::TestJevResponse
     )),
     tags(
         (name = "Collector", description = "Claude Code Hook ingestion and enforcement API"),
         (name = "Inventory", description = "Device registration and per-user WithHuman keys"),
-        (name = "Triage", description = "The security team's session marks, distrusted sources and Call evidence")
+        (name = "Triage", description = "The security team's session marks, distrusted sources and Call evidence"),
+        (name = "Jev", description = "Runtime Jev provider and endpoint administration")
     )
 )]
 struct CollectorApiDoc;

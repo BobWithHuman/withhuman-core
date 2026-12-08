@@ -165,11 +165,13 @@ pub fn apply(
     token: &str,
 ) {
     decision.bind_address = DECISION_ADDR.parse().expect("loopback address is valid");
+    decision.jev_override_path = Some(config.store.home.join("jev.json"));
     generator.bind_address = GENERATOR_ADDR.parse().expect("loopback address is valid");
     generator.decision_url = format!("http://{DECISION_ADDR}");
     collector.bind_address = config.public_addr;
     collector.ext_authz_address = EXT_AUTHZ_ADDR.parse().expect("loopback address is valid");
     collector.generator_url = format!("http://{GENERATOR_ADDR}");
+    collector.decision_url = Some(format!("http://{DECISION_ADDR}"));
     collector.redis_url = None;
     collector.require_key = config.require_key;
     collector.tls = config
@@ -269,9 +271,14 @@ mod tests {
     fn the_inner_services_stay_on_loopback() {
         let (d, g, c) = applied(&[]);
         assert_eq!(d.bind_address.to_string(), "127.0.0.1:8082");
+        assert_eq!(
+            d.jev_override_path,
+            Some(PathBuf::from("/srv/withhuman").join("jev.json"))
+        );
         assert_eq!(g.bind_address.to_string(), "127.0.0.1:8081");
         assert_eq!(g.decision_url, "http://127.0.0.1:8082");
         assert_eq!(c.generator_url, "http://127.0.0.1:8081");
+        assert_eq!(c.decision_url.as_deref(), Some("http://127.0.0.1:8082"));
         assert_eq!(c.bind_address.to_string(), "127.0.0.1:8080");
         assert!(c.ext_authz_address.ip().is_loopback());
         assert!(c.redis_url.is_none() && c.require_key);

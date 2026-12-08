@@ -1,4 +1,4 @@
-use std::{env, io, net::SocketAddr, time::Duration};
+use std::{env, io, net::SocketAddr, path::PathBuf, time::Duration};
 
 use withhuman_common::profile::{Profile, personal};
 use withhuman_contracts::decisions::Decision;
@@ -27,6 +27,10 @@ pub struct DecisionConfig {
     pub mock_delay: Duration,
     /// Set when `DECISION_PROVIDER` is `jev`.
     pub jev: Option<JevSettings>,
+    /// Optional custom CA certificate bundle (PEM file) for the startup Jev client (`JEV_CA_CERT`).
+    pub jev_ca_cert: Option<PathBuf>,
+    /// Optional JSON file persisting runtime Jev admin overrides (`WITHHUMAN_JEV_CONFIG`).
+    pub jev_override_path: Option<PathBuf>,
     /// Deviations at which a Call is denied or reviewed, by what it follows from.
     pub thresholds: Thresholds,
     pub trace: TraceSettings,
@@ -164,6 +168,8 @@ impl DecisionConfig {
             mock_reason: env::var("MOCK_DECISION_REASON").ok(),
             mock_delay,
             jev,
+            jev_ca_cert: path_env("JEV_CA_CERT"),
+            jev_override_path: path_env("WITHHUMAN_JEV_CONFIG"),
             thresholds,
             trace,
             internal_token: withhuman_common::internal::token_from_env(),
@@ -172,7 +178,7 @@ impl DecisionConfig {
 }
 
 /// Where TypeSafe's Jev answers when `JEV_URL` is empty.
-const JEV_DEFAULT_URL: &str = "https://api.typesafe.ai";
+pub(crate) const JEV_DEFAULT_URL: &str = "https://api.typesafe.ai";
 
 /// The deviation thresholds, each between 0 and 1 and none reviewing above where it denies.
 fn thresholds() -> io::Result<Thresholds> {
@@ -264,7 +270,7 @@ where
 /// plain http only to this machine (a loopback address or `localhost`), where nothing crosses
 /// the network. The host is the parsed URL's, so `http://127.0.0.1.evil.com` or
 /// `http://localhost@evil.com` is not this machine.
-fn secure_enough(url: &str) -> bool {
+pub(crate) fn secure_enough(url: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(url) else {
         return false;
     };
@@ -279,6 +285,14 @@ fn secure_enough(url: &str) -> bool {
         }),
         _ => false,
     }
+}
+
+fn path_env(name: &str) -> Option<PathBuf> {
+    env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
