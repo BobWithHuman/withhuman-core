@@ -34,15 +34,25 @@ done
 # (c) permissions
 [ "$(mode "$env_file")" = "600" ] || fail "server.env mode is $(mode "$env_file"), want 600"
 [ "$(mode "$root/etc/withhuman/tls/server.key")" = "600" ] || fail "server.key not 0600"
+[ "$(mode "$root/etc/withhuman/tls/server.crt")" = "644" ] || fail "server.crt not 0644"
+[ "$(mode "$root/etc/withhuman/tls/ca.pem")" = "644" ] || fail "ca.pem not 0644"
 [ "$(mode "$root/var/lib/withhuman")" = "700" ] || fail "data dir not 0700"
 [ "$(mode "$root/etc/withhuman/tls")" = "750" ] || fail "tls dir not 0750"
 [ -f "$root/etc/withhuman/tls/ca.pem" ] || fail "ca.pem missing for self-signed cert"
+[ ! -e "$root/etc/withhuman/tls/ca.key" ] || fail "ca.key must not be left in tls dir"
+[ ! -e "$root/etc/withhuman/tls/ca.srl" ] || fail "ca.srl must not be left in tls dir"
 [ -f "$root/etc/systemd/system/withhuman-server.service" ] || fail "unit not installed"
 grep -qx "PrivateTmp=yes" "$root/etc/systemd/system/withhuman-server.service" || fail "unit missing PrivateTmp=yes"
 
-# the generated cert carries the public name as a SAN
-openssl x509 -in "$root/etc/withhuman/tls/server.crt" -noout -text | grep "DNS:test.local" >/dev/null \
-    || fail "certificate lacks DNS:test.local"
+# the generated CA + leaf cert verify cleanly and satisfy rustls/webpki constraints
+openssl verify -CAfile "$root/etc/withhuman/tls/ca.pem" "$root/etc/withhuman/tls/server.crt" >/dev/null \
+    || fail "server.crt failed to verify against ca.pem"
+server_txt="$(openssl x509 -in "$root/etc/withhuman/tls/server.crt" -noout -text)"
+grep -q "DNS:test.local" <<<"$server_txt" || fail "certificate lacks DNS:test.local"
+grep -q "CA:FALSE" <<<"$server_txt" || fail "server.crt lacks CA:FALSE"
+grep -q "TLS Web Server Authentication" <<<"$server_txt" || fail "server.crt lacks TLS Web Server Authentication"
+ca_txt="$(openssl x509 -in "$root/etc/withhuman/tls/ca.pem" -noout -text)"
+grep -q "CA:TRUE" <<<"$ca_txt" || fail "ca.pem lacks CA:TRUE"
 
 # summary lists what the security officer needs
 grep -q "postgres://withhuman_viewer@test.local:15432/withhuman?sslmode=require" "$root/out1" || fail "PG URL missing from summary"
@@ -56,11 +66,17 @@ bash "$install_sh" --dry-run --public-name test.local </dev/null >"$root/out2" 2
 [ "$(value WITHHUMAN_ADMIN_TOKEN)" = "$tok1" ] || fail "admin token changed on re-run"
 [ "$(mode "$env_file")" = "600" ] || fail "server.env mode changed on re-run"
 
-# an IP public name becomes an IP SAN
+# an IP public name becomes an IP SAN on a CA-signed leaf cert
 root2="$(mktemp -d)"
 INSTALL_ROOT="$root2" bash "$install_sh" --dry-run --public-name 10.1.2.3 --jev-url "" --jev-key kk </dev/null >/dev/null 2>&1 \
     || fail "ip dry-run failed"
-openssl x509 -in "$root2/etc/withhuman/tls/server.crt" -noout -text | grep "IP Address:10.1.2.3" >/dev/null || fail "no IP SAN"
+openssl verify -CAfile "$root2/etc/withhuman/tls/ca.pem" "$root2/etc/withhuman/tls/server.crt" >/dev/null \
+    || fail "ip server.crt failed to verify against ca.pem"
+ip_txt="$(openssl x509 -in "$root2/etc/withhuman/tls/server.crt" -noout -text)"
+grep -q "IP Address:10.1.2.3" <<<"$ip_txt" || fail "no IP SAN"
+grep -q "CA:FALSE" <<<"$ip_txt" || fail "ip server.crt lacks CA:FALSE"
+grep -q "TLS Web Server Authentication" <<<"$ip_txt" || fail "ip server.crt lacks TLS Web Server Authentication"
+[ ! -e "$root2/etc/withhuman/tls/ca.key" ] || fail "ca.key left in tls dir for IP cert"
 rm -rf "$root2"
 
 # no cert and no public name is an error
@@ -181,5 +197,31 @@ grep -qx "JEV_URL=http://127.0.0.1:11435" "$env9" || fail "custom Jev without mo
 grep -qx "JEV_API_KEY=local" "$env9" || fail "custom Jev without model: JEV_API_KEY placeholder missing"
 ! grep -q "^JEV_MODEL=" "$env9" || fail "custom Jev without model: JEV_MODEL should be omitted"
 rm -rf "$root9"
+
+# invalid JEV_URL values fail early before touching any directories or running Wazuh
+for bad_url in "apikey_12345" "http://10.0.0.5:11435" "http://localhost.evil.com" "http://127.0.0.1@evil.com:8080"; do
+    bad_root="$(mktemp -d)"
+    if env -u JEV_URL -u JEV_MODEL -u JEV_API_KEY INSTALL_ROOT="$bad_root" \
+        bash "$install_sh" --dry-run --public-name test.local --jev-url "$bad_url" \
+        </dev/null >"$bad_root/out" 2>&1; then
+        rm -rf "$bad_root"
+        fail "expected failure for invalid --jev-url $bad_url"
+    fi
+    grep -q "JEV_URL" "$bad_root/out" || { cat "$bad_root/out"; rm -rf "$bad_root"; fail "error for $bad_url lacks JEV_URL"; }
+    grep -q "https" "$bad_root/out" || { cat "$bad_root/out"; rm -rf "$bad_root"; fail "error for $bad_url lacks https"; }
+    [ ! -e "$bad_root/etc" ] || { rm -rf "$bad_root"; fail "install.sh created files before rejecting --jev-url $bad_url"; }
+    rm -rf "$bad_root"
+done
+
+# valid loopback variants (case-insensitive localhost and IPv6 [::1]) are accepted
+for good_url in "http://LOCALHOST:11435" "http://[::1]:11435/v1"; do
+    good_root="$(mktemp -d)"
+    env -u JEV_URL -u JEV_MODEL -u JEV_API_KEY INSTALL_ROOT="$good_root" \
+        bash "$install_sh" --dry-run --public-name test.local --jev-url "$good_url" \
+        </dev/null >"$good_root/out" 2>&1 || { cat "$good_root/out"; rm -rf "$good_root"; fail "expected success for --jev-url $good_url"; }
+    grep -Fqx "JEV_URL=$good_url" "$good_root/etc/withhuman/server.env" \
+        || { rm -rf "$good_root"; fail "JEV_URL mismatch for $good_url"; }
+    rm -rf "$good_root"
+done
 
 echo "PASS: install.sh dry-run"

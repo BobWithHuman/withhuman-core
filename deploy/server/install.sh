@@ -76,6 +76,17 @@ is_ip() {
     [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ "$1" == *:* && "$1" =~ ^[0-9a-fA-F:]+$ ]]
 }
 
+validate_jev_url() {
+    local url="${1,,}"
+    if [[ "$url" =~ ^https://[^[:space:]/][^[:space:]]*$ ]]; then
+        return 0
+    fi
+    if [[ "$url" =~ ^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/[^[:space:]]*)?$ ]]; then
+        return 0
+    fi
+    die "JEV_URL must use https in production, or http to this machine (loopback)"
+}
+
 env_value() { grep "^$1=" "$env_file" 2>/dev/null | head -n1 | cut -d= -f2- || true; }
 
 # Jev settings are only needed for a fresh server.env; check them before changing anything.
@@ -85,10 +96,12 @@ if [ ! -f "$env_file" ]; then
         if [ -z "$jev_url" ]; then
             read -r -s -p "Jev API key: " jev_key; echo
         else
+            validate_jev_url "$jev_url"
             if [ -z "$jev_model" ]; then read -r -p "Jev model (empty = default): " jev_model; fi
             if [ -z "$jev_key" ]; then read -r -s -p "Jev API key (empty if not required): " jev_key; echo; fi
         fi
     fi
+    [ -z "$jev_url" ] || validate_jev_url "$jev_url"
     if [ -z "$jev_url" ] && [ -z "$jev_key" ] && [ "$dry_run" = 0 ]; then
         die "TypeSafe's Jev needs a key: pass --jev-key KEY (or --jev-url URL for your own Jev)"
     fi
@@ -128,13 +141,36 @@ elif [ -f "$tls_dir/server.crt" ] && [ -f "$tls_dir/server.key" ]; then
 else
     [ -n "$public_name" ] || die "pass --public-name <domain or IP> (for the self-signed certificate), or --cert and --key"
     if is_ip "$public_name"; then san="IP:$public_name"; else san="DNS:$public_name"; fi
-    openssl req -x509 -newkey rsa:3072 -nodes -days 825 \
-        -keyout "$tls_dir/server.key" -out "$tls_dir/server.crt" \
-        -subj "/CN=$public_name" -addext "subjectAltName=$san" >/dev/null 2>&1
+    # Issue a two-tier CA + end-entity cert so rustls/webpki clients accept server.crt
+    # (OpenSSL 3 self-signed req -x509 marks the cert CA:TRUE, which webpki rejects).
+    # Keep the CA private key in a short-lived temp dir deleted as soon as signing finishes.
+    (
+        umask 077
+        ca_tmp="$(mktemp -d)"
+        trap 'rm -rf "$ca_tmp"' EXIT
+        openssl req -x509 -newkey rsa:3072 -nodes -days 825 \
+            -keyout "$ca_tmp/ca.key" -out "$tls_dir/ca.pem" \
+            -subj "/CN=WithHuman Server CA" \
+            -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
+            -addext "keyUsage=critical,keyCertSign,cRLSign" >/dev/null 2>&1
+        openssl req -new -newkey rsa:3072 -nodes \
+            -keyout "$tls_dir/server.key" -out "$ca_tmp/server.csr" \
+            -subj "/CN=$public_name" >/dev/null 2>&1
+        cat >"$ca_tmp/leaf.ext" <<EOF
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=$san
+EOF
+        openssl x509 -req -days 825 \
+            -in "$ca_tmp/server.csr" \
+            -CA "$tls_dir/ca.pem" -CAkey "$ca_tmp/ca.key" \
+            -CAcreateserial -CAserial "$ca_tmp/ca.srl" \
+            -extfile "$ca_tmp/leaf.ext" \
+            -out "$tls_dir/server.crt" >/dev/null 2>&1
+    )
     chmod 600 "$tls_dir/server.key"
-    chmod 644 "$tls_dir/server.crt"
-    cp "$tls_dir/server.crt" "$tls_dir/ca.pem"
-    chmod 644 "$tls_dir/ca.pem"
+    chmod 644 "$tls_dir/server.crt" "$tls_dir/ca.pem"
     self_signed=1
 fi
 give_to_service "$svc_user:$svc_user" "$tls_dir/server.key"
