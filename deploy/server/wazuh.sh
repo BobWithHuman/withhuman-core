@@ -33,8 +33,8 @@ run() {
 }
 
 # The API's own certificate is self-signed (CN wazuh.com, SAN DNS:localhost only), so it
-# never verifies for 127.0.0.1. The API listens on loopback only here, so skipping
-# verification costs nothing the machine's own boundary does not already give.
+# never verifies for 127.0.0.1. This script pins the API to 127.0.0.1 (api.yaml, below),
+# so skipping verification costs nothing the machine's own boundary does not already give.
 tls_line='WITHHUMAN_WAZUH_TLS_SKIP_VERIFY=1'
 tls_why='the Wazuh API certificate is self-signed for localhost, not 127.0.0.1, so the engine skips verification (loopback only)'
 
@@ -45,6 +45,7 @@ if [ "$dry_run" = 1 ]; then
     run apt-get install -y "wazuh-manager=$wazuh_version"
     run apt-mark hold wazuh-manager
     run "trim /var/ossec/etc/ossec.conf (backup ossec.conf.withhuman.bak): disable rootcheck, syscheck, sca, vulnerability-detection, indexer, cis-cat, osquery, docker-listener"
+    run "pin the API to host [127.0.0.1] in /var/ossec/api/configuration/api.yaml (backup api.yaml.withhuman.bak)"
     run "write /var/ossec/etc/shared/default/agent.conf (syscollector hardware/os/packages/processes every 1h; syscheck, rootcheck, sca off)"
     run systemctl enable wazuh-manager
     run systemctl restart wazuh-manager
@@ -103,6 +104,22 @@ trim_manager_conf() {
     [ "$before" = "$(cksum <"$ossec_conf")" ] || conf_changed=1
 }
 
+# The API ships listening on 0.0.0.0 and :: with the default admin login wazuh/wazuh, which
+# would hand full Wazuh admin to anyone who can reach port 55000. Only the engine on this
+# machine needs it, so bind it to loopback.
+api_conf=/var/ossec/api/configuration/api.yaml
+pin_api_to_loopback() {
+    local before
+    before="$(cksum <"$api_conf")"
+    [ -f "$api_conf.withhuman.bak" ] || cp -p "$api_conf" "$api_conf.withhuman.bak"
+    if grep -q '^host:' "$api_conf"; then
+        sed -i "s|^host:.*|host: ['127.0.0.1']|" "$api_conf"
+    else
+        printf "\nhost: ['127.0.0.1']\n" >>"$api_conf"
+    fi
+    [ "$before" = "$(cksum <"$api_conf")" ] || conf_changed=1
+}
+
 write_agent_conf() {
     local new
     new="$(mktemp)"
@@ -150,6 +167,7 @@ AGENT
 }
 
 trim_manager_conf
+pin_api_to_loopback
 write_agent_conf
 log "Log collection set locally in each agent's own ossec.conf is not changed by this."
 
@@ -172,11 +190,19 @@ for _ in $(seq 1 90); do
 done
 [ "$ready" = 1 ] || die "the Wazuh API did not answer within 3 minutes"
 
-# curl reads the login from a config stream so passwords stay out of the process list.
+# Secrets never go into argv (any local user can read /proc/*/cmdline): the bearer token
+# goes in through a curl config stream, the JSON body through stdin, and the password
+# reaches jq through its environment.
 api() { # api METHOD PATH [JSON]; prints the body, fails on HTTP >= 400
-    local method="$1" path="$2" body="${3-}" args=()
-    [ -n "$body" ] && args=(-H 'Content-Type: application/json' -d "$body")
-    curl -sk --fail-with-body -X "$method" -H "Authorization: Bearer $token" "${args[@]}" "$api_url$path"
+    local method="$1" path="$2" body="${3-}"
+    if [ -n "$body" ]; then
+        printf '%s' "$body" | curl -sk --fail-with-body -X "$method" \
+            --config <(printf 'header = "Authorization: Bearer %s"\n' "$token") \
+            -H 'Content-Type: application/json' -d @- "$api_url$path"
+    else
+        curl -sk --fail-with-body -X "$method" \
+            --config <(printf 'header = "Authorization: Bearer %s"\n' "$token") "$api_url$path"
+    fi
 }
 
 # 4. admin token -> account
@@ -194,9 +220,9 @@ role_id="$(api GET "/security/roles?search=$role_name" | jq -r --arg n "$role_na
 user_id="$(api GET '/security/users' | jq -r --arg u "$api_user" '.data.affected_items[] | select(.username == $u) | .id')"
 if [ -n "$user_id" ]; then
     log "API user $api_user exists, resetting its password"
-    api PUT "/security/users/$user_id" "$(jq -n --arg p "$password" '{password: $p}')" >/dev/null
+    api PUT "/security/users/$user_id" "$(p="$password" jq -n '{password: $ENV.p}')" >/dev/null
 else
-    api POST /security/users "$(jq -n --arg u "$api_user" --arg p "$password" '{username: $u, password: $p}')" >/dev/null
+    api POST /security/users "$(u="$api_user" p="$password" jq -n '{username: $ENV.u, password: $ENV.p}')" >/dev/null
     user_id="$(api GET '/security/users' | jq -r --arg u "$api_user" '.data.affected_items[] | select(.username == $u) | .id')"
     [ -n "$user_id" ] || die "created $api_user but could not find it again"
 fi
@@ -210,8 +236,9 @@ sleep 2
 # 5-6. what a person and install.sh each need
 manager_name="${WAZUH_MANAGER_NAME:-$(hostname -f 2>/dev/null || hostname)}"
 log "$tls_why"
-log "NOTE: the manager still has the default admin API login ($admin_user). Have the security team change it; this script does not."
-log "Open TCP 1514 (agent events) and 1515 (agent enrollment) in the firewall."
+log "NOTE: the Wazuh API is bound to 127.0.0.1:55000 only; keep TCP 55000 closed in the firewall and do not widen api.yaml."
+log "NOTE: the manager still has the default admin API login ($admin_user), usable from this machine only. Have the security team change it; this script does not."
+log "Open TCP 1514 (agent events) and 1515 (agent enrollment) in the firewall, and nothing else of Wazuh."
 log "On each user PC, install the Wazuh 4.14 agent with WAZUH_MANAGER set, e.g. (Debian/Ubuntu):"
 log "  WAZUH_MANAGER='$manager_name' apt-get install -y wazuh-agent=4.14.*"
 log "or on Windows (PowerShell, as admin):"
