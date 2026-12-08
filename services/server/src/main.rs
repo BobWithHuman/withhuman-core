@@ -39,6 +39,8 @@ async fn main() {
 }
 
 async fn run() -> io::Result<()> {
+    // The admin API's audit lines go to stderr, which systemd keeps in the journal.
+    withhuman_collector::audit::install().map_err(io::Error::other)?;
     // Every setting first, so a wrong one stops the server before anything starts.
     let mut config = from_lookup(|name| env::var(name).ok()).map_err(io::Error::other)?;
     let mut decision = DecisionConfig::from_env_as(Profile::Enterprise)?;

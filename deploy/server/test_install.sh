@@ -280,4 +280,36 @@ for good_url in "http://127.1.2.3:9000/" "http://LOCALHOST:11435" "http://[::1]:
     rm -rf "$good_root"
 done
 
+# --admin-from: loopback by default, written when given, kept on a re-run without it
+adm="$(mktemp -d)"
+adm_env="$adm/etc/withhuman/server.env"
+INSTALL_ROOT="$adm" bash "$install_sh" --dry-run --public-name test.local --jev-key k </dev/null >"$adm/out1" 2>&1 \
+    || { cat "$adm/out1"; fail "admin default dry-run failed"; }
+grep -qx "WITHHUMAN_ADMIN_ALLOW_FROM=127.0.0.1,::1" "$adm_env" || fail "loopback admin allowlist not written by default"
+grep -qF "admin API from:  127.0.0.1,::1" "$adm/out1" || fail "summary lacks the admin allowlist"
+grep -qF "the security officer's app needs its PC's address here (--admin-from 10.0.0.5) or an SSH tunnel" "$adm/out1" \
+    || fail "summary lacks the loopback-only note"
+INSTALL_ROOT="$adm" bash "$install_sh" --dry-run --public-name test.local --admin-from "10.0.0.5, 192.168.10.0/24" </dev/null >"$adm/out2" 2>&1 \
+    || { cat "$adm/out2"; fail "--admin-from re-run failed"; }
+[ "$(grep -c '^WITHHUMAN_ADMIN_ALLOW_FROM=' "$adm_env")" = 1 ] || fail "--admin-from left more than one line"
+grep -qx "WITHHUMAN_ADMIN_ALLOW_FROM=10.0.0.5,192.168.10.0/24" "$adm_env" || fail "--admin-from not written"
+grep -qF "admin API from:  10.0.0.5,192.168.10.0/24" "$adm/out2" || fail "summary lacks the new admin allowlist"
+! grep -qF "SSH tunnel" "$adm/out2" || fail "loopback-only note shown for a non-loopback allowlist"
+[ "$(mode "$adm_env")" = "600" ] || fail "server.env mode changed by --admin-from"
+INSTALL_ROOT="$adm" bash "$install_sh" --dry-run --public-name test.local </dev/null >"$adm/out3" 2>&1 \
+    || { cat "$adm/out3"; fail "re-run without --admin-from failed"; }
+grep -qx "WITHHUMAN_ADMIN_ALLOW_FROM=10.0.0.5,192.168.10.0/24" "$adm_env" || fail "admin allowlist not kept on re-run"
+rm -rf "$adm"
+for bad_from in "" "," "10.0.0.5;rm -rf /" "any" "10.0.0.5 # x"; do
+    bad_root="$(mktemp -d)"
+    if INSTALL_ROOT="$bad_root" bash "$install_sh" --dry-run --public-name test.local --jev-key k --admin-from "$bad_from" \
+        </dev/null >"$bad_root/out" 2>&1; then
+        rm -rf "$bad_root"
+        fail "expected failure for --admin-from '$bad_from'"
+    fi
+    grep -q -- "--admin-from" "$bad_root/out" || { cat "$bad_root/out"; rm -rf "$bad_root"; fail "error for --admin-from '$bad_from' unclear"; }
+    [ ! -e "$bad_root/etc" ] || { rm -rf "$bad_root"; fail "install.sh wrote files before rejecting --admin-from '$bad_from'"; }
+    rm -rf "$bad_root"
+done
+
 echo "PASS: install.sh dry-run"

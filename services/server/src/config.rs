@@ -7,7 +7,7 @@ use std::{
     path::PathBuf,
 };
 
-use withhuman_collector::CollectorConfig;
+use withhuman_collector::{CollectorConfig, IpNet, parse_admin_allow};
 use withhuman_decision::DecisionConfig;
 use withhuman_generator::GeneratorConfig;
 use withhuman_local::store::StoreSettings;
@@ -18,6 +18,8 @@ const DEFAULT_PG_PORT: u16 = 15432;
 const DECISION_ADDR: &str = "127.0.0.1:8082";
 const GENERATOR_ADDR: &str = "127.0.0.1:8081";
 const EXT_AUTHZ_ADDR: &str = "127.0.0.1:9000";
+/// Who may use the admin API unless `WITHHUMAN_ADMIN_ALLOW_FROM` says otherwise: this machine.
+const DEFAULT_ADMIN_ALLOW_FROM: &str = "127.0.0.1,::1";
 
 /// A certificate and its private key, as PEM files.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +41,9 @@ pub struct ServerConfig {
     /// Whether agents must present a key: on by default (`on`/`true`/`1`), off with
     /// `WITHHUMAN_REQUIRE_KEY` set to `off`, `false`, or `0`.
     pub require_key: bool,
+    /// The addresses that may use the admin API (`WITHHUMAN_ADMIN_ALLOW_FROM`, this machine by
+    /// default).
+    pub admin_allow: Vec<IpNet>,
 }
 
 /// Without the passwords: a config printed in a log or a failed test does not leak them.
@@ -52,13 +57,14 @@ impl std::fmt::Debug for ServerConfig {
             .field("tls", &self.tls)
             .field("pg_tls", &self.pg_tls)
             .field("require_key", &self.require_key)
+            .field("admin_allow", &self.admin_allow)
             .finish_non_exhaustive()
     }
 }
 
 /// Reads the settings through `get` (the process environment in the binary).
-pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<ServerConfig, String> {
-    let get = |name: &str| get(name).filter(|value| !value.trim().is_empty());
+pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<ServerConfig, String> {
+    let get = |name: &str| lookup(name).filter(|value| !value.trim().is_empty());
     let required = |name: &str| get(name).ok_or_else(|| format!("{name} must be set"));
 
     let home = PathBuf::from(required("WITHHUMAN_HOME")?);
@@ -121,6 +127,12 @@ pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<ServerConfig,
         },
     };
 
+    // Read as given: an empty value is an error, never "from anywhere".
+    let admin_allow_value =
+        lookup("WITHHUMAN_ADMIN_ALLOW_FROM").unwrap_or_else(|| DEFAULT_ADMIN_ALLOW_FROM.into());
+    let admin_allow = parse_admin_allow(&admin_allow_value)
+        .map_err(|e| format!("WITHHUMAN_ADMIN_ALLOW_FROM {admin_allow_value:?} {e}"))?;
+
     Ok(ServerConfig {
         store: StoreSettings {
             home,
@@ -134,6 +146,7 @@ pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<ServerConfig,
         tls,
         pg_tls,
         require_key,
+        admin_allow,
     })
 }
 
@@ -174,6 +187,7 @@ pub fn apply(
     collector.decision_url = Some(format!("http://{DECISION_ADDR}"));
     collector.redis_url = None;
     collector.require_key = config.require_key;
+    collector.admin_allow = Some(config.admin_allow.clone());
     collector.tls = config
         .tls
         .as_ref()
@@ -340,6 +354,43 @@ mod tests {
         .unwrap();
         assert_eq!(ok.store.listen, "localhost");
         assert_eq!(ok.store.port, 15432);
+    }
+
+    #[test]
+    fn the_admin_api_is_for_this_machine_unless_told_otherwise() {
+        let c = applied(&[]).2;
+        let allow: Vec<String> = c
+            .admin_allow
+            .unwrap()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(allow, ["127.0.0.1/32", "::1/128"]);
+
+        let c = applied(&[(
+            "WITHHUMAN_ADMIN_ALLOW_FROM",
+            "10.0.0.5, 192.168.10.0/24,fd00::/8",
+        )])
+        .2;
+        let allow: Vec<String> = c
+            .admin_allow
+            .unwrap()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(allow, ["10.0.0.5/32", "192.168.10.0/24", "fd00::/8"]);
+    }
+
+    #[test]
+    fn an_empty_or_invalid_admin_allowlist_stops_the_start() {
+        for value in ["", " ", ",", "10.0.0.0/33", "anywhere", "10.0.0.5;10.0.0.6"] {
+            let e = from_lookup(env(&[
+                ("WITHHUMAN_PUBLIC_ADDR", "127.0.0.1:8080"),
+                ("WITHHUMAN_ADMIN_ALLOW_FROM", value),
+            ]))
+            .unwrap_err();
+            assert!(e.contains("WITHHUMAN_ADMIN_ALLOW_FROM"), "{value:?}: {e}");
+        }
     }
 
     #[test]

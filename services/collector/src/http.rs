@@ -219,7 +219,14 @@ pub fn app_with_transport(service: CollectorService) -> Router {
     } else {
         router.merge(crate::me::routes())
     };
-    router.with_state(service)
+    // On the whole router, last, so that every admin route is covered, present and future.
+    let admin_allow = Arc::new(service.config.admin_allow.clone());
+    router
+        .layer(axum::middleware::from_fn_with_state(
+            admin_allow,
+            crate::admin_access::guard,
+        ))
+        .with_state(service)
 }
 
 #[derive(OpenApi)]

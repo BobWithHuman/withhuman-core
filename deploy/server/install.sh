@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Installs withhuman-server from the unpacked release folder.
 #   sudo ./install.sh [--with-wazuh] [--wazuh-package DEB] [--public-name NAME] [--cert PEM --key PEM]
-#                     [--jev-url URL] [--jev-model MODEL] [--jev-key KEY] [--dry-run]
+#                     [--jev-url URL] [--jev-model MODEL] [--jev-key KEY] [--admin-from LIST] [--dry-run]
 # --wazuh-package installs the Wazuh manager from that local .deb (closed networks); it
-# implies --with-wazuh.
+# implies --with-wazuh. --admin-from names who may use the admin API (comma-separated
+# addresses or networks; this machine only by default).
 # Every path is prefixed with ${INSTALL_ROOT:-} so --dry-run (and the test) can write to a
 # scratch directory instead of the real system.
 set -euo pipefail
@@ -22,6 +23,8 @@ jev_url="${JEV_URL-}"
 jev_model="${JEV_MODEL-}"
 jev_key="${JEV_API_KEY-}"
 jev_url_given=0
+admin_from=""
+admin_from_given=0
 [ -n "${JEV_URL+x}" ] && jev_url_given=1
 
 die() { echo "error: $*" >&2; exit 1; }
@@ -37,7 +40,8 @@ while [ $# -gt 0 ]; do
         --jev-url) [ $# -ge 2 ] || die "--jev-url needs a value"; jev_url="$2"; jev_url_given=1; shift ;;
         --jev-model) [ $# -ge 2 ] || die "--jev-model needs a value"; jev_model="$2"; shift ;;
         --jev-key) [ $# -ge 2 ] || die "--jev-key needs a value"; jev_key="$2"; shift ;;
-        -h|--help) sed -n '2,8p' "$0"; exit 0 ;;
+        --admin-from) [ $# -ge 2 ] || die "--admin-from needs a value"; admin_from="$2"; admin_from_given=1; shift ;;
+        -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
         *) die "unknown option: $1" ;;
     esac
     shift
@@ -68,7 +72,13 @@ fi
 if [ "$dry_run" = 0 ] && [ -z "$root" ] && [ "$(id -u)" != 0 ]; then
     die "run as root (sudo ./install.sh)"
 fi
-case "$jev_url$jev_key$jev_model$public_name" in *$'\n'*) die "values must be single-line" ;; esac
+case "$jev_url$jev_key$jev_model$public_name$admin_from" in *$'\n'*) die "values must be single-line" ;; esac
+# The server checks each entry when it starts; here only what could break server.env.
+if [ "$admin_from_given" = 1 ]; then
+    admin_from="${admin_from// /}"
+    [[ "$admin_from" =~ ^[0-9A-Fa-f.:/,]+$ ]] && [[ "$admin_from" =~ [0-9A-Fa-f] ]] \
+        || die "--admin-from takes IP addresses or networks separated by commas, e.g. 10.0.0.5,192.168.10.0/24"
+fi
 
 # Runs a system-changing command, or just prints it under --dry-run.
 run() {
@@ -203,6 +213,12 @@ else
         } >"$env_file"
     )
 fi
+# Who may use the admin API: given now, or kept from before (the example's loopback default
+# on a fresh install).
+if [ -n "$admin_from" ]; then
+    sed -i '/^WITHHUMAN_ADMIN_ALLOW_FROM=/d' "$env_file"
+    echo "WITHHUMAN_ADMIN_ALLOW_FROM=$admin_from" >>"$env_file"
+fi
 chmod 600 "$env_file"
 run chown "root:$svc_user" "$env_file"
 
@@ -255,6 +271,16 @@ echo "Collector:      https://$name:$public_port"
 echo "PostgreSQL:     postgres://withhuman_viewer@$name:$pg_port/withhuman?sslmode=require"
 echo "viewer password: $(env_value WITHHUMAN_VIEWER_PASSWORD)"
 echo "admin token:     $(env_value WITHHUMAN_ADMIN_TOKEN)"
+admin_allow="$(env_value WITHHUMAN_ADMIN_ALLOW_FROM)"; admin_allow="${admin_allow:-127.0.0.1,::1}"
+echo "admin API from:  $admin_allow  (others get 404; every request is logged: journalctl -u withhuman-server | grep withhuman::audit)"
+only_loopback=1
+IFS=',' read -r -a admin_nets <<<"$admin_allow"
+for net in "${admin_nets[@]}"; do
+    [[ "$net" =~ ^(127\.[0-9.]+|::1)(/[0-9]+)?$ ]] || only_loopback=0
+done
+if [ "$only_loopback" = 1 ]; then
+    echo "  note: the security officer's app needs its PC's address here (--admin-from 10.0.0.5) or an SSH tunnel"
+fi
 if [ "$self_signed" = 1 ]; then
     echo "CA file:        $tls_dir/ca.pem  (give this to clients; use sslmode=verify-full with sslrootcert)"
 fi

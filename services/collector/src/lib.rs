@@ -1,5 +1,7 @@
+mod admin_access;
 pub mod agent;
 pub mod antigravity;
+pub mod audit;
 pub mod codex;
 mod codex_delivery;
 pub mod codex_write;
@@ -27,6 +29,7 @@ mod verdicts;
 mod serve;
 mod tls;
 
+pub use admin_access::parse_admin_allow;
 pub use config::{CollectorConfig, FailurePolicy, ReviewPolicy};
 pub use ext_authz::ExtAuthzService;
 pub use http::{
@@ -35,6 +38,8 @@ pub use http::{
 };
 pub use intent::{INTENT_INSTRUCTION, INTENT_REMINDER, INTENT_REQUIRED};
 pub use inventory::USER_HEADER;
+/// The networks of an admin allowlist ([`CollectorConfig::admin_allow`]).
+pub use ipnet::IpNet;
 pub use normalize::{
     MAX_INSTRUCTION_BYTES, MAX_INSTRUCTIONS, MAX_PROGRAM_BYTES, MAX_PROGRAMS,
     MESSAGE_INCOMPLETE_FLAG, NormalizeError, NormalizedEvent, Normalizer, RESUME_ORDER_GAP,

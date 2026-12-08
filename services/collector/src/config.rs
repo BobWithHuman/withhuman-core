@@ -1,5 +1,6 @@
 use std::{env, io, net::SocketAddr, time::Duration};
 
+use ipnet::IpNet;
 use withhuman_common::profile::{Profile, personal};
 use withhuman_contracts::events::EnforcementMode;
 
@@ -60,6 +61,10 @@ pub struct CollectorConfig {
     pub require_key: bool,
     /// The token of the administration API (`/v1/admin`); the API is off without one.
     pub admin_token: Option<String>,
+    /// Who may reach the administration API: requests to `/v1/admin/...` from any other address
+    /// get the answer of a disabled API (404). Any address when unset (`WITHHUMAN_ADMIN_ALLOW_FROM`,
+    /// see [`crate::parse_admin_allow`]); the company server always sets it.
+    pub admin_allow: Option<Vec<IpNet>>,
     /// How long a key's verification is reused before the Generator is asked again; a revoked
     /// key stops working within this time.
     pub key_cache: Duration,
@@ -96,6 +101,7 @@ impl Default for CollectorConfig {
             network_commands: Vec::new(),
             require_key: false,
             admin_token: None,
+            admin_allow: None,
             key_cache: Duration::from_millis(5_000),
             tls: None,
         }
@@ -110,8 +116,8 @@ impl CollectorConfig {
     /// The settings with `profile`'s defaults. The personal engine watches by default (`shadow`;
     /// `record` and `enforce` as `WITHHUMAN_MODE` says, `enforce` denying at the hook as there is no
     /// gateway), checks MCP at the hook, and has no
-    /// shared state, key check or administration API: `REDIS_URL`, `WITHHUMAN_REQUIRE_KEY` and
-    /// `WITHHUMAN_ADMIN_TOKEN` are not read.
+    /// shared state, key check or administration API: `REDIS_URL`, `WITHHUMAN_REQUIRE_KEY`,
+    /// `WITHHUMAN_ADMIN_TOKEN` and `WITHHUMAN_ADMIN_ALLOW_FROM` are not read.
     pub fn from_env_as(profile: Profile) -> io::Result<Self> {
         let personal = profile.is_personal();
         let value = env::var("COLLECTOR_ADDR").unwrap_or_else(|_| {
@@ -158,6 +164,15 @@ impl CollectorConfig {
         }
 
         let intent_wait = Duration::from_millis(parse_env("WITHHUMAN_INTENT_WAIT_MS", 3_000)?);
+
+        // Set but empty is refused: it must not read as "from anywhere".
+        let admin_allow = match env::var("WITHHUMAN_ADMIN_ALLOW_FROM") {
+            Ok(value) if !personal => Some(
+                crate::parse_admin_allow(&value)
+                    .map_err(|e| invalid(format!("WITHHUMAN_ADMIN_ALLOW_FROM {e}")))?,
+            ),
+            _ => None,
+        };
 
         let default_mode = if personal {
             EnforcementMode::Shadow
@@ -226,6 +241,7 @@ impl CollectorConfig {
                 .ok()
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty() && !personal),
+            admin_allow,
             key_cache: Duration::from_millis(parse_env("WITHHUMAN_KEY_CACHE_MS", 5_000)?),
             tls: None,
         })

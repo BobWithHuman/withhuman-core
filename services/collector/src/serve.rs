@@ -1,8 +1,9 @@
 //! The Collector run until `shutdown`: its HTTP API and the gateway's extAuthz server, both
 //! finishing the requests they hold. The service's own binary and `withhuman-local` run it alike.
 
-use std::{future::Future, io, sync::Arc};
+use std::{future::Future, io, net::SocketAddr, sync::Arc};
 
+use axum::serve::ListenerExt as _;
 use tokio::sync::watch;
 use withhuman_contracts::ext_authz::AuthorizationServer;
 
@@ -25,7 +26,9 @@ pub async fn serve(
     let service =
         CollectorService::from_config(config.clone(), generator).map_err(io::Error::other)?;
     let ext_authz = ExtAuthzService::new(service.verdicts.clone(), config.enforcement_mode);
-    let http_app = crate::app_with_transport(service);
+    // The peer's address reaches the handlers: the admin API's allowlist and audit need it.
+    let http_app =
+        crate::app_with_transport(service).into_make_service_with_connect_info::<SocketAddr>();
     eprintln!(
         "collector listening on {} ({})",
         config.bind_address,
@@ -48,7 +51,9 @@ pub async fn serve(
                     .await
             }
             Some(acceptor) => {
-                let listener = crate::tls::TlsListener::new(listener, acceptor)?;
+                // axum hands a `SocketAddr` peer to the plain TCP listener and to a tapped one
+                // only; the tap does nothing else.
+                let listener = crate::tls::TlsListener::new(listener, acceptor)?.tap_io(|_| {});
                 axum::serve(listener, http_app)
                     .with_graceful_shutdown(shutdown_http)
                     .await
