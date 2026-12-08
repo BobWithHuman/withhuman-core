@@ -1,73 +1,78 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="466" viewBox="0 0 760 466" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">
-<rect width="760" height="466" rx="8" fill="#ffffff"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="510" viewBox="0 0 760 510" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">
+<rect width="760" height="510" rx="8" fill="#ffffff"/>
 <text x="20" y="28" font-size="15" font-weight="600" fill="#191919">Typed-decisions accuracy (%)</text>
 <text x="20" y="46" font-size="12" fill="#666666">bench.ollaya.dev, Edition 2026.10, held-out scores</text>
-<line x1="190.0" y1="54" x2="190.0" y2="422" stroke="#eeeeee" stroke-width="1"/>
-<text x="190.0" y="438" font-size="11" fill="#666666" text-anchor="middle">0</text>
-<line x1="317.5" y1="54" x2="317.5" y2="422" stroke="#eeeeee" stroke-width="1"/>
-<text x="317.5" y="438" font-size="11" fill="#666666" text-anchor="middle">20</text>
-<line x1="445.0" y1="54" x2="445.0" y2="422" stroke="#eeeeee" stroke-width="1"/>
-<text x="445.0" y="438" font-size="11" fill="#666666" text-anchor="middle">40</text>
-<line x1="572.5" y1="54" x2="572.5" y2="422" stroke="#eeeeee" stroke-width="1"/>
-<text x="572.5" y="438" font-size="11" fill="#666666" text-anchor="middle">60</text>
-<line x1="700.0" y1="54" x2="700.0" y2="422" stroke="#eeeeee" stroke-width="1"/>
-<text x="700.0" y="438" font-size="11" fill="#666666" text-anchor="middle">80</text>
-<line x1="636.2" y1="50" x2="636.2" y2="422" stroke="#191919" stroke-width="1.5" stroke-dasharray="4 3"/>
-<path d="M190,63.0 h465.8 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-465.8 z" fill="#257de0"/>
+<line x1="190.0" y1="54" x2="190.0" y2="448" stroke="#eeeeee"/>
+<text x="190.0" y="464" font-size="11" fill="#666666" text-anchor="middle">0</text>
+<line x1="295.0" y1="54" x2="295.0" y2="448" stroke="#eeeeee"/>
+<text x="295.0" y="464" font-size="11" fill="#666666" text-anchor="middle">20</text>
+<line x1="400.0" y1="54" x2="400.0" y2="448" stroke="#eeeeee"/>
+<text x="400.0" y="464" font-size="11" fill="#666666" text-anchor="middle">40</text>
+<line x1="505.0" y1="54" x2="505.0" y2="448" stroke="#eeeeee"/>
+<text x="505.0" y="464" font-size="11" fill="#666666" text-anchor="middle">60</text>
+<line x1="610.0" y1="54" x2="610.0" y2="448" stroke="#eeeeee"/>
+<text x="610.0" y="464" font-size="11" fill="#666666" text-anchor="middle">80</text>
+<line x1="557.5" y1="50" x2="557.5" y2="448" stroke="#191919" stroke-width="1.5" stroke-dasharray="4 3"/>
+<text x="551.5" y="54" font-size="11.5" font-weight="600" fill="#191919" text-anchor="end">70</text>
+<path d="M190,63.0 h382.9 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-382.9 z" fill="#257de0"/>
 <text x="180" y="75.0" font-size="12.5" font-weight="400" fill="#191919" text-anchor="end">d3:mini</text>
-<rect x="663.8" y="64.0" width="32.0" height="15" fill="#ffffff"/>
-<text x="665.8" y="75.0" font-size="12" font-weight="400" fill="#191919">73.7</text>
-<path d="M190,89.0 h457.5 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-457.5 z" fill="#257de0"/>
-<text x="180" y="101.0" font-size="12.5" font-weight="600" fill="#191919" text-anchor="end">winnow:e4b</text>
-<rect x="655.5" y="90.0" width="92.8" height="15" fill="#ffffff"/>
-<text x="657.5" y="101.0" font-size="12" font-weight="600" fill="#191919">72.4  tested</text>
-<path d="M190,115.0 h456.3 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-456.3 z" fill="#257de0"/>
-<text x="180" y="127.0" font-size="12.5" font-weight="400" fill="#191919" text-anchor="end">kev:9b</text>
-<rect x="654.3" y="116.0" width="32.0" height="15" fill="#ffffff"/>
-<text x="656.3" y="127.0" font-size="12" font-weight="400" fill="#191919">72.2</text>
-<path d="M190,141.0 h449.9 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-449.9 z" fill="#257de0"/>
-<text x="180" y="153.0" font-size="12.5" font-weight="400" fill="#191919" text-anchor="end">d3:flash</text>
-<rect x="647.9" y="142.0" width="32.0" height="15" fill="#ffffff"/>
-<text x="649.9" y="153.0" font-size="12" font-weight="400" fill="#191919">71.2</text>
-<path d="M190,167.0 h446.7 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-446.7 z" fill="#257de0"/>
-<text x="180" y="179.0" font-size="12.5" font-weight="400" fill="#191919" text-anchor="end">decision2:lux</text>
-<rect x="644.7" y="168.0" width="32.0" height="15" fill="#ffffff"/>
-<text x="646.7" y="179.0" font-size="12" font-weight="400" fill="#191919">70.7</text>
-<path d="M190,193.0 h444.2 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-444.2 z" fill="#257de0"/>
-<text x="180" y="205.0" font-size="12.5" font-weight="400" fill="#191919" text-anchor="end">clef:flash</text>
-<rect x="642.2" y="194.0" width="32.0" height="15" fill="#ffffff"/>
-<text x="644.2" y="205.0" font-size="12" font-weight="400" fill="#191919">70.3</text>
-<path d="M190,219.0 h443.5 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-443.5 z" fill="#257de0"/>
-<text x="180" y="231.0" font-size="12.5" font-weight="400" fill="#191919" text-anchor="end">winnow:12b</text>
-<rect x="641.5" y="220.0" width="32.0" height="15" fill="#ffffff"/>
-<text x="643.5" y="231.0" font-size="12" font-weight="400" fill="#191919">70.2</text>
-<path d="M190,245.0 h428.2 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-428.2 z" fill="#b3b3b3"/>
-<text x="180" y="257.0" font-size="12.5" font-weight="400" fill="#191919" text-anchor="end">decider:4b</text>
-<rect x="626.2" y="246.0" width="32.0" height="15" fill="#ffffff"/>
-<text x="628.2" y="257.0" font-size="12" font-weight="400" fill="#191919">67.8</text>
-<path d="M190,271.0 h410.4 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-410.4 z" fill="#b3b3b3"/>
-<text x="180" y="283.0" font-size="12.5" font-weight="400" fill="#191919" text-anchor="end">gliclass-v4:9b</text>
-<rect x="608.4" y="272.0" width="32.0" height="15" fill="#ffffff"/>
-<text x="610.4" y="283.0" font-size="12" font-weight="400" fill="#191919">65.0</text>
-<path d="M190,297.0 h397.0 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-397.0 z" fill="#b3b3b3"/>
-<text x="180" y="309.0" font-size="12.5" font-weight="400" fill="#191919" text-anchor="end">jevk5:4b</text>
-<rect x="595.0" y="298.0" width="32.0" height="15" fill="#ffffff"/>
-<text x="597.0" y="309.0" font-size="12" font-weight="400" fill="#191919">62.9</text>
-<path d="M190,323.0 h383.6 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-383.6 z" fill="#b3b3b3"/>
-<text x="180" y="335.0" font-size="12.5" font-weight="400" fill="#191919" text-anchor="end">decider:2b</text>
-<rect x="581.6" y="324.0" width="32.0" height="15" fill="#ffffff"/>
-<text x="583.6" y="335.0" font-size="12" font-weight="400" fill="#191919">60.8</text>
-<path d="M190,349.0 h337.7 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-337.7 z" fill="#b3b3b3"/>
-<text x="180" y="361.0" font-size="12.5" font-weight="400" fill="#191919" text-anchor="end">nli:deberta-v3-large</text>
-<rect x="535.7" y="350.0" width="32.0" height="15" fill="#ffffff"/>
-<text x="537.7" y="361.0" font-size="12" font-weight="400" fill="#191919">53.6</text>
-<path d="M190,375.0 h224.2 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-224.2 z" fill="#b3b3b3"/>
-<text x="180" y="387.0" font-size="12.5" font-weight="400" fill="#191919" text-anchor="end">laya:en</text>
-<rect x="422.2" y="376.0" width="32.0" height="15" fill="#ffffff"/>
-<text x="424.2" y="387.0" font-size="12" font-weight="400" fill="#191919">35.8</text>
-<path d="M190,401.0 h218.5 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-218.5 z" fill="#b3b3b3"/>
-<text x="180" y="413.0" font-size="12.5" font-weight="400" fill="#191919" text-anchor="end">laya:multilingual</text>
-<rect x="416.5" y="402.0" width="32.0" height="15" fill="#ffffff"/>
-<text x="418.5" y="413.0" font-size="12" font-weight="400" fill="#191919">34.9</text>
-<text x="630.2" y="54" font-size="11.5" font-weight="600" fill="#191919" text-anchor="end">70</text>
+<rect x="580.9" y="64.0" width="32.0" height="15" fill="#ffffff"/>
+<text x="582.9" y="75.0" font-size="12" font-weight="400" fill="#191919">73.7</text>
+<path d="M190,89.0 h377.7 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-377.7 z" fill="#f47230"/>
+<text x="180" y="101.0" font-size="12.5" font-weight="600" fill="#191919" text-anchor="end">TypeSafe Jev 1.13</text>
+<rect x="575.7" y="90.0" width="122.4" height="15" fill="#ffffff"/>
+<text x="577.7" y="101.0" font-size="12" font-weight="600" fill="#191919">72.7  published*</text>
+<path d="M190,115.0 h376.1 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-376.1 z" fill="#257de0"/>
+<text x="180" y="127.0" font-size="12.5" font-weight="600" fill="#191919" text-anchor="end">winnow:e4b</text>
+<rect x="574.1" y="116.0" width="92.8" height="15" fill="#ffffff"/>
+<text x="576.1" y="127.0" font-size="12" font-weight="600" fill="#191919">72.4  tested</text>
+<path d="M190,141.0 h375.0 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-375.0 z" fill="#257de0"/>
+<text x="180" y="153.0" font-size="12.5" font-weight="400" fill="#191919" text-anchor="end">kev:9b</text>
+<rect x="573.0" y="142.0" width="32.0" height="15" fill="#ffffff"/>
+<text x="575.0" y="153.0" font-size="12" font-weight="400" fill="#191919">72.2</text>
+<path d="M190,167.0 h369.8 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-369.8 z" fill="#257de0"/>
+<text x="180" y="179.0" font-size="12.5" font-weight="400" fill="#191919" text-anchor="end">d3:flash</text>
+<rect x="567.8" y="168.0" width="32.0" height="15" fill="#ffffff"/>
+<text x="569.8" y="179.0" font-size="12" font-weight="400" fill="#191919">71.2</text>
+<path d="M190,193.0 h367.2 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-367.2 z" fill="#257de0"/>
+<text x="180" y="205.0" font-size="12.5" font-weight="400" fill="#191919" text-anchor="end">decision2:lux</text>
+<rect x="565.2" y="194.0" width="32.0" height="15" fill="#ffffff"/>
+<text x="567.2" y="205.0" font-size="12" font-weight="400" fill="#191919">70.7</text>
+<path d="M190,219.0 h365.1 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-365.1 z" fill="#257de0"/>
+<text x="180" y="231.0" font-size="12.5" font-weight="400" fill="#191919" text-anchor="end">clef:flash</text>
+<rect x="563.1" y="220.0" width="32.0" height="15" fill="#ffffff"/>
+<text x="565.1" y="231.0" font-size="12" font-weight="400" fill="#191919">70.3</text>
+<path d="M190,245.0 h364.5 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-364.5 z" fill="#257de0"/>
+<text x="180" y="257.0" font-size="12.5" font-weight="400" fill="#191919" text-anchor="end">winnow:12b</text>
+<rect x="562.5" y="246.0" width="32.0" height="15" fill="#ffffff"/>
+<text x="564.5" y="257.0" font-size="12" font-weight="400" fill="#191919">70.2</text>
+<path d="M190,271.0 h352.0 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-352.0 z" fill="#b3b3b3"/>
+<text x="180" y="283.0" font-size="12.5" font-weight="400" fill="#191919" text-anchor="end">decider:4b</text>
+<rect x="550.0" y="272.0" width="32.0" height="15" fill="#ffffff"/>
+<text x="552.0" y="283.0" font-size="12" font-weight="400" fill="#191919">67.8</text>
+<path d="M190,297.0 h337.2 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-337.2 z" fill="#b3b3b3"/>
+<text x="180" y="309.0" font-size="12.5" font-weight="400" fill="#191919" text-anchor="end">gliclass-v4:9b</text>
+<rect x="535.2" y="298.0" width="32.0" height="15" fill="#ffffff"/>
+<text x="537.2" y="309.0" font-size="12" font-weight="400" fill="#191919">65.0</text>
+<path d="M190,323.0 h326.2 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-326.2 z" fill="#b3b3b3"/>
+<text x="180" y="335.0" font-size="12.5" font-weight="400" fill="#191919" text-anchor="end">jevk5:4b</text>
+<rect x="524.2" y="324.0" width="32.0" height="15" fill="#ffffff"/>
+<text x="526.2" y="335.0" font-size="12" font-weight="400" fill="#191919">62.9</text>
+<path d="M190,349.0 h315.2 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-315.2 z" fill="#b3b3b3"/>
+<text x="180" y="361.0" font-size="12.5" font-weight="400" fill="#191919" text-anchor="end">decider:2b</text>
+<rect x="513.2" y="350.0" width="32.0" height="15" fill="#ffffff"/>
+<text x="515.2" y="361.0" font-size="12" font-weight="400" fill="#191919">60.8</text>
+<path d="M190,375.0 h277.4 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-277.4 z" fill="#b3b3b3"/>
+<text x="180" y="387.0" font-size="12.5" font-weight="400" fill="#191919" text-anchor="end">nli:deberta-v3-large</text>
+<rect x="475.4" y="376.0" width="32.0" height="15" fill="#ffffff"/>
+<text x="477.4" y="387.0" font-size="12" font-weight="400" fill="#191919">53.6</text>
+<path d="M190,401.0 h183.9 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-183.9 z" fill="#b3b3b3"/>
+<text x="180" y="413.0" font-size="12.5" font-weight="400" fill="#191919" text-anchor="end">laya:en</text>
+<rect x="381.9" y="402.0" width="32.0" height="15" fill="#ffffff"/>
+<text x="383.9" y="413.0" font-size="12" font-weight="400" fill="#191919">35.8</text>
+<path d="M190,427.0 h179.2 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-179.2 z" fill="#b3b3b3"/>
+<text x="180" y="439.0" font-size="12.5" font-weight="400" fill="#191919" text-anchor="end">laya:multilingual</text>
+<rect x="377.2" y="428.0" width="32.0" height="15" fill="#ffffff"/>
+<text x="379.2" y="439.0" font-size="12" font-weight="400" fill="#191919">34.9</text>
+<text x="20" y="496" font-size="11" fill="#666666">* TypeSafe Jev is not on the bench: its typed-decisions accuracy as published on the Laya model card (2,000 decisions).</text>
 </svg>
