@@ -51,8 +51,9 @@ services:
       DATABASE_POOL_SIZE: ${DATABASE_POOL_SIZE:-16}
       WITHHUMAN_ENV: ${WITHHUMAN_ENV:-production}
       DECISION_PROVIDER: ${DECISION_PROVIDER:-jev}
-      # Empty: the provider's own (TypeSafe for `jev`, JevStyle for `jevstyle`).
+      # Empty: TypeSafe's Jev and its model.
       JEV_URL: ${JEV_URL:-}
+      JEV_MODEL: ${JEV_MODEL:-}
       JEV_TIMEOUT_MS: ${JEV_TIMEOUT_MS:-3000}
       JEV_API_KEY: ${JEV_API_KEY:-}
       WITHHUMAN_INTENT_BLOCK_THRESHOLD: ${WITHHUMAN_INTENT_BLOCK_THRESHOLD:-0.5}
