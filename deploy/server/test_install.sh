@@ -55,7 +55,11 @@ ca_txt="$(openssl x509 -in "$root/etc/withhuman/tls/ca.pem" -noout -text)"
 grep -q "CA:TRUE" <<<"$ca_txt" || fail "ca.pem lacks CA:TRUE"
 
 # summary lists what the security officer needs
-grep -q "postgres://withhuman_viewer@test.local:15432/withhuman?sslmode=require" "$root/out1" || fail "PG URL missing from summary"
+grep -qF "postgres://withhuman_viewer@test.local:15432/withhuman?sslmode=verify-full&sslrootcert=<ca.pem>" "$root/out1" \
+    || fail "verify-full PG URL with the CA file missing from summary"
+grep -qF "copy /etc/withhuman/tls/ca.pem to the officer's PC" "$root/out1" || fail "summary does not say to copy ca.pem"
+grep -qF "sslrootcert=system after installing it in the OS store" "$root/out1" || fail "summary lacks the sslrootcert=system option"
+! grep -qF "sslmode=require" "$root/out1" || fail "summary still offers sslmode=require"
 grep -q "psql -h 127.0.0.1" "$root/out1" || fail "local psql hint missing"
 grep -q "8080" "$root/out1" || fail "firewall port missing"
 
@@ -78,6 +82,17 @@ grep -q "CA:FALSE" <<<"$ip_txt" || fail "ip server.crt lacks CA:FALSE"
 grep -q "TLS Web Server Authentication" <<<"$ip_txt" || fail "ip server.crt lacks TLS Web Server Authentication"
 [ ! -e "$root2/etc/withhuman/tls/ca.key" ] || fail "ca.key left in tls dir for IP cert"
 rm -rf "$root2"
+
+# a certificate of the company's own PKI: the viewer URL verifies against the system's CAs
+rootc="$(mktemp -d)"
+openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=pki.example" \
+    -keyout "$rootc/key.pem" -out "$rootc/cert.pem" >/dev/null 2>&1 || fail "could not make a test certificate"
+INSTALL_ROOT="$rootc/root" bash "$install_sh" --dry-run --public-name pki.example --cert "$rootc/cert.pem" --key "$rootc/key.pem" \
+    --jev-key k </dev/null >"$rootc/out" 2>&1 || { cat "$rootc/out"; fail "--cert/--key dry-run failed"; }
+grep -qF "postgres://withhuman_viewer@pki.example:15432/withhuman?sslmode=verify-full&sslrootcert=system" "$rootc/out" \
+    || { cat "$rootc/out"; fail "--cert/--key summary lacks the sslrootcert=system URL"; }
+! grep -qF "<ca.pem>" "$rootc/out" || fail "--cert/--key summary mentions a CA file"
+rm -rf "$rootc"
 
 # no cert and no public name is an error
 root3="$(mktemp -d)"

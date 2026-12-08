@@ -268,7 +268,16 @@ name="${public_name:-<server name>}"
 echo
 echo "== WithHuman server installed =="
 echo "Collector:      https://$name:$public_port"
-echo "PostgreSQL:     postgres://withhuman_viewer@$name:$pg_port/withhuman?sslmode=require"
+# verify-full: sslmode=require would not check the certificate, and a man in the middle could
+# take the viewer password, which reads every record.
+viewer_url="postgres://withhuman_viewer@$name:$pg_port/withhuman?sslmode=verify-full"
+if [ "$self_signed" = 1 ]; then
+    echo "PostgreSQL:     $viewer_url&sslrootcert=<ca.pem>"
+    echo "                copy /etc/withhuman/tls/ca.pem to the officer's PC and point sslrootcert at it,"
+    echo "                or use sslrootcert=system after installing it in the OS store"
+else
+    echo "PostgreSQL:     $viewer_url&sslrootcert=system"
+fi
 echo "viewer password: $(env_value WITHHUMAN_VIEWER_PASSWORD)"
 echo "admin token:     $(env_value WITHHUMAN_ADMIN_TOKEN)"
 admin_allow="$(env_value WITHHUMAN_ADMIN_ALLOW_FROM)"; admin_allow="${admin_allow:-127.0.0.1,::1}"
@@ -282,7 +291,7 @@ if [ "$only_loopback" = 1 ]; then
     echo "  note: the security officer's app needs its PC's address here (--admin-from 10.0.0.5) or an SSH tunnel"
 fi
 if [ "$self_signed" = 1 ]; then
-    echo "CA file:        $tls_dir/ca.pem  (give this to clients; use sslmode=verify-full with sslrootcert)"
+    echo "CA file:        /etc/withhuman/tls/ca.pem  (give this to clients)"
 fi
 # Agents enroll with this password (wazuh.sh creates it once and never rotates it).
 authd_pass="$root/var/ossec/etc/authd.pass"
