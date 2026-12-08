@@ -112,6 +112,10 @@ async fn the_server_starts_and_refuses_a_hook_without_a_key() {
         .unwrap();
     assert_eq!(admin.status(), 401);
 
+    // A user's own records need their key, whatever else is configured.
+    let me = client.get(format!("{base}/v1/me")).send().await.unwrap();
+    assert_eq!(me.status(), 401);
+
     // The viewer's login exists and reads the record.
     let (db, connection) = tokio_postgres::connect(
         &format!(

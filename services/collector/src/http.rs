@@ -156,7 +156,7 @@ pub fn app_with_transport(service: CollectorService) -> Router {
             service.config.enforcement_mode,
             with_mode,
         ));
-    Router::new()
+    let router = Router::new()
         .route("/healthz", get(health))
         .route("/version", get(version))
         .merge(hooks)
@@ -199,8 +199,14 @@ pub fn app_with_transport(service: CollectorService) -> Router {
         )
         .route("/api-docs/openapi.json", get(openapi_document))
         .route("/swagger-ui", get(swagger_ui))
-        .route("/swagger-ui/", get(swagger_ui))
-        .with_state(service)
+        .route("/swagger-ui/", get(swagger_ui));
+    // Keys exist on the company engine only; the personal engine has nobody to read as.
+    let router = if service.config.profile.is_personal() {
+        router
+    } else {
+        router.merge(crate::me::routes())
+    };
+    router.with_state(service)
 }
 
 #[derive(OpenApi)]

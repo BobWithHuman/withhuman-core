@@ -588,7 +588,7 @@ pub(crate) async fn forward(
     }
 }
 
-fn passed(status: u16, body: Value) -> Response {
+pub(crate) fn passed(status: u16, body: Value) -> Response {
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
     if status.is_server_error() {
         return error(StatusCode::BAD_GATEWAY, "generator_unavailable");

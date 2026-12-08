@@ -78,6 +78,20 @@ pub trait GeneratorTransport: Send + Sync {
     ) -> Result<(u16, Value), GeneratorError> {
         Err(GeneratorError::Rejected(404))
     }
+
+    /// A call to the Generator's records API (`/v1/records/...`), its status and JSON body passed
+    /// back as they are. `path_and_query` is the whole request target, `user` already in it: the
+    /// caller names whose records are read, never this method.
+    async fn records(
+        &self,
+        _method: reqwest::Method,
+        _path_and_query: &str,
+        _body: Option<Value>,
+    ) -> Result<(u16, Value), GeneratorError> {
+        Err(GeneratorError::Unavailable(
+            "no records API on this transport".to_owned(),
+        ))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -242,6 +256,33 @@ impl GeneratorTransport for GeneratorHttpClient {
             .map_err(|()| GeneratorError::InvalidRequest("Generator URL has no path".to_owned()))?
             .push("v1")
             .extend(segments);
+        self.call(method, url, body).await
+    }
+
+    async fn records(
+        &self,
+        method: reqwest::Method,
+        path_and_query: &str,
+        body: Option<Value>,
+    ) -> Result<(u16, Value), GeneratorError> {
+        let url = reqwest::Url::parse(&format!("{}{path_and_query}", self.base_url))
+            .map_err(invalid_request)?;
+        self.call(method, url, body).await
+    }
+}
+
+fn invalid_request(error: impl fmt::Display) -> GeneratorError {
+    GeneratorError::InvalidRequest(error.to_string())
+}
+
+impl GeneratorHttpClient {
+    /// Sends one request and reads its status and JSON body (`null` when empty).
+    async fn call(
+        &self,
+        method: reqwest::Method,
+        url: reqwest::Url,
+        body: Option<Value>,
+    ) -> Result<(u16, Value), GeneratorError> {
         let mut request = self.client.request(method, url).timeout(CURSOR_TIMEOUT);
         if let Some(body) = body {
             request = request.json(&body);
@@ -263,13 +304,7 @@ impl GeneratorTransport for GeneratorHttpClient {
         };
         Ok((status, body))
     }
-}
 
-fn invalid_request(error: impl fmt::Display) -> GeneratorError {
-    GeneratorError::InvalidRequest(error.to_string())
-}
-
-impl GeneratorHttpClient {
     /// GETs a JSON resource below the Generator URL; `None` when it does not exist.
     async fn get_json<T: serde::de::DeserializeOwned>(
         &self,

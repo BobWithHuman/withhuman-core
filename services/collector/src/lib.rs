@@ -13,6 +13,7 @@ mod http;
 mod intent;
 mod inventory;
 pub mod keys;
+mod me;
 mod normalize;
 pub mod openclaw;
 pub mod patch;
