@@ -26,7 +26,13 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build the server binary
-        run: cargo build -p withhuman-server --release --features bundled
+        # `bundled` makes the build script fetch PostgreSQL's release list from GitHub's API:
+        # unauthenticated, the runners' shared addresses run out of requests (403). The job's
+        # token raises the limit, and the version is the one the personal app ships.
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          POSTGRESQL_VERSION: "=16.16.0"
+        run: cargo build --locked -p withhuman-server --release --features bundled
 
       - name: Package
         run: |
