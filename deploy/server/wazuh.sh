@@ -45,6 +45,8 @@ if [ "$dry_run" = 1 ]; then
     run apt-get install -y "wazuh-manager=$wazuh_version"
     run apt-mark hold wazuh-manager
     run "trim /var/ossec/etc/ossec.conf (backup ossec.conf.withhuman.bak): disable rootcheck, syscheck, sca, vulnerability-detection, indexer, cis-cat, osquery, docker-listener"
+    run "require an agent enrollment password: <use_password>yes</use_password> in the <auth> block of /var/ossec/etc/ossec.conf"
+    run "create /var/ossec/etc/authd.pass (32 random letters and digits, root:wazuh 0640) unless it exists; an existing one is kept"
     run "pin the API to host [127.0.0.1] in /var/ossec/api/configuration/api.yaml (backup api.yaml.withhuman.bak)"
     run "write /var/ossec/etc/shared/default/agent.conf (syscollector hardware/os/packages/processes every 1h; syscheck, rootcheck, sca off)"
     run systemctl enable wazuh-manager
@@ -102,6 +104,35 @@ trim_manager_conf() {
         sed -i -E "/<wodle name=\"$tag\">/,/<\/wodle>/ s|<disabled>no</disabled>|<disabled>yes</disabled>|" "$ossec_conf"
     done
     [ "$before" = "$(cksum <"$ossec_conf")" ] || conf_changed=1
+}
+
+# The engine knows a PC by the board serial and hostname its agent reports, so an agent that
+# anyone on the network could enroll would let them pose as any PC. authd (port 1515) takes
+# only agents that present the password in authd.pass. An existing file is kept: rotating it
+# would stop every PC that has not enrolled yet.
+authd_pass=/var/ossec/etc/authd.pass
+require_enrollment_password() {
+    local before
+    before="$(cksum <"$ossec_conf")"
+    grep -q '<auth>' "$ossec_conf" || die "no <auth> block in $ossec_conf; cannot require an enrollment password"
+    sed -i -E '/<auth>/,/<\/auth>/ s|<use_password>no</use_password>|<use_password>yes</use_password>|' "$ossec_conf"
+    if ! grep -q '<use_password>yes</use_password>' <<<"$(sed -n '/<auth>/,/<\/auth>/p' "$ossec_conf")"; then
+        sed -i '0,/<auth>/ s|<auth>|<auth>\n    <use_password>yes</use_password>|' "$ossec_conf"
+    fi
+    [ "$before" = "$(cksum <"$ossec_conf")" ] || conf_changed=1
+
+    if [ ! -e "$authd_pass" ]; then
+        local pw new
+        pw="$(head -c 1024 /dev/urandom | LC_ALL=C tr -dc 'A-Za-z0-9')"
+        pw="${pw:0:32}"
+        [ "${#pw}" = 32 ] || die "could not generate the enrollment password"
+        new="$(mktemp "$authd_pass.XXXXXX")"
+        printf '%s\n' "$pw" >"$new"
+        chown root:wazuh "$new"
+        chmod 640 "$new"
+        mv "$new" "$authd_pass"
+        conf_changed=1
+    fi
 }
 
 # The API ships listening on 0.0.0.0 and :: with the default admin login wazuh/wazuh, which
@@ -167,6 +198,7 @@ AGENT
 }
 
 trim_manager_conf
+require_enrollment_password
 pin_api_to_loopback
 write_agent_conf
 log "Log collection set locally in each agent's own ossec.conf is not changed by this."
@@ -277,11 +309,13 @@ manager_name="${WAZUH_MANAGER_NAME:-$(hostname -f 2>/dev/null || hostname)}"
 log "$tls_why"
 log "NOTE: the Wazuh API is bound to 127.0.0.1:55000 only; keep TCP 55000 closed in the firewall and do not widen api.yaml."
 log "NOTE: the manager still has the default admin API login ($admin_user), usable from this machine only. Have the security team change it; this script does not."
+enroll_password="$(head -n1 "$authd_pass" | tr -d '\r\n')"
 log "Open TCP 1514 (agent events) and 1515 (agent enrollment) in the firewall, and nothing else of Wazuh."
-log "On each user PC, install the Wazuh 4.14 agent with WAZUH_MANAGER set, e.g. (Debian/Ubuntu):"
-log "  WAZUH_MANAGER='$manager_name' apt-get install -y wazuh-agent=4.14.*"
+log "Agents enroll only with the password in $authd_pass: $enroll_password"
+log "On each user PC, install the Wazuh 4.14 agent with WAZUH_MANAGER and WAZUH_REGISTRATION_PASSWORD set, e.g. (Debian/Ubuntu):"
+log "  WAZUH_MANAGER='$manager_name' WAZUH_REGISTRATION_PASSWORD='$enroll_password' apt-get install -y wazuh-agent=4.14.*"
 log "or on Windows (PowerShell, as admin):"
-log "  msiexec.exe /i wazuh-agent-4.14.x.msi /q WAZUH_MANAGER='$manager_name'"
+log "  msiexec.exe /i wazuh-agent-4.14.x.msi /q WAZUH_MANAGER='$manager_name' WAZUH_REGISTRATION_PASSWORD='$enroll_password'"
 echo "WITHHUMAN_WAZUH_URL=$api_url"
 echo "WITHHUMAN_WAZUH_USER=$api_user"
 echo "WITHHUMAN_WAZUH_PASSWORD=$password"

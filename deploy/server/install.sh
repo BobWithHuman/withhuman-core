@@ -248,6 +248,15 @@ echo "admin token:     $(env_value WITHHUMAN_ADMIN_TOKEN)"
 if [ "$self_signed" = 1 ]; then
     echo "CA file:        $tls_dir/ca.pem  (give this to clients; use sslmode=verify-full with sslrootcert)"
 fi
+# Agents enroll with this password (wazuh.sh creates it once and never rotates it).
+authd_pass="$root/var/ossec/etc/authd.pass"
+if [ "$with_wazuh" = 1 ] || [ -f "$authd_pass" ]; then
+    if [ -r "$authd_pass" ]; then
+        echo "Wazuh enrollment password: $(head -n1 "$authd_pass" | tr -d '\r\n')  (WAZUH_REGISTRATION_PASSWORD on each agent; kept in /var/ossec/etc/authd.pass)"
+    else
+        echo "Wazuh enrollment password: in /var/ossec/etc/authd.pass (not found or not readable)"
+    fi
+fi
 ports="$public_port, $pg_port"
 [ "$with_wazuh" = 1 ] && ports="$ports, 1514, 1515"
 echo "Open in the firewall: $ports"

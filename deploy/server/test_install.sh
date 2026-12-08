@@ -122,6 +122,9 @@ bash "$here/wazuh.sh" --dry-run </dev/null >"$wz/out" 2>"$wz/err" || { cat "$wz/
 grep -F "wazuh-manager=4.14.*" "$wz/err" >/dev/null || fail "wazuh dry run lacks the pinned version"
 grep -F "apt-mark hold wazuh-manager" "$wz/err" >/dev/null || fail "wazuh dry run lacks apt-mark hold"
 grep -F "agent.conf" "$wz/err" >/dev/null || fail "wazuh dry run lacks the agent.conf trim"
+grep -F "<use_password>yes</use_password>" "$wz/err" >/dev/null || fail "wazuh dry run lacks the enrollment password step"
+grep -F "create /var/ossec/etc/authd.pass" "$wz/err" >/dev/null || fail "wazuh dry run lacks the authd.pass creation"
+grep -F "an existing one is kept" "$wz/err" >/dev/null || fail "wazuh dry run does not say authd.pass is kept"
 grep -q "^WITHHUMAN_WAZUH_URL=https://127.0.0.1:55000$" "$wz/out" || fail "wazuh dry run: URL line missing"
 grep -q "^WITHHUMAN_WAZUH_USER=withhuman$" "$wz/out" || fail "wazuh dry run: user line missing"
 grep -Eq "^WITHHUMAN_WAZUH_PASSWORD=.+" "$wz/out" || fail "wazuh dry run: password line missing"
@@ -131,6 +134,8 @@ grep -Eq "^WITHHUMAN_WAZUH_PASSWORD=.+" "$wz/out" || fail "wazuh dry run: passwo
 bash "$install_sh" --dry-run --with-wazuh --public-name test.local --jev-key k </dev/null >"$wz/inst" 2>&1 || { cat "$wz/inst"; fail "install --with-wazuh --dry-run failed"; }
 grep -F "wazuh-manager=4.14.*" "$wz/inst" >/dev/null || fail "install dry run lacks wazuh-manager=4.14.*"
 grep -F "apt-mark hold" "$wz/inst" >/dev/null || fail "install dry run lacks apt-mark hold"
+grep -F "authd.pass" "$wz/inst" >/dev/null || fail "install dry run lacks the authd.pass step"
+grep -F "Wazuh enrollment password:" "$wz/inst" >/dev/null || fail "install dry run summary lacks the enrollment password line"
 rm -rf "$wz"
 
 # --with-wazuh re-run idempotency: when server.env already has WITHHUMAN_WAZUH_URL,
@@ -155,6 +160,10 @@ printf '#!/bin/sh\necho should-not-run >&2\nexit 9\n' >"$root6/pkg/wazuh.sh"
 PATH="$root6/fakebin:$PATH" INSTALL_ROOT="$root6/root" bash "$root6/pkg/install.sh" --with-wazuh --public-name test.local \
     </dev/null >"$root6/out2" 2>&1 || { cat "$root6/out2"; fail "re-run --with-wazuh failed instead of skipping wazuh.sh"; }
 grep -q "keeping the existing Wazuh settings" "$root6/out2" || { cat "$root6/out2"; fail "skip message missing on --with-wazuh re-run"; }
+mkdir -p "$root6/root/var/ossec/etc" && echo "Enroll1234" >"$root6/root/var/ossec/etc/authd.pass"
+PATH="$root6/fakebin:$PATH" INSTALL_ROOT="$root6/root" bash "$root6/pkg/install.sh" --with-wazuh --public-name test.local \
+    </dev/null >"$root6/out3" 2>&1 || { cat "$root6/out3"; fail "second re-run --with-wazuh failed"; }
+grep -q "Wazuh enrollment password: Enroll1234 " "$root6/out3" || { cat "$root6/out3"; fail "re-run summary lacks the enrollment password"; }
 ! grep -q "should-not-run" "$root6/out2" || fail "wazuh.sh ran on --with-wazuh re-run"
 grep -qx "WITHHUMAN_WAZUH_PASSWORD=keep-this-password" "$root6/root/etc/withhuman/server.env" \
     || fail "WITHHUMAN_WAZUH_PASSWORD changed on --with-wazuh re-run"
