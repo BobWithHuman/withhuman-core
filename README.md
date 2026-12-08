@@ -55,8 +55,9 @@ On macOS you can also install it with Homebrew: `brew install --cask bobwithhuma
 
 ### Install on a company server
 
-Run the entire engine (Decision, Generator, Collector, embedded PostgreSQL 16) plus a trimmed
-Wazuh 4.14 manager on one Ubuntu 22.04/24.04 x86_64 server.
+Run the entire engine (Decision, Generator, Collector, embedded PostgreSQL 16) plus an optional
+trimmed Wazuh 4.14 manager on one Ubuntu 22.04/24.04 x86_64 server, then roll out agent hooks to
+pilot users with one script.
 
 1. **Get the server bundle.** Download `withhuman-server-linux-x86_64.tar.gz` (and its `.sha256`)
    from the [latest release](https://github.com/BobWithHuman/withhuman-core/releases/latest) (tag
@@ -70,7 +71,7 @@ Wazuh 4.14 manager on one Ubuntu 22.04/24.04 x86_64 server.
 
    Place `target/release/withhuman-server` next to `deploy/server/*` in one folder.
 
-2. **Install on the server.**
+2. **Install and start the server.**
 
    ```bash
    sha256sum -c withhuman-server-linux-x86_64.tar.gz.sha256
@@ -79,19 +80,25 @@ Wazuh 4.14 manager on one Ubuntu 22.04/24.04 x86_64 server.
    # With TypeSafe Jev (prompts for JEV_API_KEY)
    sudo ./install.sh --with-wazuh --public-name engine.example.com
 
-   # Or with any local/self-hosted Jev-compatible server (see Judging)
+   # Or with a local/on-prem GPU Jev server (same host: http://127.0.0.1:<port>;
+   # separate GPU host: https://<gpu-host>:<port>, plus JEV_CA_CERT in server.env if private CA)
    sudo ./install.sh --with-wazuh --public-name engine.example.com \
-     --jev-url http://127.0.0.1:<port> --jev-model <model>
+     --jev-url http://127.0.0.1:11435 --jev-model winnow:e4b
    ```
 
-   The installer prints the Collector URL, PostgreSQL viewer URL, viewer password, admin token, and
-   firewall ports (`8080`, `15432`, and `1514`/`1515` for Wazuh agents; keep `55000`, `8081`,
-   `8082`, and `9000` closed). Hand those values to the security owner.
+   `install.sh` enables and starts `withhuman-server` (and `wazuh-manager` with `--with-wazuh`),
+   waits for `https://127.0.0.1:8080/healthz`, and prints the Collector URL, PostgreSQL viewer URL,
+   viewer password, admin token, and firewall ports (`8080`, `15432`, and `1514`/`1515` for new
+   Wazuh agents; keep `55000`, `8081`, `8082`, and `9000` closed). To use an existing company
+   Wazuh manager instead, omit `--with-wazuh` and add `WITHHUMAN_WAZUH_URL`,
+   `WITHHUMAN_WAZUH_USER`, `WITHHUMAN_WAZUH_PASSWORD`, and `WITHHUMAN_WAZUH_CA_FILE` to
+   `/etc/withhuman/server.env`, then restart `withhuman-server`.
 
-3. **Certificates.** Passing a trusted certificate with `--cert PEM --key PEM` avoids client CA
-   setup. Without them, `install.sh` generates a 2-tier self-signed CA (`/etc/withhuman/tls/ca.pem`)
-   and leaf certificate; install `ca.pem` into each client PC's OS trust store so both apps and
-   agent hooks trust the server:
+3. **Certificates.** Passing a public or corporate PKI certificate with `--cert PEM --key PEM`
+   avoids client CA setup. Without them, `install.sh` generates a 2-tier self-signed CA
+   (`/etc/withhuman/tls/ca.pem`, `ca.key` deleted immediately) and leaf certificate; distribute
+   `ca.pem` once into client OS trust stores (for Claude Code HTTP hooks on self-signed CAs, also
+   set `NODE_EXTRA_CA_CERTS=<path-to-ca.pem>`):
 
    ```bash
    # Windows (PowerShell): certutil -addstore -f Root ca.pem
@@ -99,25 +106,86 @@ Wazuh 4.14 manager on one Ubuntu 22.04/24.04 x86_64 server.
    # Ubuntu/Debian:        sudo cp ca.pem /usr/local/share/ca-certificates/withhuman-ca.crt && sudo update-ca-certificates
    ```
 
-4. **Issue a user key and connect a workstation.**
+4. **Issue pilot user keys and distribute the workstation install script.**
+
+   Issue a per-user key (`whk_...`) from the Security Officer desktop app (**Key Management**) or
+   via the admin API:
 
    ```bash
-   # Security officer issues a per-user key (whk_...)
    curl -fsS -X POST "https://<server>:8080/v1/admin/users/alice@example.com/keys" \
      -H "Authorization: Bearer <ADMIN_TOKEN>" \
      -H "Content-Type: application/json" -d '{}'
+   ```
 
-   # User PC installs agent hooks (Claude Code, Codex, Cursor, ...)
+   Then hand pilot users either an offline bundle (`deploy/client/` + `ca.pem`) for all-project
+   user/managed hook setup, or a one-liner for a single project folder:
+
+   ```bash
+   # All projects on the workstation (works offline; --agent: claude|codex|cursor|copilot|antigravity|hermes|openclaw)
+   # Add --scope managed --managed-hooks-only (as admin/root) for company-enforced Claude Code hooks
    python deploy/client/configure.py --agent claude --scope user \
      --server https://<server>:8080 --key <whk_key>
+
+   # One-liner per project (set WITHHUMAN_BASE_URL to an internal mirror on air-gapped networks)
+   # Windows PowerShell:
+   #   $env:WITHHUMAN_SERVER="https://<server>:8080"; $env:WITHHUMAN_KEY="<whk_key>"; $env:WITHHUMAN_AGENT="claude"
+   #   irm https://raw.githubusercontent.com/BobWithHuman/withhuman-core/main/deploy/client/setup-project.ps1 | iex
+   # macOS / Linux:
+   #   WITHHUMAN_SERVER=https://<server>:8080 WITHHUMAN_KEY=<whk_key> WITHHUMAN_AGENT=claude \
+   #     curl -fsSL https://raw.githubusercontent.com/BobWithHuman/withhuman-core/main/deploy/client/setup-project.sh | bash
    ```
 
    Security officers read all sessions directly from PostgreSQL (`withhuman_viewer`, TLS required);
    employees read only their own sessions via `GET /v1/me/sessions` with `Authorization: Bearer <whk_key>`.
 
-5. **Upgrades.** Unpack the new release archive and re-run `sudo ./install.sh`. It replaces the
-   binary and restarts `withhuman-server` while keeping the existing `server.env`, certificates, and
-   Wazuh configuration.
+5. **Switch or test Jev at runtime (no restart).** Security officers can inspect, probe, switch
+   (TypeSafe <-> local/GPU Jev, model, timeout, custom `ca_cert_pem`), or reset Jev at runtime;
+   changes persist in `WITHHUMAN_HOME/jev.json` (`0600`):
+
+   ```bash
+   # Inspect active Jev settings (API key is never returned)
+   curl -fsS -H "Authorization: Bearer <ADMIN_TOKEN>" https://<server>:8080/v1/admin/jev
+
+   # Probe a candidate Jev endpoint before applying
+   curl -fsS -X POST "https://<server>:8080/v1/admin/jev/test" \
+     -H "Authorization: Bearer <ADMIN_TOKEN>" -H "Content-Type: application/json" \
+     -d '{"url":"https://gpu-jev.corp.internal:8443","model":"winnow:e4b","timeout_ms":5000}'
+
+   # Apply immediately without restarting (DELETE /v1/admin/jev restores server.env defaults)
+   curl -fsS -X PUT "https://<server>:8080/v1/admin/jev" \
+     -H "Authorization: Bearer <ADMIN_TOKEN>" -H "Content-Type: application/json" \
+     -d '{"url":"https://gpu-jev.corp.internal:8443","model":"winnow:e4b","timeout_ms":5000}'
+   ```
+
+6. **Upgrades.** Unpack the new release archive and re-run `sudo ./install.sh`. It replaces the
+   binary and restarts `withhuman-server` while keeping the existing `server.env`, certificates,
+   `jev.json`, and Wazuh configuration.
+
+<details>
+<summary>Copy-paste prompt to delegate server installation to a coding agent</summary>
+
+```text
+Install and verify withhuman-server on this Linux host using these values:
+- Release archive: [/path/to/withhuman-server-linux-x86_64.tar.gz] (and .sha256)
+- Server hostname or static IP: [engine.corp.internal or 10.x.x.x]
+- TLS certificate: [auto self-signed CA / --cert PATH --key PATH]
+- Jev server & model: [http://127.0.0.1:11435 or https://gpu-jev.corp.internal:8443] / [winnow:e4b]
+- Private CA for GPU Jev (optional): [none or /path/to/jev-ca.pem]
+- Wazuh: [new (--with-wazuh) / existing (configure WITHHUMAN_WAZUH_* in /etc/withhuman/server.env)]
+
+Steps:
+1. Verify SHA-256, unpack, and run `sudo ./install.sh --dry-run` first.
+2. Run `sudo ./install.sh` with the matching flags (never disable TLS verification).
+3. If `JEV_CA_CERT` or existing `WITHHUMAN_WAZUH_*` settings are needed, add them to `/etc/withhuman/server.env` and restart `withhuman-server`.
+4. Verify:
+   - `systemctl is-active withhuman-server` (and `wazuh-manager` if `--with-wazuh`)
+   - `curl -fsS --cacert /etc/withhuman/tls/ca.pem https://127.0.0.1:8080/healthz`
+   - `ss -tlnp` confirms 8081, 8082, 9000, and 55000 listen on 127.0.0.1 only
+   - `POST /v1/admin/jev/test` returns `"ok":true` against the configured Jev server
+5. Do not print raw passwords or admin tokens into shared logs; tell me to read `/etc/withhuman/server.env`.
+```
+
+</details>
 
 ## Judging
 
