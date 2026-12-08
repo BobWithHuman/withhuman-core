@@ -1,0 +1,18 @@
+[Unit]
+Description=WithHuman server (Decision, Generator, Collector and PostgreSQL in one process)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=withhuman
+EnvironmentFile=/etc/withhuman/server.env
+ExecStart=/opt/withhuman/bin/withhuman-server
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/withhuman
+
+[Install]
+WantedBy=multi-user.target

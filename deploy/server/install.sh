@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+# Installs withhuman-server from the unpacked release folder.
+#   sudo ./install.sh [--with-wazuh] [--public-name NAME] [--cert PEM --key PEM]
+#                     [--jev-url URL] [--jev-key KEY] [--dry-run]
+# Every path is prefixed with ${INSTALL_ROOT:-} so --dry-run (and the test) can write to a
+# scratch directory instead of the real system.
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+root="${INSTALL_ROOT:-}"
+svc_user=withhuman
+bin_dir="$root/opt/withhuman/bin"
+data_dir="$root/var/lib/withhuman"
+conf_dir="$root/etc/withhuman"
+tls_dir="$conf_dir/tls"
+env_file="$conf_dir/server.env"
+unit_file="$root/etc/systemd/system/withhuman-server.service"
+
+with_wazuh=0
+dry_run=0
+public_name=""
+cert_src=""
+key_src=""
+jev_url="${JEV_URL-}"
+jev_key="${JEV_API_KEY-}"
+jev_url_given=0
+[ -n "${JEV_URL+x}" ] && jev_url_given=1
+
+die() { echo "error: $*" >&2; exit 1; }
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --with-wazuh) with_wazuh=1 ;;
+        --dry-run) dry_run=1 ;;
+        --public-name) [ $# -ge 2 ] || die "--public-name needs a value"; public_name="$2"; shift ;;
+        --cert) [ $# -ge 2 ] || die "--cert needs a value"; cert_src="$2"; shift ;;
+        --key) [ $# -ge 2 ] || die "--key needs a value"; key_src="$2"; shift ;;
+        --jev-url) [ $# -ge 2 ] || die "--jev-url needs a value"; jev_url="$2"; jev_url_given=1; shift ;;
+        --jev-key) [ $# -ge 2 ] || die "--jev-key needs a value"; jev_key="$2"; shift ;;
+        -h|--help) sed -n '2,6p' "$0"; exit 0 ;;
+        *) die "unknown option: $1" ;;
+    esac
+    shift
+done
+
+if [ -n "$cert_src" ] || [ -n "$key_src" ]; then
+    [ -n "$cert_src" ] && [ -n "$key_src" ] || die "--cert and --key go together"
+    [ -f "$cert_src" ] || die "certificate not found: $cert_src"
+    [ -f "$key_src" ] || die "key not found: $key_src"
+fi
+if [ "$dry_run" = 0 ] && [ -z "$root" ] && [ "$(id -u)" != 0 ]; then
+    die "run as root (sudo ./install.sh)"
+fi
+case "$jev_url$jev_key$public_name" in *$'\n'*) die "values must be single-line" ;; esac
+
+# Runs a system-changing command, or just prints it under --dry-run.
+run() {
+    if [ "$dry_run" = 1 ]; then echo "[dry-run] $*"; else "$@"; fi
+}
+
+# Hands a path to the service account; a dry run has no such account.
+give_to_service() {
+    run chown "$1" "$2"
+}
+
+is_ip() {
+    [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ "$1" == *:* && "$1" =~ ^[0-9a-fA-F:]+$ ]]
+}
+
+env_value() { grep "^$1=" "$env_file" 2>/dev/null | head -n1 | cut -d= -f2- || true; }
+
+# 1. account, directories, binary
+if ! id "$svc_user" >/dev/null 2>&1; then
+    run useradd --system --home-dir /var/lib/withhuman --shell /usr/sbin/nologin "$svc_user"
+fi
+umask 022
+mkdir -p "$bin_dir" "$conf_dir" "$(dirname "$unit_file")"
+mkdir -p "$data_dir" && chmod 700 "$data_dir"
+give_to_service "$svc_user:$svc_user" "$data_dir"
+if [ -f "$here/withhuman-server" ]; then
+    install -m 755 "$here/withhuman-server" "$bin_dir/withhuman-server"
+elif [ "$dry_run" = 1 ]; then
+    echo "[dry-run] withhuman-server binary not found next to install.sh, skipped"
+else
+    die "withhuman-server binary not found in $here"
+fi
+install -m 644 "$here/withhuman-server.service" "$unit_file"
+
+# 2. certificates: shared by the Collector and PostgreSQL. PostgreSQL refuses a key that
+# group or others can read, so the key is 0600 and owned by the service account.
+mkdir -p "$tls_dir" && chmod 750 "$tls_dir"
+run chown "root:$svc_user" "$tls_dir"
+self_signed=0
+if [ -n "$cert_src" ]; then
+    install -m 644 "$cert_src" "$tls_dir/server.crt"
+    install -m 600 "$key_src" "$tls_dir/server.key"
+elif [ -f "$tls_dir/server.crt" ] && [ -f "$tls_dir/server.key" ]; then
+    echo "keeping the existing certificate in $tls_dir"
+    [ -f "$tls_dir/ca.pem" ] && self_signed=1
+else
+    [ -n "$public_name" ] || die "pass --public-name <domain or IP> (for the self-signed certificate), or --cert and --key"
+    if is_ip "$public_name"; then san="IP:$public_name"; else san="DNS:$public_name"; fi
+    openssl req -x509 -newkey rsa:3072 -nodes -days 825 \
+        -keyout "$tls_dir/server.key" -out "$tls_dir/server.crt" \
+        -subj "/CN=$public_name" -addext "subjectAltName=$san" >/dev/null 2>&1
+    chmod 600 "$tls_dir/server.key"
+    chmod 644 "$tls_dir/server.crt"
+    cp "$tls_dir/server.crt" "$tls_dir/ca.pem"
+    chmod 644 "$tls_dir/ca.pem"
+    self_signed=1
+fi
+give_to_service "$svc_user:$svc_user" "$tls_dir/server.key"
+
+# 3. server.env: written once; an upgrade must keep the PG password and tokens.
+if [ -f "$env_file" ]; then
+    echo "keeping the existing $env_file (secrets unchanged)"
+else
+    if [ "$jev_url_given" = 0 ] && [ -z "$jev_key" ] && [ "$dry_run" = 0 ] && [ -t 0 ]; then
+        read -r -p "Jev URL (empty = TypeSafe Jev): " jev_url
+        if [ -z "$jev_url" ]; then read -r -p "Jev API key: " jev_key; fi
+    fi
+    if [ -z "$jev_url" ] && [ -z "$jev_key" ] && [ "$dry_run" = 0 ]; then
+        die "TypeSafe's Jev needs a key: pass --jev-key KEY (or --jev-url URL for your own Jev)"
+    fi
+    (
+        umask 077
+        {
+            sed -e '/^WITHHUMAN_PG_PASSWORD=/d' -e '/^WITHHUMAN_VIEWER_PASSWORD=/d' \
+                -e '/^WITHHUMAN_ADMIN_TOKEN=/d' -e '/^# Secrets/d' -e '/^# Jev/d' \
+                -e '/^# JEV_/d' -e '/^# Written by/d' -e '/^# WITHHUMAN_WAZUH/d' \
+                -e '/^# Copy to/d' "$here/server.env.example"
+            echo "WITHHUMAN_PG_PASSWORD=$(openssl rand -hex 32)"
+            echo "WITHHUMAN_VIEWER_PASSWORD=$(openssl rand -hex 32)"
+            echo "WITHHUMAN_ADMIN_TOKEN=$(openssl rand -hex 32)"
+            [ -z "$jev_url" ] || echo "JEV_URL=$jev_url"
+            [ -z "$jev_key" ] || echo "JEV_API_KEY=$jev_key"
+        } >"$env_file"
+    )
+fi
+chmod 600 "$env_file"
+run chown "root:$svc_user" "$env_file"
+
+# 4. Wazuh
+if [ "$with_wazuh" = 1 ]; then
+    [ -f "$here/wazuh.sh" ] || die "--with-wazuh needs wazuh.sh next to install.sh, and it is missing"
+    if [ "$dry_run" = 1 ]; then
+        echo "[dry-run] bash $here/wazuh.sh   (its WITHHUMAN_WAZUH_* lines go into $env_file)"
+    else
+        wazuh_out="$(bash "$here/wazuh.sh")" || die "wazuh.sh failed"
+        echo "$wazuh_out" | grep '^WITHHUMAN_WAZUH_' | while IFS= read -r line; do
+            sed -i "/^${line%%=*}=/d" "$env_file"
+            echo "$line" >>"$env_file"
+        done
+    fi
+fi
+
+# 5. start and wait for /healthz
+run systemctl daemon-reload
+run systemctl enable --now withhuman-server
+public_port="$(env_value WITHHUMAN_PUBLIC_ADDR)"; public_port="${public_port##*:}"; public_port="${public_port:-8080}"
+pg_port="$(env_value WITHHUMAN_PG_PORT)"; pg_port="${pg_port:-15432}"
+if [ "$dry_run" = 1 ]; then
+    echo "[dry-run] wait up to 60s for https://127.0.0.1:$public_port/healthz"
+else
+    ok=0
+    for _ in $(seq 1 60); do
+        if curl -fsk "https://127.0.0.1:$public_port/healthz" >/dev/null 2>&1; then ok=1; break; fi
+        sleep 1
+    done
+    [ "$ok" = 1 ] || die "the server did not become healthy in 60s: journalctl -u withhuman-server"
+fi
+
+# 6. what the security officer needs
+name="${public_name:-<server name>}"
+echo
+echo "== WithHuman server installed =="
+echo "Collector:      https://$name:$public_port"
+echo "PostgreSQL:     postgres://withhuman_viewer@$name:$pg_port/withhuman?sslmode=require"
+echo "viewer password: $(env_value WITHHUMAN_VIEWER_PASSWORD)"
+echo "admin token:     $(env_value WITHHUMAN_ADMIN_TOKEN)"
+if [ "$self_signed" = 1 ]; then
+    echo "CA file:        $tls_dir/ca.pem  (give this to clients; use sslmode=verify-full with sslrootcert)"
+fi
+ports="$public_port, $pg_port"
+[ "$with_wazuh" = 1 ] && ports="$ports, 1514, 1515"
+echo "Open in the firewall: $ports"
+echo "On this server use: psql -h 127.0.0.1 -p $pg_port -U withhuman_viewer withhuman  (there is no unix-socket access)"
