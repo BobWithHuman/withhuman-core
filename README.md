@@ -55,32 +55,69 @@ On macOS you can also install it with Homebrew: `brew install --cask bobwithhuma
 
 ### Install on a company server
 
-Download `withhuman-server-linux-x86_64.tar.gz` (and its `.sha256`) from the
-[latest release](https://github.com/BobWithHuman/withhuman-core/releases/latest) (tag builds attach
-the archive to a draft release; `/releases/latest` serves it once the release is published), then on
-the server:
+Run the entire engine (Decision, Generator, Collector, embedded PostgreSQL 16) plus a trimmed
+Wazuh 4.14 manager on one Ubuntu 22.04/24.04 x86_64 server.
 
-```bash
-sha256sum -c withhuman-server-linux-x86_64.tar.gz.sha256
-tar xzf withhuman-server-linux-x86_64.tar.gz
-sudo ./install.sh --with-wazuh --public-name engine.example.com
-```
+1. **Get the server bundle.** Download `withhuman-server-linux-x86_64.tar.gz` (and its `.sha256`)
+   from the [latest release](https://github.com/BobWithHuman/withhuman-core/releases/latest) (tag
+   builds attach the archive to a draft release; `/releases/latest` serves it once published). To
+   build the bundle from source on Linux x86_64 instead:
 
-The installer prints the values the security owner needs (server address, admin token, viewer
-database password). Hand them over as printed.
+   ```bash
+   POSTGRESQL_VERSION="=16.16.0" GITHUB_TOKEN="<token>" \
+     cargo build --locked -p withhuman-server --release --features bundled
+   ```
 
-- **TLS certificates:** Without `--cert` and `--key`, the installer generates a self-signed
-  certificate and writes `/etc/withhuman/tls/ca.pem`. Every client PC (the app and agent hooks)
-  must trust that CA. Passing a trusted certificate with `--cert` and `--key` avoids extra client
-  CA setup; where hooks do not yet offer a custom CA flag, use a trusted certificate or install
-  `ca.pem` into the OS trust store.
-- **Jev server:** By default `install.sh` configures TypeSafe Jev (pass `--jev-key KEY` or enter it
-  at the prompt). To use any Jev-compatible server instead — local loopback
-  (`http://127.0.0.1:<port>`) or remote (`https://...`) — pass `--jev-url URL --jev-model MODEL`
-  (and `--jev-key KEY` if that server requires authentication); see [Judging](#judging).
-- **Upgrades:** Unpack the new release archive and re-run `sudo ./install.sh`. It replaces the
-  binary and restarts `withhuman-server` while keeping the existing `server.env`, certificates, and
-  Wazuh configuration.
+   Place `target/release/withhuman-server` next to `deploy/server/*` in one folder.
+
+2. **Install on the server.**
+
+   ```bash
+   sha256sum -c withhuman-server-linux-x86_64.tar.gz.sha256
+   tar xzf withhuman-server-linux-x86_64.tar.gz
+
+   # With TypeSafe Jev (prompts for JEV_API_KEY)
+   sudo ./install.sh --with-wazuh --public-name engine.example.com
+
+   # Or with any local/self-hosted Jev-compatible server (see Judging)
+   sudo ./install.sh --with-wazuh --public-name engine.example.com \
+     --jev-url http://127.0.0.1:<port> --jev-model <model>
+   ```
+
+   The installer prints the Collector URL, PostgreSQL viewer URL, viewer password, admin token, and
+   firewall ports (`8080`, `15432`, and `1514`/`1515` for Wazuh agents; keep `55000`, `8081`,
+   `8082`, and `9000` closed). Hand those values to the security owner.
+
+3. **Certificates.** Passing a trusted certificate with `--cert PEM --key PEM` avoids client CA
+   setup. Without them, `install.sh` generates a 2-tier self-signed CA (`/etc/withhuman/tls/ca.pem`)
+   and leaf certificate; install `ca.pem` into each client PC's OS trust store so both apps and
+   agent hooks trust the server:
+
+   ```bash
+   # Windows (PowerShell): certutil -addstore -f Root ca.pem
+   # macOS:                sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ca.pem
+   # Ubuntu/Debian:        sudo cp ca.pem /usr/local/share/ca-certificates/withhuman-ca.crt && sudo update-ca-certificates
+   ```
+
+4. **Issue a user key and connect a workstation.**
+
+   ```bash
+   # Security officer issues a per-user key (whk_...)
+   curl -fsS -X POST "https://<server>:8080/v1/admin/users/alice@example.com/keys" \
+     -H "Authorization: Bearer <ADMIN_TOKEN>" \
+     -H "Content-Type: application/json" -d '{}'
+
+   # User PC installs agent hooks (Claude Code, Codex, Cursor, ...)
+   python deploy/client/configure.py --agent claude --scope user \
+     --server https://<server>:8080 --key <whk_key>
+   ```
+
+   Security officers read all sessions directly from PostgreSQL (`withhuman_viewer`, TLS required);
+   employees read only their own sessions via `GET /v1/me/sessions` with `Authorization: Bearer <whk_key>`.
+
+5. **Upgrades.** Unpack the new release archive and re-run `sudo ./install.sh`. It replaces the
+   binary and restarts `withhuman-server` while keeping the existing `server.env`, certificates, and
+   Wazuh configuration.
 
 ## Judging
 
