@@ -138,6 +138,45 @@ grep -F "authd.pass" "$wz/inst" >/dev/null || fail "install dry run lacks the au
 grep -F "Wazuh enrollment password:" "$wz/inst" >/dev/null || fail "install dry run summary lacks the enrollment password line"
 rm -rf "$wz"
 
+# --package: a local .deb instead of packages.wazuh.com, for closed networks
+pk="$(mktemp -d)"
+make_deb() { # make_deb PACKAGE VERSION OUT
+    mkdir -p "$pk/build/DEBIAN"
+    printf 'Package: %s\nVersion: %s\nArchitecture: all\nMaintainer: test <test@example.com>\nDescription: test\n' \
+        "$1" "$2" >"$pk/build/DEBIAN/control"
+    dpkg-deb --build "$pk/build" "$3" >/dev/null 2>&1 || fail "could not build the test package $3"
+    rm -rf "$pk/build"
+}
+good_deb="$pk/wazuh-manager_4.14.11-1_amd64.deb"
+make_deb wazuh-manager 4.14.11-1 "$good_deb"
+bash "$here/wazuh.sh" --package "$good_deb" --dry-run </dev/null >"$pk/out" 2>"$pk/err" || { cat "$pk/err"; fail "wazuh.sh --package --dry-run failed"; }
+grep -F "dpkg -i $good_deb" "$pk/err" >/dev/null || { cat "$pk/err"; fail "--package dry run does not install the local file"; }
+grep -F "jq and curl" "$pk/err" >/dev/null || fail "--package dry run does not check for jq and curl"
+grep -F "apt-mark hold wazuh-manager" "$pk/err" >/dev/null || fail "--package dry run lacks apt-mark hold"
+! grep -F "packages.wazuh.com" "$pk/err" >/dev/null || fail "--package dry run still uses packages.wazuh.com"
+! grep -F "apt-get update" "$pk/err" >/dev/null || fail "--package dry run still runs apt-get update"
+[ "$(grep -vc "^WITHHUMAN_WAZUH_" "$pk/out")" = 0 ] || fail "wazuh.sh --package printed non-setting lines on stdout"
+make_deb wazuh-manager 4.13.2-1 "$pk/old.deb"
+if bash "$here/wazuh.sh" --package "$pk/old.deb" --dry-run </dev/null >/dev/null 2>"$pk/err"; then fail "--package accepted wazuh-manager 4.13"; fi
+grep -F "4.14" "$pk/err" >/dev/null || { cat "$pk/err"; fail "--package version error does not name 4.14"; }
+make_deb wazuh-agent 4.14.11-1 "$pk/agent.deb"
+if bash "$here/wazuh.sh" --package "$pk/agent.deb" --dry-run </dev/null >/dev/null 2>"$pk/err"; then fail "--package accepted wazuh-agent"; fi
+grep -F "not wazuh-manager" "$pk/err" >/dev/null || { cat "$pk/err"; fail "--package name error unclear"; }
+if bash "$here/wazuh.sh" --package "$pk/missing.deb" --dry-run </dev/null >/dev/null 2>"$pk/err"; then fail "--package accepted a missing file"; fi
+grep -F "package not found" "$pk/err" >/dev/null || fail "--package missing-file error unclear"
+# install.sh --wazuh-package implies --with-wazuh and hands the file to wazuh.sh
+bash "$install_sh" --dry-run --wazuh-package "$good_deb" --public-name test.local --jev-key k </dev/null >"$pk/inst" 2>&1 \
+    || { cat "$pk/inst"; fail "install --wazuh-package --dry-run failed"; }
+grep -F "dpkg -i $good_deb" "$pk/inst" >/dev/null || { cat "$pk/inst"; fail "install --wazuh-package did not pass the file to wazuh.sh"; }
+! grep -F "packages.wazuh.com" "$pk/inst" >/dev/null || fail "install --wazuh-package still uses packages.wazuh.com"
+grep -F "1514, 1515" "$pk/inst" >/dev/null || fail "install --wazuh-package does not open the Wazuh ports"
+pk_root="$(mktemp -d)"
+if INSTALL_ROOT="$pk_root" bash "$install_sh" --dry-run --wazuh-package "$pk/missing.deb" --public-name test.local --jev-key k \
+    </dev/null >"$pk/inst" 2>&1; then fail "install accepted a missing --wazuh-package"; fi
+grep -F "Wazuh package not found" "$pk/inst" >/dev/null || fail "install --wazuh-package missing-file error unclear"
+[ ! -e "$pk_root/etc" ] || fail "install.sh wrote files before rejecting a missing --wazuh-package"
+rm -rf "$pk" "$pk_root"
+
 # --with-wazuh re-run idempotency: when server.env already has WITHHUMAN_WAZUH_URL,
 # install.sh must skip wazuh.sh and keep the existing WITHHUMAN_WAZUH_PASSWORD untouched.
 root6="$(mktemp -d)"

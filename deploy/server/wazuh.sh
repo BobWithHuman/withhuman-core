@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Installs a Wazuh manager (no indexer, dashboard or Filebeat) and creates the read-only
 # API account the engine uses. Called by install.sh --with-wazuh, or run on its own:
-#   sudo ./wazuh.sh [--dry-run]
+#   sudo ./wazuh.sh [--package wazuh-manager_4.14.x-1_amd64.deb] [--dry-run]
+# --package installs that local file instead of using packages.wazuh.com (closed networks);
+# jq, curl and the package's dependencies must then be installed already.
 # stdout carries only the WITHHUMAN_WAZUH_* settings (install.sh copies them into
 # server.env); everything meant for a person goes to stderr.
 # Env: WAZUH_ADMIN_USER / WAZUH_ADMIN_PASSWORD  admin API login if it is no longer wazuh/wazuh
@@ -19,18 +21,35 @@ admin_password="${WAZUH_ADMIN_PASSWORD:-wazuh}"
 role_name='readonly'
 keyring=/usr/share/keyrings/wazuh.gpg
 
+usage='usage: wazuh.sh [--package PATH.deb] [--dry-run]'
 dry_run=0
-case "${1:-}" in
-    --dry-run) dry_run=1 ;;
-    "") ;;
-    *) echo "usage: wazuh.sh [--dry-run]" >&2; exit 2 ;;
-esac
+package=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --dry-run) dry_run=1 ;;
+        --package) [ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }; package="$2"; shift ;;
+        *) echo "$usage" >&2; exit 2 ;;
+    esac
+    shift
+done
 
 log() { echo "$*" >&2; }
 die() { log "error: $*"; exit 1; }
 run() {
     if [ "$dry_run" = 1 ]; then log "[dry-run] $*"; else "$@"; fi
 }
+
+# A local package must be the manager at the pinned version; apt needs an absolute path to
+# take a file rather than a package name.
+if [ -n "$package" ]; then
+    [ -f "$package" ] || die "package not found: $package"
+    command -v dpkg-deb >/dev/null || die "dpkg-deb is needed to check $package"
+    package="$(cd "$(dirname "$package")" && pwd)/$(basename "$package")"
+    pkg_name="$(dpkg-deb -f "$package" Package 2>/dev/null)" || die "$package is not a .deb package"
+    pkg_version="$(dpkg-deb -f "$package" Version)"
+    [ "$pkg_name" = wazuh-manager ] || die "$package is $pkg_name, not wazuh-manager"
+    [[ "$pkg_version" == 4.14.* ]] || die "$package is wazuh-manager $pkg_version; this script needs 4.14.x"
+fi
 
 # The API's own certificate is self-signed (CN wazuh.com, SAN DNS:localhost only), so it
 # never verifies for 127.0.0.1. This script pins the API to 127.0.0.1 (api.yaml, below),
@@ -39,10 +58,16 @@ tls_line='WITHHUMAN_WAZUH_TLS_SKIP_VERIFY=1'
 tls_why='the Wazuh API certificate is self-signed for localhost, not 127.0.0.1, so the engine skips verification (loopback only)'
 
 if [ "$dry_run" = 1 ]; then
-    run "curl -fsSL --max-time 30 https://packages.wazuh.com/key/GPG-KEY-WAZUH | gpg --dearmor > $keyring"
-    run "echo 'deb [signed-by=$keyring] https://packages.wazuh.com/4.x/apt/ stable main' > /etc/apt/sources.list.d/wazuh.list"
-    run apt-get update
-    run apt-get install -y "wazuh-manager=$wazuh_version"
+    if [ -n "$package" ]; then
+        run "check that jq and curl are installed (a closed network cannot fetch them)"
+        run "apt-get install -s $package (stop if it needs a package that is not installed)"
+        run dpkg -i "$package"
+    else
+        run "curl -fsSL --max-time 30 https://packages.wazuh.com/key/GPG-KEY-WAZUH | gpg --dearmor > $keyring"
+        run "echo 'deb [signed-by=$keyring] https://packages.wazuh.com/4.x/apt/ stable main' > /etc/apt/sources.list.d/wazuh.list"
+        run apt-get update
+        run apt-get install -y "wazuh-manager=$wazuh_version"
+    fi
     run apt-mark hold wazuh-manager
     run "trim /var/ossec/etc/ossec.conf (backup ossec.conf.withhuman.bak): disable rootcheck, syscheck, sca, vulnerability-detection, indexer, cis-cat, osquery, docker-listener"
     run "require an agent enrollment password: <use_password>yes</use_password> in the <auth> block of /var/ossec/etc/ossec.conf"
@@ -62,11 +87,30 @@ fi
 
 [ "$(id -u)" = 0 ] || die "run as root (sudo ./wazuh.sh)"
 
+# On a closed network nothing can be fetched, so say up front what has to be there.
+if [ -n "$package" ]; then
+    missing=""
+    for tool in jq curl; do
+        command -v "$tool" >/dev/null || missing="${missing:+$missing }$tool"
+    done
+    [ -z "$missing" ] || die "--package installs offline and these are not installed: $missing. Install them first (apt-get install $missing from the distribution's media or a local mirror)"
+fi
+
 # 1-2. install the manager (skipped when it is already there)
 status="$(dpkg-query -W -f='${Status}' wazuh-manager 2>/dev/null || true)"
 # apt-mark hold turns the first word into "hold", so match only the tail
 if [[ "$status" == *' ok installed' ]]; then
     log "wazuh-manager is already installed, skipping the install"
+elif [ -n "$package" ]; then
+    export DEBIAN_FRONTEND=noninteractive
+    # Nothing can be fetched on a closed network, so every dependency must be installed
+    # already: apt's dry run names any that are not, before anything changes.
+    plan="$(apt-get install -s "$package" 2>&1)" \
+        || die "cannot install $package; its dependencies are $(dpkg-deb -f "$package" Depends). apt says: $(tail -n 3 <<<"$plan")"
+    extra="$(awk '$1 == "Inst" && $2 != "wazuh-manager" { printf "%s ", $2 }' <<<"$plan")"
+    [ -z "$extra" ] || die "$package needs packages that are not installed: ${extra% }. Install them first (on a closed network, from the distribution's media or a local mirror)"
+    dpkg -i "$package" >&2 || die "dpkg could not install $package"
+    apt-mark hold wazuh-manager >&2
 else
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq >&2

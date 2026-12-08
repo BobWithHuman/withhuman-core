@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Installs withhuman-server from the unpacked release folder.
-#   sudo ./install.sh [--with-wazuh] [--public-name NAME] [--cert PEM --key PEM]
+#   sudo ./install.sh [--with-wazuh] [--wazuh-package DEB] [--public-name NAME] [--cert PEM --key PEM]
 #                     [--jev-url URL] [--jev-model MODEL] [--jev-key KEY] [--dry-run]
+# --wazuh-package installs the Wazuh manager from that local .deb (closed networks); it
+# implies --with-wazuh.
 # Every path is prefixed with ${INSTALL_ROOT:-} so --dry-run (and the test) can write to a
 # scratch directory instead of the real system.
 set -euo pipefail
@@ -11,6 +13,7 @@ root="${INSTALL_ROOT:-}"
 svc_user=withhuman
 
 with_wazuh=0
+wazuh_package=""
 dry_run=0
 public_name=""
 cert_src=""
@@ -26,6 +29,7 @@ die() { echo "error: $*" >&2; exit 1; }
 while [ $# -gt 0 ]; do
     case "$1" in
         --with-wazuh) with_wazuh=1 ;;
+        --wazuh-package) [ $# -ge 2 ] || die "--wazuh-package needs a value"; wazuh_package="$2"; with_wazuh=1; shift ;;
         --dry-run) dry_run=1 ;;
         --public-name) [ $# -ge 2 ] || die "--public-name needs a value"; public_name="$2"; shift ;;
         --cert) [ $# -ge 2 ] || die "--cert needs a value"; cert_src="$2"; shift ;;
@@ -33,7 +37,7 @@ while [ $# -gt 0 ]; do
         --jev-url) [ $# -ge 2 ] || die "--jev-url needs a value"; jev_url="$2"; jev_url_given=1; shift ;;
         --jev-model) [ $# -ge 2 ] || die "--jev-model needs a value"; jev_model="$2"; shift ;;
         --jev-key) [ $# -ge 2 ] || die "--jev-key needs a value"; jev_key="$2"; shift ;;
-        -h|--help) sed -n '2,6p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,8p' "$0"; exit 0 ;;
         *) die "unknown option: $1" ;;
     esac
     shift
@@ -56,6 +60,10 @@ if [ -n "$cert_src" ] || [ -n "$key_src" ]; then
     [ -n "$cert_src" ] && [ -n "$key_src" ] || die "--cert and --key go together"
     [ -f "$cert_src" ] || die "certificate not found: $cert_src"
     [ -f "$key_src" ] || die "key not found: $key_src"
+fi
+if [ -n "$wazuh_package" ]; then
+    [ -f "$wazuh_package" ] || die "Wazuh package not found: $wazuh_package"
+    wazuh_package="$(cd "$(dirname "$wazuh_package")" && pwd)/$(basename "$wazuh_package")"
 fi
 if [ "$dry_run" = 0 ] && [ -z "$root" ] && [ "$(id -u)" != 0 ]; then
     die "run as root (sudo ./install.sh)"
@@ -204,11 +212,13 @@ if [ "$with_wazuh" = 1 ]; then
         echo "keeping the existing Wazuh settings in $env_file (run wazuh.sh directly to reconfigure)"
     else
         [ -f "$here/wazuh.sh" ] || die "--with-wazuh needs wazuh.sh next to install.sh, and it is missing"
+        wazuh_args=()
+        [ -z "$wazuh_package" ] || wazuh_args=(--package "$wazuh_package")
         if [ "$dry_run" = 1 ]; then
-            echo "[dry-run] bash $here/wazuh.sh   (its WITHHUMAN_WAZUH_* lines go into $env_file); it would run:"
-            bash "$here/wazuh.sh" --dry-run >/dev/null || die "wazuh.sh --dry-run failed"
+            echo "[dry-run] bash $here/wazuh.sh ${wazuh_args[*]}  (its WITHHUMAN_WAZUH_* lines go into $env_file); it would run:"
+            bash "$here/wazuh.sh" "${wazuh_args[@]}" --dry-run >/dev/null || die "wazuh.sh --dry-run failed"
         else
-            wazuh_out="$(bash "$here/wazuh.sh")" || die "wazuh.sh failed (its output is above)"
+            wazuh_out="$(bash "$here/wazuh.sh" "${wazuh_args[@]}")" || die "wazuh.sh failed (its output is above)"
             wazuh_lines="$(printf '%s\n' "$wazuh_out" | grep '^WITHHUMAN_WAZUH_' || true)"
             [ -n "$wazuh_lines" ] || die "wazuh.sh returned no settings"
             while IFS= read -r line; do
