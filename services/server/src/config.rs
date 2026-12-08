@@ -36,7 +36,8 @@ pub struct ServerConfig {
     pub tls: Option<TlsFiles>,
     /// The certificate PostgreSQL serves; none only when it listens on loopback.
     pub pg_tls: Option<TlsFiles>,
-    /// Whether agents must present a key: on unless `WITHHUMAN_REQUIRE_KEY=off`.
+    /// Whether agents must present a key: on by default (`on`/`true`/`1`), off with
+    /// `WITHHUMAN_REQUIRE_KEY` set to `off`, `false`, or `0`.
     pub require_key: bool,
 }
 
@@ -107,6 +108,19 @@ pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<ServerConfig,
             .map_err(|e| format!("invalid WITHHUMAN_PG_PORT {value:?}: {e}"))?,
     };
 
+    let require_key = match get("WITHHUMAN_REQUIRE_KEY") {
+        None => true,
+        Some(value) => match value.trim() {
+            "on" | "true" | "1" => true,
+            "off" | "false" | "0" => false,
+            _ => {
+                return Err(format!(
+                    "invalid WITHHUMAN_REQUIRE_KEY {value:?}: use on/true/1 or off/false/0"
+                ));
+            }
+        },
+    };
+
     Ok(ServerConfig {
         store: StoreSettings {
             home,
@@ -119,7 +133,7 @@ pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<ServerConfig,
         public_addr,
         tls,
         pg_tls,
-        require_key: get("WITHHUMAN_REQUIRE_KEY").is_none_or(|value| value.trim() != "off"),
+        require_key,
     })
 }
 
@@ -280,8 +294,26 @@ mod tests {
     #[test]
     fn keys_are_required_unless_switched_off_by_name() {
         assert!(applied(&[]).2.require_key);
-        assert!(applied(&[("WITHHUMAN_REQUIRE_KEY", "on")]).2.require_key);
-        assert!(!applied(&[("WITHHUMAN_REQUIRE_KEY", "off")]).2.require_key);
+        for on in ["", "on", "true", "1"] {
+            assert!(
+                applied(&[("WITHHUMAN_REQUIRE_KEY", on)]).2.require_key,
+                "{on:?}"
+            );
+        }
+        for off in ["off", "false", "0"] {
+            assert!(
+                !applied(&[("WITHHUMAN_REQUIRE_KEY", off)]).2.require_key,
+                "{off:?}"
+            );
+        }
+        for invalid in ["no", "maybe", "yes"] {
+            let e = from_lookup(env(&[
+                ("WITHHUMAN_PUBLIC_ADDR", "127.0.0.1:8080"),
+                ("WITHHUMAN_REQUIRE_KEY", invalid),
+            ]))
+            .unwrap_err();
+            assert!(e.contains("WITHHUMAN_REQUIRE_KEY"), "{invalid:?}: {e}");
+        }
     }
 
     #[test]

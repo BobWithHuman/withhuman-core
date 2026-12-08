@@ -39,13 +39,14 @@ impl Drop for Server {
         let _ = self.0.kill();
         let _ = self.0.wait();
         // Killed outright (no signals on Windows) the server leaves its PostgreSQL running.
-        if !cfg!(unix)
-            && let Ok(pidfile) = std::fs::read_to_string(self.1.join("pg").join("postmaster.pid"))
-            && let Some(pid) = pidfile.lines().next()
-        {
-            let _ = Command::new("taskkill")
-                .args(["/F", "/T", "/PID", pid])
-                .status();
+        if !cfg!(unix) {
+            if let Ok(pidfile) = std::fs::read_to_string(self.1.join("pg").join("postmaster.pid")) {
+                if let Some(pid) = pidfile.lines().next() {
+                    let _ = Command::new("taskkill")
+                        .args(["/F", "/T", "/PID", pid])
+                        .status();
+                }
+            }
         }
     }
 }
@@ -77,10 +78,10 @@ async fn the_server_starts_and_refuses_a_hook_without_a_key() {
         if let Some(status) = server.0.try_wait().unwrap() {
             panic!("the server exited early: {status}");
         }
-        if let Ok(response) = client.get(format!("{base}/healthz")).send().await
-            && response.status() == 200
-        {
-            break;
+        if let Ok(response) = client.get(format!("{base}/healthz")).send().await {
+            if response.status() == 200 {
+                break;
+            }
         }
         assert!(Instant::now() < deadline, "the server did not come up");
         tokio::time::sleep(Duration::from_millis(500)).await;
