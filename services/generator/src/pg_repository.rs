@@ -68,13 +68,12 @@ $17::bigint, $18::text, $19::text, \
 coalesce($20::text, (SELECT model FROM sessions WHERE session_id = $1::text)))";
 
 // What the session's Hooks report, as of its latest event: an event older than the latest seen
-// fills only what is still unknown. The first client ID stays (RAN). A SessionEnd marks the
-// session ended; a later SessionStart (a resume) opens it again.
+// fills only what is still unknown. The first client ID and user stay (RAN). A SessionEnd marks
+// the session ended; a later SessionStart (a resume) opens it again.
 const UPDATE_SESSION: &str = "\
 UPDATE sessions SET \
   client_id = coalesce(client_id, $2::text), \
-  user_email = CASE WHEN $6::bigint >= coalesce(last_seen_at, 0) \
-    THEN coalesce($3::text, user_email) ELSE coalesce(user_email, $3::text) END, \
+  user_email = coalesce(user_email, $3::text), \
   permission_mode = CASE WHEN $6::bigint >= coalesce(last_seen_at, 0) \
     THEN coalesce($4::text, permission_mode) ELSE coalesce(permission_mode, $4::text) END, \
   model = CASE WHEN $6::bigint >= coalesce(last_seen_at, 0) \

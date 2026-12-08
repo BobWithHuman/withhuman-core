@@ -1,5 +1,5 @@
-//! A user's own records: only the sessions of the user's clients are read, and anyone else's are
-//! not found. Runs against `POSTGRES_INTEGRATION_URL`, like `postgres_integration.rs`.
+//! A user's own records: only the user's own sessions are read, and anyone else's are not found.
+//! Runs against `POSTGRES_INTEGRATION_URL`, like `postgres_integration.rs`.
 
 use std::{
     process,
@@ -84,23 +84,26 @@ impl World {
             )
             .await;
         assert_eq!(status, 200, "{body}");
-        for (session, client) in self.sessions.iter().zip([
-            Some(&self.clients[0]),
-            Some(&self.clients[1]),
-            Some(&self.clients[2]),
-            None,
+        for (session, (client, user)) in self.sessions.iter().zip([
+            (Some(&self.clients[0]), Some(self.alice.as_str())),
+            (Some(&self.clients[1]), Some(self.bob.as_str())),
+            (Some(&self.clients[2]), Some(self.alice.as_str())),
+            (None, Some(self.alice.as_str())),
         ]) {
-            self.run_session(session, client).await;
+            self.run_session(session, client, user).await;
         }
     }
 
     /// A session of a prompt and one Call, as the Collector's normalized events carry them.
-    async fn run_session(&self, session: &str, client: Option<&String>) {
+    async fn run_session(&self, session: &str, client: Option<&String>, user: Option<&str>) {
         let event = |order: u64, meta: Value, payload: Value| {
             let mut event = json!({"session_id": session, "order": order,
                                    "observed_at": 1_000 * order, "meta": meta, "payload": payload});
             if let Some(client) = client {
                 event["client_id"] = json!(client);
+            }
+            if let Some(user) = user {
+                event["user"] = json!(user);
             }
             event
         };
@@ -195,14 +198,178 @@ async fn a_session_without_a_client_is_nobodys() {
     let Some(w) = World::start().await else {
         return;
     };
+    // `sn` carries alice's user_email, yet has client_id IS NULL: it must still belong to nobody.
+    let sn = &w.sessions[3];
     for user in [&w.alice, &w.bob] {
         let rows = w.repo.my_sessions(user, None).await.unwrap();
-        assert!(!texts(&rows, "id").contains(&w.sessions[3]));
+        assert!(!texts(&rows, "id").contains(sn));
+        let facts = w.repo.my_call_facts(user, None).await.unwrap();
+        assert!(!texts(&facts, "session").contains(sn));
         assert!(matches!(
-            w.repo.my_graph(user, &w.sessions[3]).await,
+            w.repo.my_graph(user, sn).await,
             Err(RepositoryError::NotFound)
         ));
+        assert!(matches!(
+            w.repo.my_node(user, sn, 1).await,
+            Err(RepositoryError::NotFound)
+        ));
+        let calls = w
+            .repo
+            .my_calls(user, std::slice::from_ref(sn))
+            .await
+            .unwrap();
+        assert!(calls.as_object().unwrap().is_empty());
     }
+}
+
+#[tokio::test]
+async fn sending_an_event_with_another_users_client_id_does_not_claim_earlier_sessions() {
+    let Some(w) = World::start().await else {
+        return;
+    };
+    let sa = &w.sessions[0];
+    let bob_on_alice_client = format!("sb-on-a-{}", w.sessions[0]);
+    // Bob sends a new session carrying alice's client_id, which updates clients.user_email to bob.
+    w.run_session(
+        &bob_on_alice_client,
+        Some(&w.clients[0]),
+        Some(w.bob.as_str()),
+    )
+    .await;
+    // clients.user_email moved to bob, so bob's client scope now includes clients[0].
+    assert!(w.repo.scope(&w.bob).await.unwrap().contains(&w.clients[0]));
+
+    // Alice still sees her own earlier session `sa` and does not see Bob's new session.
+    let alice_sessions = w.repo.my_sessions(&w.alice, None).await.unwrap();
+    assert_eq!(texts(&alice_sessions, "id"), std::slice::from_ref(sa));
+    let alice_facts = w.repo.my_call_facts(&w.alice, None).await.unwrap();
+    assert_eq!(texts(&alice_facts, "session"), std::slice::from_ref(sa));
+    assert!(w.repo.my_graph(&w.alice, sa).await.is_ok());
+    assert!(w.repo.my_node(&w.alice, sa, 1).await.is_ok());
+    assert!(matches!(
+        w.repo.my_graph(&w.alice, &bob_on_alice_client).await,
+        Err(RepositoryError::NotFound)
+    ));
+    let alice_calls = w
+        .repo
+        .my_calls(&w.alice, &[sa.clone(), bob_on_alice_client.clone()])
+        .await
+        .unwrap();
+    assert_eq!(
+        alice_calls.as_object().unwrap().keys().collect::<Vec<_>>(),
+        [sa]
+    );
+
+    // Bob sees his own new session (plus sb and sc) and cannot access Alice's `sa` anywhere.
+    let bob_sessions = w.repo.my_sessions(&w.bob, None).await.unwrap();
+    let mut expected_bob = vec![
+        w.sessions[1].clone(),
+        w.sessions[2].clone(),
+        bob_on_alice_client.clone(),
+    ];
+    expected_bob.sort();
+    assert_eq!(texts(&bob_sessions, "id"), expected_bob);
+    let bob_facts = w.repo.my_call_facts(&w.bob, None).await.unwrap();
+    assert!(!texts(&bob_facts, "session").contains(sa));
+    assert!(texts(&bob_facts, "session").contains(&bob_on_alice_client));
+    assert!(matches!(
+        w.repo.my_graph(&w.bob, sa).await,
+        Err(RepositoryError::NotFound)
+    ));
+    assert!(matches!(
+        w.repo.my_node(&w.bob, sa, 1).await,
+        Err(RepositoryError::NotFound)
+    ));
+    let bob_calls = w
+        .repo
+        .my_calls(&w.bob, &[sa.clone(), bob_on_alice_client.clone()])
+        .await
+        .unwrap();
+    assert_eq!(
+        bob_calls.as_object().unwrap().keys().collect::<Vec<_>>(),
+        [&bob_on_alice_client]
+    );
+
+    // Even sending a newer event on Alice's existing session_id with Bob's key must not steal it.
+    let (status, answer) = w
+        .send(
+            "POST",
+            "/v1/events/UserPromptSubmit",
+            Some(json!({
+                "session_id": sa,
+                "order": 4,
+                "observed_at": 9_000,
+                "client_id": w.clients[0],
+                "user": w.bob,
+                "meta": {},
+                "payload": {"prompt": "hijack", "kind": "user", "user_docs": []}
+            })),
+        )
+        .await;
+    assert_eq!(status, 200, "{answer}");
+    assert!(w.repo.my_graph(&w.alice, sa).await.is_ok());
+    assert!(matches!(
+        w.repo.my_graph(&w.bob, sa).await,
+        Err(RepositoryError::NotFound)
+    ));
+}
+
+#[tokio::test]
+async fn keyless_session_is_hidden_unless_client_has_an_owner() {
+    let Some(w) = World::start().await else {
+        return;
+    };
+    let unowned_keyless = format!("sk-unowned-{}", w.sessions[0]);
+    let owned_keyless = format!("sk-owned-{}", w.sessions[0]);
+    // clients[0] has owner_email IS NULL (only user_email = alice).
+    w.run_session(&unowned_keyless, Some(&w.clients[0]), None)
+        .await;
+    // clients[2] has owner_email = bob set by the security team.
+    w.run_session(&owned_keyless, Some(&w.clients[2]), None)
+        .await;
+
+    // Keyless session on an unowned client is visible to nobody.
+    for user in [&w.alice, &w.bob] {
+        let rows = w.repo.my_sessions(user, None).await.unwrap();
+        assert!(!texts(&rows, "id").contains(&unowned_keyless));
+        let facts = w.repo.my_call_facts(user, None).await.unwrap();
+        assert!(!texts(&facts, "session").contains(&unowned_keyless));
+        assert!(matches!(
+            w.repo.my_graph(user, &unowned_keyless).await,
+            Err(RepositoryError::NotFound)
+        ));
+        assert!(matches!(
+            w.repo.my_node(user, &unowned_keyless, 1).await,
+            Err(RepositoryError::NotFound)
+        ));
+        let calls = w
+            .repo
+            .my_calls(user, std::slice::from_ref(&unowned_keyless))
+            .await
+            .unwrap();
+        assert!(calls.as_object().unwrap().is_empty());
+    }
+
+    // Keyless session on a client with owner_email = bob is visible to bob, not alice.
+    let bob_sessions = w.repo.my_sessions(&w.bob, None).await.unwrap();
+    assert!(texts(&bob_sessions, "id").contains(&owned_keyless));
+    let bob_facts = w.repo.my_call_facts(&w.bob, None).await.unwrap();
+    assert!(texts(&bob_facts, "session").contains(&owned_keyless));
+    assert!(w.repo.my_graph(&w.bob, &owned_keyless).await.is_ok());
+    assert!(w.repo.my_node(&w.bob, &owned_keyless, 1).await.is_ok());
+    let bob_calls = w
+        .repo
+        .my_calls(&w.bob, std::slice::from_ref(&owned_keyless))
+        .await
+        .unwrap();
+    assert_eq!(bob_calls[&owned_keyless].as_array().unwrap().len(), 1);
+
+    let alice_sessions = w.repo.my_sessions(&w.alice, None).await.unwrap();
+    assert!(!texts(&alice_sessions, "id").contains(&owned_keyless));
+    assert!(matches!(
+        w.repo.my_graph(&w.alice, &owned_keyless).await,
+        Err(RepositoryError::NotFound)
+    ));
 }
 
 #[tokio::test]

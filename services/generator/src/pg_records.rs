@@ -3,12 +3,14 @@
 //! The queries and the assembly of their rows into JSON are ported from the viewer's `src/pg.rs`
 //! and `src/graph.rs` (BobWithHuman/withhuman-viewer, MIT, commit 1000a47), so the answers have
 //! the same keys and nesting as the viewer's `Store` methods. What differs is the scope: every
-//! read is limited to the sessions of the user's clients, and a session outside it is not found,
-//! so a user cannot learn that someone else's session exists.
+//! read is limited to the user's own sessions, and a session outside it is not found, so a user
+//! cannot learn that someone else's session exists.
 //!
-//! A user's clients are those whose owner the security team named is the user, else whose latest
-//! key's user is. A session belongs to the user when its `client_id` is one of them; a session
-//! recorded without a client ID belongs to nobody.
+//! Ownership is decided per session: if the security team named an owner for the session's client
+//! (`clients.owner_email`), that owner owns the session; otherwise the user whose key recorded
+//! the session (`sessions.user_email`) does. A session recorded without a `client_id` belongs to
+//! nobody. Scoping per session ensures that sending an event with another user's `client_id`
+//! cannot retroactively claim that device's earlier sessions.
 
 use std::sync::LazyLock;
 
@@ -78,12 +80,15 @@ SELECT s.session_id AS id, s.version, s.created_at,
        (SELECT e.event_json::jsonb #>> '{{meta,model}}' FROM event_commits e
         WHERE e.session_id = s.session_id AND e.event_json LIKE '%"model":"%'
         ORDER BY e."order" DESC LIMIT 1) AS model
-FROM (SELECT * FROM sessions WHERE created_at IS NOT NULL
-      AND client_id = ANY($3)
-      -- Only those begun or with a Call seen since $2, when it is given.
-      AND ($2::bigint IS NULL OR created_at >= $2 OR session_id IN (
-        SELECT session_id FROM nodes WHERE kind = 'Call' AND observed_at >= $2))
-      ORDER BY created_at DESC LIMIT 5000) s
+FROM (SELECT s.* FROM sessions s
+      LEFT JOIN clients cl ON cl.client_id = s.client_id
+      WHERE s.created_at IS NOT NULL
+        AND s.client_id IS NOT NULL
+        AND coalesce(nullif(cl.owner_email, ''), s.user_email) = $3
+        -- Only those begun or with a Call seen since $2, when it is given.
+        AND ($2::bigint IS NULL OR s.created_at >= $2 OR s.session_id IN (
+          SELECT session_id FROM nodes WHERE kind = 'Call' AND observed_at >= $2))
+      ORDER BY s.created_at DESC LIMIT 5000) s
 CROSS JOIN LATERAL (
   SELECT count(*) AS nodes,
          count(*) FILTER (WHERE kind = 'Call') AS calls,
@@ -145,7 +150,11 @@ CROSS JOIN LATERAL (
   FROM (SELECT coalesce(c.trace_json ~ $1, false) AS irreversible) i
 ) f
 WHERE c.kind = 'Call' AND ($2::bigint IS NULL OR coalesce(c.decided_at, c.observed_at) >= $2)
-  AND c.session_id IN (SELECT session_id FROM sessions WHERE client_id = ANY($3))
+  AND c.session_id IN (
+    SELECT s.session_id FROM sessions s
+    LEFT JOIN clients cl ON cl.client_id = s.client_id
+    WHERE s.client_id IS NOT NULL
+      AND coalesce(nullif(cl.owner_email, ''), s.user_email) = $3)
 ORDER BY at DESC NULLS LAST LIMIT 50000
 "#,
         prompt = field("r.payload_json", "prompt"),
@@ -203,12 +212,16 @@ static CALLS: LazyLock<String> = LazyLock::new(|| {
 
 /// The clients a user has: the owner the security team named, else the user of the key the
 /// device last presented.
-const SCOPE: &str = "SELECT client_id FROM clients WHERE coalesce(owner_email, user_email) = $1 \
+const SCOPE: &str = "SELECT client_id FROM clients \
+                     WHERE coalesce(nullif(owner_email, ''), user_email) = $1 \
                      ORDER BY client_id";
 
-/// Of the given sessions, those that belong to one of the clients.
-const OWNED: &str =
-    "SELECT session_id FROM sessions WHERE session_id = ANY($1) AND client_id = ANY($2)";
+/// Of the given sessions, those that belong to the user: the device owner the security team named,
+/// else the user whose key recorded the session. Sessions without a client ID belong to nobody.
+const OWNED: &str = "SELECT s.session_id FROM sessions s \
+                     LEFT JOIN clients cl ON cl.client_id = s.client_id \
+                     WHERE s.session_id = ANY($1) AND s.client_id IS NOT NULL \
+                       AND coalesce(nullif(cl.owner_email, ''), s.user_email) = $2";
 
 /// The rows of `sql` on a connection, each a JSON object of its columns.
 async fn rows_on(
@@ -266,13 +279,9 @@ impl PgGraphRepository {
         user: &str,
         sessions: &[String],
     ) -> Result<Vec<String>, RepositoryError> {
-        let scope = self.client_scope(user).await?;
         let client = self.client().await?;
         let rows = client
-            .query_typed(
-                OWNED,
-                &[(&sessions, Type::TEXT_ARRAY), (&scope, Type::TEXT_ARRAY)],
-            )
+            .query_typed(OWNED, &[(&sessions, Type::TEXT_ARRAY), (&user, Type::TEXT)])
             .await
             .map_err(|error| RepositoryError::from(PgError::from(error)))?;
         Ok(rows.iter().map(|row| row.get(0)).collect())
@@ -297,7 +306,6 @@ impl PgGraphRepository {
         user: &str,
         since: Option<i64>,
     ) -> Result<Value, RepositoryError> {
-        let scope = self.client_scope(user).await?;
         let client = self.client().await?;
         let mut rows = rows_on(
             &client,
@@ -305,7 +313,7 @@ impl PgGraphRepository {
             &[
                 (&IRREVERSIBLE, Type::TEXT),
                 (&since, Type::INT8),
-                (&scope, Type::TEXT_ARRAY),
+                (&user, Type::TEXT),
             ],
         )
         .await?;
@@ -322,7 +330,6 @@ impl PgGraphRepository {
         user: &str,
         since: Option<i64>,
     ) -> Result<Value, RepositoryError> {
-        let scope = self.client_scope(user).await?;
         let client = self.client().await?;
         let mut rows = rows_on(
             &client,
@@ -330,7 +337,7 @@ impl PgGraphRepository {
             &[
                 (&IRREVERSIBLE, Type::TEXT),
                 (&since, Type::INT8),
-                (&scope, Type::TEXT_ARRAY),
+                (&user, Type::TEXT),
             ],
         )
         .await?;
