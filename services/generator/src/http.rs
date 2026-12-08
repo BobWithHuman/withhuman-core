@@ -2,12 +2,12 @@ use std::{sync::Arc, time::Instant};
 
 use axum::{
     Json, Router,
-    extract::{FromRequest, Path, Request, State},
+    extract::{FromRequest, Path, Query, Request, State},
     http::StatusCode,
     response::{Html, IntoResponse, Response},
     routing::{delete, get, patch, post},
 };
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use utoipa::{OpenApi, ToSchema};
 use withhuman_contracts::events::{
     ConfigChangeEventRequest, IntentEventRequest, MessageDisplayEventRequest,
@@ -135,6 +135,18 @@ pub fn app(service: GeneratorService) -> Router {
         .route("/v1/keys/{key_id}/revoke", post(revoke_key))
         .route("/v1/users/{email}/keys", post(issue_key).get(user_keys))
         .route("/v1/users/{email}/revoke", post(revoke_user))
+        .route("/v1/records/scope", get(records_scope))
+        .route("/v1/records/sessions", get(records_sessions))
+        .route("/v1/records/call-facts", get(records_call_facts))
+        .route(
+            "/v1/records/sessions/{session_id}/graph",
+            get(records_graph),
+        )
+        .route(
+            "/v1/records/sessions/{session_id}/nodes/{seq}",
+            get(records_node),
+        )
+        .route("/v1/records/calls", post(records_calls))
         .route("/api-docs/openapi.json", get(openapi_document))
         .route("/swagger-ui", get(swagger_ui))
         .route("/swagger-ui/", get(swagger_ui))
@@ -180,7 +192,13 @@ pub fn app(service: GeneratorService) -> Router {
         mark_session,
         mark_sessions,
         distrust_source,
-        evidence
+        evidence,
+        records_scope,
+        records_sessions,
+        records_call_facts,
+        records_graph,
+        records_node,
+        records_calls
     ),
     tags((name = "Generator", description = "Normalized event persistence and graph enrichment API"))
 )]
@@ -816,6 +834,171 @@ async fn evidence(
     Path((session_id, seq)): Path<(String, u64)>,
 ) -> Response {
     reply(service.repository.evidence(&session_id, seq).await)
+}
+
+/// Whose records a `/v1/records` call reads: the user the Collector verified the key of.
+#[derive(Deserialize)]
+struct RecordsQuery {
+    user: String,
+    since: Option<i64>,
+}
+
+#[derive(Deserialize, ToSchema)]
+struct RecordsCallsRequest {
+    user: String,
+    sessions: Vec<String>,
+}
+
+/// An empty user would match the clients that have none, so it is refused.
+fn refuse_blank(user: &str) -> Option<Response> {
+    user.trim().is_empty().then(|| {
+        repository_error_response(RepositoryError::InvalidEvent(
+            "user must not be empty".into(),
+        ))
+    })
+}
+
+#[utoipa::path(
+    get,
+    path = "/v1/records/scope",
+    tag = "Generator",
+    params(("user" = String, Query, description = "The user's email")),
+    responses((status = 200, description = "The IDs of the user's clients: {\"clients\": [...]}"), (status = 400, body = ErrorResponse))
+)]
+async fn records_scope(
+    State(service): State<GeneratorService>,
+    Query(query): Query<RecordsQuery>,
+) -> Response {
+    if let Some(response) = refuse_blank(&query.user) {
+        return response;
+    }
+    reply(
+        service
+            .repository
+            .scope(&query.user)
+            .await
+            .map(|clients| serde_json::json!({ "clients": clients })),
+    )
+}
+
+#[utoipa::path(
+    get,
+    path = "/v1/records/sessions",
+    tag = "Generator",
+    params(
+        ("user" = String, Query, description = "The user's email"),
+        ("since" = Option<i64>, Query, description = "Epoch milliseconds")
+    ),
+    responses((status = 200, description = "The user's sessions, as the viewer lists them"), (status = 400, body = ErrorResponse))
+)]
+async fn records_sessions(
+    State(service): State<GeneratorService>,
+    Query(query): Query<RecordsQuery>,
+) -> Response {
+    if let Some(response) = refuse_blank(&query.user) {
+        return response;
+    }
+    reply(
+        service
+            .repository
+            .my_sessions(&query.user, query.since)
+            .await,
+    )
+}
+
+#[utoipa::path(
+    get,
+    path = "/v1/records/call-facts",
+    tag = "Generator",
+    params(
+        ("user" = String, Query, description = "The user's email"),
+        ("since" = Option<i64>, Query, description = "Epoch milliseconds")
+    ),
+    responses((status = 200, description = "The facts of the user's Calls"), (status = 400, body = ErrorResponse))
+)]
+async fn records_call_facts(
+    State(service): State<GeneratorService>,
+    Query(query): Query<RecordsQuery>,
+) -> Response {
+    if let Some(response) = refuse_blank(&query.user) {
+        return response;
+    }
+    reply(
+        service
+            .repository
+            .my_call_facts(&query.user, query.since)
+            .await,
+    )
+}
+
+#[utoipa::path(
+    get,
+    path = "/v1/records/sessions/{session_id}/graph",
+    tag = "Generator",
+    params(
+        ("session_id" = String, Path, description = "A session of the user's"),
+        ("user" = String, Query, description = "The user's email")
+    ),
+    responses((status = 200, description = "The session's graph, as the viewer draws it"), (status = 400, body = ErrorResponse), (status = 404, body = ErrorResponse))
+)]
+async fn records_graph(
+    State(service): State<GeneratorService>,
+    Path(session_id): Path<String>,
+    Query(query): Query<RecordsQuery>,
+) -> Response {
+    if let Some(response) = refuse_blank(&query.user) {
+        return response;
+    }
+    reply(service.repository.my_graph(&query.user, &session_id).await)
+}
+
+#[utoipa::path(
+    get,
+    path = "/v1/records/sessions/{session_id}/nodes/{seq}",
+    tag = "Generator",
+    params(
+        ("session_id" = String, Path, description = "A session of the user's"),
+        ("seq" = i64, Path, description = "The node's sequence number"),
+        ("user" = String, Query, description = "The user's email")
+    ),
+    responses((status = 200, description = "One node, with its paragraphs and tokens"), (status = 400, body = ErrorResponse), (status = 404, body = ErrorResponse))
+)]
+async fn records_node(
+    State(service): State<GeneratorService>,
+    Path((session_id, seq)): Path<(String, i64)>,
+    Query(query): Query<RecordsQuery>,
+) -> Response {
+    if let Some(response) = refuse_blank(&query.user) {
+        return response;
+    }
+    reply(
+        service
+            .repository
+            .my_node(&query.user, &session_id, seq)
+            .await,
+    )
+}
+
+#[utoipa::path(
+    post,
+    path = "/v1/records/calls",
+    tag = "Generator",
+    request_body = RecordsCallsRequest,
+    responses((status = 200, description = "The Calls of each of the user's sessions among those asked for"), (status = 400, body = ErrorResponse))
+)]
+async fn records_calls(
+    State(service): State<GeneratorService>,
+    StrictJson(request): StrictJson<RecordsCallsRequest>,
+) -> Response {
+    if let Some(response) = refuse_blank(&request.user) {
+        return response;
+    }
+    reply(
+        service
+            .repository
+            .my_calls(&request.user, &request.sessions)
+            .await,
+    )
 }
 
 fn reply<T: Serialize>(result: Result<T, RepositoryError>) -> Response {

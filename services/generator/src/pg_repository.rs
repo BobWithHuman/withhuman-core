@@ -919,6 +919,34 @@ impl GraphRepository for PgGraphRepository {
         self.call_evidence(session_id, seq).await
     }
 
+    async fn scope(&self, user: &str) -> Result<Vec<String>, RepositoryError> {
+        self.client_scope(user).await
+    }
+
+    async fn my_sessions(&self, user: &str, since: Option<i64>) -> Result<Value, RepositoryError> {
+        self.records_sessions(user, since).await
+    }
+
+    async fn my_call_facts(
+        &self,
+        user: &str,
+        since: Option<i64>,
+    ) -> Result<Value, RepositoryError> {
+        self.records_call_facts(user, since).await
+    }
+
+    async fn my_graph(&self, user: &str, session: &str) -> Result<Value, RepositoryError> {
+        self.records_graph(user, session).await
+    }
+
+    async fn my_node(&self, user: &str, session: &str, seq: i64) -> Result<Value, RepositoryError> {
+        self.records_node(user, session, seq).await
+    }
+
+    async fn my_calls(&self, user: &str, sessions: &[String]) -> Result<Value, RepositoryError> {
+        self.records_calls(user, sessions).await
+    }
+
     async fn verify_key(
         &self,
         request: VerifyKeyRequest,

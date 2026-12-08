@@ -202,6 +202,59 @@ pub trait GraphRepository: Send + Sync + 'static {
     async fn evidence(&self, _session_id: &str, _seq: u64) -> Result<Evidence, RepositoryError> {
         Err(RepositoryError::NotFound)
     }
+
+    /// The IDs of the clients whose records `user` (an email) may read: those whose owner the
+    /// security team named is the user, else whose latest key's user is.
+    async fn scope(&self, _user: &str) -> Result<Vec<String>, RepositoryError> {
+        Err(RepositoryError::NotFound)
+    }
+
+    /// The user's sessions as the viewer lists them; only those begun or with a Call seen since
+    /// `since` (epoch milliseconds), when it is given.
+    async fn my_sessions(
+        &self,
+        _user: &str,
+        _since: Option<i64>,
+    ) -> Result<serde_json::Value, RepositoryError> {
+        Err(RepositoryError::NotFound)
+    }
+
+    /// The facts of the user's Calls, as the viewer's charts count them.
+    async fn my_call_facts(
+        &self,
+        _user: &str,
+        _since: Option<i64>,
+    ) -> Result<serde_json::Value, RepositoryError> {
+        Err(RepositoryError::NotFound)
+    }
+
+    /// The graph of one of the user's sessions; `NotFound` for any other, whether or not it exists.
+    async fn my_graph(
+        &self,
+        _user: &str,
+        _session: &str,
+    ) -> Result<serde_json::Value, RepositoryError> {
+        Err(RepositoryError::NotFound)
+    }
+
+    /// One node of one of the user's sessions; `NotFound` for a session that is not the user's.
+    async fn my_node(
+        &self,
+        _user: &str,
+        _session: &str,
+        _seq: i64,
+    ) -> Result<serde_json::Value, RepositoryError> {
+        Err(RepositoryError::NotFound)
+    }
+
+    /// The Calls of each given session that is the user's; the others are left out.
+    async fn my_calls(
+        &self,
+        _user: &str,
+        _sessions: &[String],
+    ) -> Result<serde_json::Value, RepositoryError> {
+        Err(RepositoryError::NotFound)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
