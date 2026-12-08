@@ -64,8 +64,15 @@ Paste your TypeSafe API key under **Jev API**. The model is `jev-1.14.0`.
 
 ### Local Jev
 
-Run a Jev-compatible server on your own machine, so no call leaves it. We use
-[Ollaya](https://github.com/ollaya-dev/ollaya) with `winnow:e4b`.
+Run a Jev-compatible server on your own machine, so no call leaves it, with
+[Ollaya](https://github.com/ollaya-dev/ollaya).
+
+Pick a model that scores at least **0.70** on the typed-decisions benchmark in
+[Ollaya's library](https://ollaya.dev/library), where Jev scores 0.738. Below that a model cannot
+tell whether a call breaks a condition you set, and it denies ordinary calls: `laya` (0.357) did in
+our tests.
+
+We tested with `winnow:e4b` (0.724). The steps below use it.
 
 1. Install Ollaya.
 
@@ -73,31 +80,27 @@ Run a Jev-compatible server on your own machine, so no call leaves it. We use
    curl -fsSL https://ollaya.dev/install.sh | sh
    ```
 
-2. Pull the model (8 GB).
+2. Pull the model (`winnow:e4b`: 8 GB).
 
    ```sh
    ollaya pull winnow:e4b
    ```
 
-3. Start the server and keep the model loaded. Loading it takes 4–25 s, longer than the engine
-   waits for an answer (10 s).
+3. Start the server and keep the model loaded. Loading `winnow:e4b` takes 4–25 s, longer than the
+   engine waits for an answer (10 s).
 
    ```sh
    OLLAYA_KEEP_ALIVE=-1 ollaya serve
    ```
 
-4. In **Settings → Local Jev**, enter `http://127.0.0.1:11435` and pick `winnow:e4b`.
+4. In **Settings → Local Jev**, enter `http://127.0.0.1:11435` and pick the model.
 
-| | `winnow:e4b`, measured on an Apple M5 with 24 GB |
+| | `winnow:e4b`, our test on an Apple M5 with 24 GB |
 |---|---|
 | Memory while loaded | 6–8 GB |
 | Disk | 8 GB |
 | One question | 0.5 s |
 | One call (five questions) | 1.3–1.7 s |
-
-Use a model of a few billion parameters. Small classifiers such as `laya` (322M–421M parameters,
-512–1,024 tokens of context) cannot tell whether a call breaks a condition you set, and they deny
-ordinary calls.
 
 An address other than this machine must use `https`.
 
