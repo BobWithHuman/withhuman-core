@@ -78,10 +78,10 @@ is_ip() {
 
 validate_jev_url() {
     local url="${1,,}"
-    if [[ "$url" =~ ^https://[^[:space:]/][^[:space:]]*$ ]]; then
+    if [[ "$url" =~ ^https://[^[:space:]/?#:@][^[:space:]]*$ ]]; then
         return 0
     fi
-    if [[ "$url" =~ ^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/[^[:space:]]*)?$ ]]; then
+    if [[ "$url" =~ ^http://(127(\.(25[0-5]|2[0-4][0-9]|[01]?[0-9]{1,2})){3}|localhost|\[::1\])(:[0-9]+)?(/[^[:space:]]*)?$ ]]; then
         return 0
     fi
     die "JEV_URL must use https in production, or http to this machine (loopback)"
@@ -148,13 +148,13 @@ else
         umask 077
         ca_tmp="$(mktemp -d)"
         trap 'rm -rf "$ca_tmp"' EXIT
-        openssl req -x509 -newkey rsa:3072 -nodes -days 825 \
-            -keyout "$ca_tmp/ca.key" -out "$tls_dir/ca.pem" \
+        openssl req -x509 -newkey rsa:3072 -nodes -days 830 \
+            -keyout "$ca_tmp/ca.key" -out "$ca_tmp/ca.pem" \
             -subj "/CN=WithHuman Server CA" \
             -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
             -addext "keyUsage=critical,keyCertSign,cRLSign" >/dev/null 2>&1
         openssl req -new -newkey rsa:3072 -nodes \
-            -keyout "$tls_dir/server.key" -out "$ca_tmp/server.csr" \
+            -keyout "$ca_tmp/server.key" -out "$ca_tmp/server.csr" \
             -subj "/CN=$public_name" >/dev/null 2>&1
         cat >"$ca_tmp/leaf.ext" <<EOF
 basicConstraints=critical,CA:FALSE
@@ -164,13 +164,14 @@ subjectAltName=$san
 EOF
         openssl x509 -req -days 825 \
             -in "$ca_tmp/server.csr" \
-            -CA "$tls_dir/ca.pem" -CAkey "$ca_tmp/ca.key" \
+            -CA "$ca_tmp/ca.pem" -CAkey "$ca_tmp/ca.key" \
             -CAcreateserial -CAserial "$ca_tmp/ca.srl" \
             -extfile "$ca_tmp/leaf.ext" \
-            -out "$tls_dir/server.crt" >/dev/null 2>&1
+            -out "$ca_tmp/server.crt" >/dev/null 2>&1
+        install -m 600 "$ca_tmp/server.key" "$tls_dir/server.key"
+        install -m 644 "$ca_tmp/server.crt" "$tls_dir/server.crt"
+        install -m 644 "$ca_tmp/ca.pem" "$tls_dir/ca.pem"
     )
-    chmod 600 "$tls_dir/server.key"
-    chmod 644 "$tls_dir/server.crt" "$tls_dir/ca.pem"
     self_signed=1
 fi
 give_to_service "$svc_user:$svc_user" "$tls_dir/server.key"

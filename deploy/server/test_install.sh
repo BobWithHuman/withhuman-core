@@ -199,7 +199,15 @@ grep -qx "JEV_API_KEY=local" "$env9" || fail "custom Jev without model: JEV_API_
 rm -rf "$root9"
 
 # invalid JEV_URL values fail early before touching any directories or running Wazuh
-for bad_url in "apikey_12345" "http://10.0.0.5:11435" "http://localhost.evil.com" "http://127.0.0.1@evil.com:8080"; do
+for bad_url in \
+    "apikey_12345" \
+    "http://10.0.0.5:11435" \
+    "http://127.999.0.1" \
+    "http://localhost.evil.com" \
+    "http://localhost@evil.com" \
+    "http://127.0.0.1@evil.com:8080" \
+    "https://" \
+    "https://:8443"; do
     bad_root="$(mktemp -d)"
     if env -u JEV_URL -u JEV_MODEL -u JEV_API_KEY INSTALL_ROOT="$bad_root" \
         bash "$install_sh" --dry-run --public-name test.local --jev-url "$bad_url" \
@@ -213,8 +221,8 @@ for bad_url in "apikey_12345" "http://10.0.0.5:11435" "http://localhost.evil.com
     rm -rf "$bad_root"
 done
 
-# valid loopback variants (case-insensitive localhost and IPv6 [::1]) are accepted
-for good_url in "http://LOCALHOST:11435" "http://[::1]:11435/v1"; do
+# valid loopback variants (127.0.0.0/8, case-insensitive localhost, IPv6 [::1]) are accepted
+for good_url in "http://127.1.2.3:9000/" "http://LOCALHOST:11435" "http://[::1]:11435/v1"; do
     good_root="$(mktemp -d)"
     env -u JEV_URL -u JEV_MODEL -u JEV_API_KEY INSTALL_ROOT="$good_root" \
         bash "$install_sh" --dry-run --public-name test.local --jev-url "$good_url" \
