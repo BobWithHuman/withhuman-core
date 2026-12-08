@@ -74,6 +74,10 @@ database password). Hand them over as printed.
   must trust that CA. Passing a trusted certificate with `--cert` and `--key` avoids extra client
   CA setup; where hooks do not yet offer a custom CA flag, use a trusted certificate or install
   `ca.pem` into the OS trust store.
+- **Jev server:** By default `install.sh` configures TypeSafe Jev (pass `--jev-key KEY` or enter it
+  at the prompt). To use any Jev-compatible server instead — local loopback
+  (`http://127.0.0.1:<port>`) or remote (`https://...`) — pass `--jev-url URL --jev-model MODEL`
+  (and `--jev-key KEY` if that server requires authentication); see [Judging](#judging).
 - **Upgrades:** Unpack the new release archive and re-run `sudo ./install.sh`. It replaces the
   binary and restarts `withhuman-server` while keeping the existing `server.env`, certificates, and
   Wazuh configuration.

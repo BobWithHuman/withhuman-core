@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Installs withhuman-server from the unpacked release folder.
 #   sudo ./install.sh [--with-wazuh] [--public-name NAME] [--cert PEM --key PEM]
-#                     [--jev-url URL] [--jev-key KEY] [--dry-run]
+#                     [--jev-url URL] [--jev-model MODEL] [--jev-key KEY] [--dry-run]
 # Every path is prefixed with ${INSTALL_ROOT:-} so --dry-run (and the test) can write to a
 # scratch directory instead of the real system.
 set -euo pipefail
@@ -16,6 +16,7 @@ public_name=""
 cert_src=""
 key_src=""
 jev_url="${JEV_URL-}"
+jev_model="${JEV_MODEL-}"
 jev_key="${JEV_API_KEY-}"
 jev_url_given=0
 [ -n "${JEV_URL+x}" ] && jev_url_given=1
@@ -30,6 +31,7 @@ while [ $# -gt 0 ]; do
         --cert) [ $# -ge 2 ] || die "--cert needs a value"; cert_src="$2"; shift ;;
         --key) [ $# -ge 2 ] || die "--key needs a value"; key_src="$2"; shift ;;
         --jev-url) [ $# -ge 2 ] || die "--jev-url needs a value"; jev_url="$2"; jev_url_given=1; shift ;;
+        --jev-model) [ $# -ge 2 ] || die "--jev-model needs a value"; jev_model="$2"; shift ;;
         --jev-key) [ $# -ge 2 ] || die "--jev-key needs a value"; jev_key="$2"; shift ;;
         -h|--help) sed -n '2,6p' "$0"; exit 0 ;;
         *) die "unknown option: $1" ;;
@@ -58,7 +60,7 @@ fi
 if [ "$dry_run" = 0 ] && [ -z "$root" ] && [ "$(id -u)" != 0 ]; then
     die "run as root (sudo ./install.sh)"
 fi
-case "$jev_url$jev_key$public_name" in *$'\n'*) die "values must be single-line" ;; esac
+case "$jev_url$jev_key$jev_model$public_name" in *$'\n'*) die "values must be single-line" ;; esac
 
 # Runs a system-changing command, or just prints it under --dry-run.
 run() {
@@ -78,12 +80,20 @@ env_value() { grep "^$1=" "$env_file" 2>/dev/null | head -n1 | cut -d= -f2- || t
 
 # Jev settings are only needed for a fresh server.env; check them before changing anything.
 if [ ! -f "$env_file" ]; then
-    if [ "$jev_url_given" = 0 ] && [ -z "$jev_key" ] && [ "$dry_run" = 0 ] && [ -t 0 ]; then
+    if [ "$jev_url_given" = 0 ] && [ -z "$jev_model" ] && [ -z "$jev_key" ] && [ "$dry_run" = 0 ] && [ -t 0 ]; then
         read -r -p "Jev URL (empty = TypeSafe Jev): " jev_url
-        if [ -z "$jev_url" ]; then read -r -s -p "Jev API key: " jev_key; echo; fi
+        if [ -z "$jev_url" ]; then
+            read -r -s -p "Jev API key: " jev_key; echo
+        else
+            if [ -z "$jev_model" ]; then read -r -p "Jev model (empty = default): " jev_model; fi
+            if [ -z "$jev_key" ]; then read -r -s -p "Jev API key (empty if not required): " jev_key; echo; fi
+        fi
     fi
     if [ -z "$jev_url" ] && [ -z "$jev_key" ] && [ "$dry_run" = 0 ]; then
         die "TypeSafe's Jev needs a key: pass --jev-key KEY (or --jev-url URL for your own Jev)"
+    fi
+    if [ -n "$jev_url" ] && [ -z "$jev_key" ]; then
+        jev_key="local"
     fi
 fi
 
@@ -137,13 +147,13 @@ else
         umask 077
         {
             sed -e '/^WITHHUMAN_PG_PASSWORD=/d' -e '/^WITHHUMAN_VIEWER_PASSWORD=/d' \
-                -e '/^WITHHUMAN_ADMIN_TOKEN=/d' -e '/^# Secrets/d' -e '/^# Jev/d' \
-                -e '/^# JEV_/d' -e '/^# Written by/d' -e '/^# WITHHUMAN_WAZUH/d' \
-                -e '/^# Copy to/d' "$here/server.env.example"
+                -e '/^WITHHUMAN_ADMIN_TOKEN=/d' -e '/^#/d' -e '/^$/d' \
+                "$here/server.env.example"
             echo "WITHHUMAN_PG_PASSWORD=$(openssl rand -hex 32)"
             echo "WITHHUMAN_VIEWER_PASSWORD=$(openssl rand -hex 32)"
             echo "WITHHUMAN_ADMIN_TOKEN=$(openssl rand -hex 32)"
             [ -z "$jev_url" ] || echo "JEV_URL=$jev_url"
+            [ -z "$jev_model" ] || echo "JEV_MODEL=$jev_model"
             [ -z "$jev_key" ] || echo "JEV_API_KEY=$jev_key"
         } >"$env_file"
     )

@@ -24,8 +24,12 @@ for key in WITHHUMAN_HOME WITHHUMAN_PG_PASSWORD WITHHUMAN_VIEWER_PASSWORD WITHHU
 done
 [ "$(value WITHHUMAN_PG_LISTEN)" = "0.0.0.0" ] || fail "PG listen default not written"
 [ "$(value WITHHUMAN_REQUIRE_KEY)" = "on" ] || fail "REQUIRE_KEY not on"
+[ "$(value WITHHUMAN_ENV)" = "production" ] || fail "WITHHUMAN_ENV not production"
+[ "$(value DECISION_PROVIDER)" = "jev" ] || fail "DECISION_PROVIDER not jev"
 [ "$(value JEV_URL)" = "https://jev.example" ] || fail "JEV_URL not written"
 [ "$(value JEV_API_KEY)" = "k1" ] || fail "JEV_API_KEY not written"
+! grep -q '^JEV_MODEL=' "$env_file" || fail "JEV_MODEL written when unset"
+! grep -q '^#' "$env_file" || fail "template comments leaked into server.env"
 
 # (c) permissions
 [ "$(mode "$env_file")" = "600" ] || fail "server.env mode is $(mode "$env_file"), want 600"
@@ -139,5 +143,43 @@ grep -q "keeping the existing Wazuh settings" "$root6/out2" || { cat "$root6/out
 grep -qx "WITHHUMAN_WAZUH_PASSWORD=keep-this-password" "$root6/root/etc/withhuman/server.env" \
     || fail "WITHHUMAN_WAZUH_PASSWORD changed on --with-wazuh re-run"
 rm -rf "$root6"
+
+# local/custom Jev without --jev-key writes placeholder key and optional JEV_MODEL
+root7="$(mktemp -d)"
+env -u JEV_URL -u JEV_MODEL -u JEV_API_KEY INSTALL_ROOT="$root7" \
+    bash "$install_sh" --dry-run --public-name test.local \
+    --jev-url http://127.0.0.1:11435 --jev-model custom-model \
+    </dev/null >"$root7/out" 2>&1 || { cat "$root7/out"; fail "custom Jev without key failed"; }
+env7="$root7/etc/withhuman/server.env"
+grep -qx "WITHHUMAN_ENV=production" "$env7" || fail "custom Jev: WITHHUMAN_ENV not production"
+grep -qx "DECISION_PROVIDER=jev" "$env7" || fail "custom Jev: DECISION_PROVIDER not jev"
+grep -qx "JEV_URL=http://127.0.0.1:11435" "$env7" || fail "custom Jev: JEV_URL mismatch"
+grep -qx "JEV_MODEL=custom-model" "$env7" || fail "custom Jev: JEV_MODEL mismatch"
+grep -qx "JEV_API_KEY=local" "$env7" || fail "custom Jev: JEV_API_KEY placeholder not written"
+rm -rf "$root7"
+
+# custom Jev with an explicit --jev-key preserves that key instead of writing "local"
+root8="$(mktemp -d)"
+env -u JEV_URL -u JEV_MODEL -u JEV_API_KEY INSTALL_ROOT="$root8" \
+    bash "$install_sh" --dry-run --public-name test.local \
+    --jev-url http://127.0.0.1:11435 --jev-model custom-model --jev-key secret-key \
+    </dev/null >"$root8/out" 2>&1 || { cat "$root8/out"; fail "custom Jev with key failed"; }
+env8="$root8/etc/withhuman/server.env"
+grep -qx "JEV_URL=http://127.0.0.1:11435" "$env8" || fail "custom Jev with key: JEV_URL mismatch"
+grep -qx "JEV_MODEL=custom-model" "$env8" || fail "custom Jev with key: JEV_MODEL mismatch"
+grep -qx "JEV_API_KEY=secret-key" "$env8" || fail "custom Jev with key: JEV_API_KEY overwritten"
+rm -rf "$root8"
+
+# custom Jev without --jev-model omits JEV_MODEL cleanly
+root9="$(mktemp -d)"
+env -u JEV_URL -u JEV_MODEL -u JEV_API_KEY INSTALL_ROOT="$root9" \
+    bash "$install_sh" --dry-run --public-name test.local \
+    --jev-url http://127.0.0.1:11435 \
+    </dev/null >"$root9/out" 2>&1 || { cat "$root9/out"; fail "custom Jev without model failed"; }
+env9="$root9/etc/withhuman/server.env"
+grep -qx "JEV_URL=http://127.0.0.1:11435" "$env9" || fail "custom Jev without model: JEV_URL mismatch"
+grep -qx "JEV_API_KEY=local" "$env9" || fail "custom Jev without model: JEV_API_KEY placeholder missing"
+! grep -q "^JEV_MODEL=" "$env9" || fail "custom Jev without model: JEV_MODEL should be omitted"
+rm -rf "$root9"
 
 echo "PASS: install.sh dry-run"
