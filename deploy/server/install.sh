@@ -2,9 +2,12 @@
 # Installs withhuman-server from the unpacked release folder.
 #   sudo ./install.sh [--with-wazuh] [--wazuh-package DEB] [--public-name NAME] [--cert PEM --key PEM]
 #                     [--jev-url URL] [--jev-model MODEL] [--jev-key KEY] [--admin-from LIST] [--dry-run]
+#   sudo ./install.sh --renew-cert [--new-ca] [--dry-run]
 # --wazuh-package installs the Wazuh manager from that local .deb (closed networks); it
 # implies --with-wazuh. --admin-from names who may use the admin API (comma-separated
-# addresses or networks; this machine only by default).
+# addresses or networks; this machine only by default). --renew-cert issues a new server
+# certificate from the CA this script made, kept in /etc/withhuman/tls (PCs change nothing);
+# --new-ca makes a new CA too, which every PC must then trust again.
 # Every path is prefixed with ${INSTALL_ROOT:-} so --dry-run (and the test) can write to a
 # scratch directory instead of the real system.
 set -euo pipefail
@@ -25,9 +28,14 @@ jev_key="${JEV_API_KEY-}"
 jev_url_given=0
 admin_from=""
 admin_from_given=0
+renew_cert=0
+new_ca=0
 [ -n "${JEV_URL+x}" ] && jev_url_given=1
 
 die() { echo "error: $*" >&2; exit 1; }
+# Scratch folders (a dry run's root, the staging of new certificates), removed at exit.
+temp_dirs=()
+trap 'rm -rf "${temp_dirs[@]}"' EXIT
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -41,7 +49,9 @@ while [ $# -gt 0 ]; do
         --jev-model) [ $# -ge 2 ] || die "--jev-model needs a value"; jev_model="$2"; shift ;;
         --jev-key) [ $# -ge 2 ] || die "--jev-key needs a value"; jev_key="$2"; shift ;;
         --admin-from) [ $# -ge 2 ] || die "--admin-from needs a value"; admin_from="$2"; admin_from_given=1; shift ;;
-        -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+        --renew-cert) renew_cert=1 ;;
+        --new-ca) new_ca=1; renew_cert=1 ;;
+        -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
         *) die "unknown option: $1" ;;
     esac
     shift
@@ -50,7 +60,7 @@ done
 # A dry run must not touch the real system: without INSTALL_ROOT it gets a scratch root.
 if [ "$dry_run" = 1 ] && [ -z "$root" ]; then
     root="$(mktemp -d)"
-    trap 'rm -rf "$root"' EXIT
+    temp_dirs+=("$root")
     echo "[dry-run] writing under the scratch root $root, removed at exit"
 fi
 bin_dir="$root/opt/withhuman/bin"
@@ -79,6 +89,10 @@ if [ "$admin_from_given" = 1 ]; then
     [[ "$admin_from" =~ ^[0-9A-Fa-f.:/,]+$ ]] && [[ "$admin_from" =~ [0-9A-Fa-f] ]] \
         || die "--admin-from takes IP addresses or networks separated by commas, e.g. 10.0.0.5,192.168.10.0/24"
 fi
+# The name goes into certificate extensions, where a comma or space would change their meaning.
+if [ -n "$public_name" ] && ! [[ "$public_name" =~ ^[A-Za-z0-9.:-]+$ ]]; then
+    die "--public-name takes one domain name or IP address"
+fi
 
 # Runs a system-changing command, or just prints it under --dry-run.
 run() {
@@ -106,6 +120,133 @@ validate_jev_url() {
 }
 
 env_value() { grep "^$1=" "$env_file" 2>/dev/null | head -n1 | cut -d= -f2- || true; }
+
+# The self-signed CA's name constraints: it can sign for this server's name and nothing else,
+# so the root every PC trusts cannot be used to pose as another site. A domain name also
+# excludes every IP address; an IP address also limits DNS names to itself, which no real
+# domain is.
+ca_constraints() {
+    local name="$1"
+    if [[ "$name" == *:* ]]; then
+        echo "critical,permitted;DNS:$name,permitted;IP:$name/FFFF:FFFF:FFFF:FFFF:FFFF:FFFF:FFFF:FFFF"
+    elif is_ip "$name"; then
+        echo "critical,permitted;DNS:$name,permitted;IP:$name/255.255.255.255"
+    else
+        echo "critical,permitted;DNS:$name,excluded;IP:0.0.0.0/0.0.0.0,excluded;IP:::/::"
+    fi
+}
+
+# issue_ca NAME DIR: a CA for NAME alone, DIR/ca.pem and DIR/ca.key. Ten years, so that the
+# server certificate can be renewed from it several times without touching the PCs.
+issue_ca() {
+    openssl req -x509 -newkey rsa:3072 -nodes -days 3650 \
+        -keyout "$2/ca.key" -out "$2/ca.pem" \
+        -subj "/CN=WithHuman Server CA" \
+        -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
+        -addext "keyUsage=critical,keyCertSign,cRLSign" \
+        -addext "nameConstraints=$(ca_constraints "$1")" >/dev/null 2>&1 \
+        || die "openssl could not create the CA"
+}
+
+# issue_leaf NAME DIR: DIR/server.key and DIR/server.crt for NAME, signed by DIR/ca.pem and
+# DIR/ca.key. An end-entity certificate under a CA, as rustls/webpki clients require (they
+# reject a self-signed CA:TRUE certificate as a server's).
+issue_leaf() {
+    local name="$1" dir="$2" san
+    if is_ip "$name"; then san="IP:$name"; else san="DNS:$name"; fi
+    openssl req -new -newkey rsa:3072 -nodes \
+        -keyout "$dir/server.key" -out "$dir/server.csr" \
+        -subj "/CN=$name" >/dev/null 2>&1 || die "openssl could not create the server key"
+    printf '%s\n' "basicConstraints=critical,CA:FALSE" "keyUsage=critical,digitalSignature,keyEncipherment" \
+        "extendedKeyUsage=serverAuth" "subjectAltName=$san" >"$dir/leaf.ext"
+    openssl x509 -req -days 825 \
+        -in "$dir/server.csr" \
+        -CA "$dir/ca.pem" -CAkey "$dir/ca.key" \
+        -set_serial "0x$(openssl rand -hex 16)" \
+        -extfile "$dir/leaf.ext" \
+        -out "$dir/server.crt" >/dev/null 2>&1 || die "openssl could not sign the server certificate"
+    openssl verify -CAfile "$dir/ca.pem" "$dir/server.crt" >/dev/null \
+        || die "the new server certificate does not verify against the CA"
+}
+
+# install_tls DIR [ca]: the server key and certificate from DIR into the TLS folder, and the
+# CA with them when asked. The CA key stays root's alone: the service never needs it.
+install_tls() {
+    install -m 600 "$1/server.key" "$tls_dir/server.key"
+    install -m 644 "$1/server.crt" "$tls_dir/server.crt"
+    if [ "${2:-}" = ca ]; then
+        install -m 644 "$1/ca.pem" "$tls_dir/ca.pem"
+        install -m 600 "$1/ca.key" "$tls_dir/ca.key"
+        run chown root:root "$tls_dir/ca.key"
+    fi
+    give_to_service "$svc_user:$svc_user" "$tls_dir/server.key"
+}
+
+# The name a certificate was issued for: its first DNS or IP subject alternative name.
+cert_name() {
+    local names
+    names="$(openssl x509 -in "$1" -noout -ext subjectAltName 2>/dev/null)" || return 0
+    awk -F', ' '$1 ~ /^ *(DNS|IP Address):/ { sub(/^ *(DNS|IP Address):/, "", $1); print $1; exit }' <<<"$names"
+}
+
+collector_port() {
+    local port
+    port="$(env_value WITHHUMAN_PUBLIC_ADDR)"; port="${port##*:}"
+    echo "${port:-8080}"
+}
+
+wait_healthy() {
+    local port ok=0
+    port="$(collector_port)"
+    if [ "$dry_run" = 1 ]; then
+        echo "[dry-run] wait up to 60s for https://127.0.0.1:$port/healthz"
+        return
+    fi
+    for _ in $(seq 1 60); do
+        if curl -fsk "https://127.0.0.1:$port/healthz" >/dev/null 2>&1; then ok=1; break; fi
+        sleep 1
+    done
+    [ "$ok" = 1 ] || die "the server did not become healthy in 60s: journalctl -u withhuman-server"
+}
+
+# --renew-cert: only the certificate changes; the binary, server.env and data stay as they are.
+if [ "$renew_cert" = 1 ]; then
+    [ -z "$cert_src" ] || die "--renew-cert re-issues the self-signed certificate; to install your own, run install.sh --cert PEM --key PEM"
+    [ -f "$tls_dir/server.crt" ] || die "no certificate in $tls_dir to renew; install first"
+    old_name="$(cert_name "$tls_dir/server.crt")"
+    name="${public_name:-$old_name}"
+    [ -n "$name" ] || die "cannot read the name in $tls_dir/server.crt; pass --public-name"
+    stage="$(mktemp -d)"
+    temp_dirs+=("$stage")
+    chmod 700 "$stage"
+    if [ "$new_ca" = 0 ]; then
+        [ -f "$tls_dir/ca.pem" ] || die "$tls_dir/server.crt was not issued by this script's CA; install a new one with --cert and --key"
+        if [ ! -f "$tls_dir/ca.key" ]; then
+            die "$tls_dir/ca.key is missing (older installs deleted it), so a new CA must be distributed to every PC: run install.sh --renew-cert --new-ca"
+        fi
+        if ! openssl x509 -checkend $((30 * 86400)) -noout -in "$tls_dir/ca.pem" >/dev/null; then
+            die "the CA expires within 30 days, so a new CA must be distributed to every PC: run install.sh --renew-cert --new-ca"
+        fi
+        [ "$name" = "$old_name" ] || die "the CA signs for $old_name only; a certificate for $name needs --new-ca"
+        cp "$tls_dir/ca.pem" "$tls_dir/ca.key" "$stage/"
+        issue_leaf "$name" "$stage"
+        install_tls "$stage"
+    else
+        issue_ca "$name" "$stage"
+        issue_leaf "$name" "$stage"
+        install_tls "$stage" ca
+    fi
+    rm -f "$tls_dir/ca.srl"
+    run systemctl restart withhuman-server
+    wait_healthy
+    echo "server certificate for $name renewed, valid until $(openssl x509 -enddate -noout -in "$tls_dir/server.crt" | cut -d= -f2)"
+    if [ "$new_ca" = 1 ]; then
+        echo "NEW CA: install /etc/withhuman/tls/ca.pem on every PC again (and on the security officer's PC, for sslrootcert)"
+    else
+        echo "the CA is unchanged (valid until $(openssl x509 -enddate -noout -in "$tls_dir/ca.pem" | cut -d= -f2)); PCs need no change"
+    fi
+    exit 0
+fi
 
 # Jev settings are only needed for a fresh server.env; check them before changing anything.
 if [ ! -f "$env_file" ]; then
@@ -156,40 +297,19 @@ if [ -n "$cert_src" ]; then
 elif [ -f "$tls_dir/server.crt" ] && [ -f "$tls_dir/server.key" ]; then
     echo "keeping the existing certificate in $tls_dir"
     [ -f "$tls_dir/ca.pem" ] && self_signed=1
+    if ! openssl x509 -checkend $((30 * 86400)) -noout -in "$tls_dir/server.crt" >/dev/null 2>&1; then
+        echo "NOTE: $tls_dir/server.crt expires within 30 days; renew it with: sudo ./install.sh --renew-cert"
+    fi
 else
     [ -n "$public_name" ] || die "pass --public-name <domain or IP> (for the self-signed certificate), or --cert and --key"
-    if is_ip "$public_name"; then san="IP:$public_name"; else san="DNS:$public_name"; fi
-    # Issue a two-tier CA + end-entity cert so rustls/webpki clients accept server.crt
-    # (OpenSSL 3 self-signed req -x509 marks the cert CA:TRUE, which webpki rejects).
-    # Keep the CA private key in a short-lived temp dir deleted as soon as signing finishes.
-    (
-        umask 077
-        ca_tmp="$(mktemp -d)"
-        trap 'rm -rf "$ca_tmp"' EXIT
-        openssl req -x509 -newkey rsa:3072 -nodes -days 830 \
-            -keyout "$ca_tmp/ca.key" -out "$ca_tmp/ca.pem" \
-            -subj "/CN=WithHuman Server CA" \
-            -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
-            -addext "keyUsage=critical,keyCertSign,cRLSign" >/dev/null 2>&1
-        openssl req -new -newkey rsa:3072 -nodes \
-            -keyout "$ca_tmp/server.key" -out "$ca_tmp/server.csr" \
-            -subj "/CN=$public_name" >/dev/null 2>&1
-        cat >"$ca_tmp/leaf.ext" <<EOF
-basicConstraints=critical,CA:FALSE
-keyUsage=critical,digitalSignature,keyEncipherment
-extendedKeyUsage=serverAuth
-subjectAltName=$san
-EOF
-        openssl x509 -req -days 825 \
-            -in "$ca_tmp/server.csr" \
-            -CA "$ca_tmp/ca.pem" -CAkey "$ca_tmp/ca.key" \
-            -CAcreateserial -CAserial "$ca_tmp/ca.srl" \
-            -extfile "$ca_tmp/leaf.ext" \
-            -out "$ca_tmp/server.crt" >/dev/null 2>&1
-        install -m 600 "$ca_tmp/server.key" "$tls_dir/server.key"
-        install -m 644 "$ca_tmp/server.crt" "$tls_dir/server.crt"
-        install -m 644 "$ca_tmp/ca.pem" "$tls_dir/ca.pem"
-    )
+    # The CA key is kept (root only) for --renew-cert; its name constraints mean it can sign
+    # for this server alone.
+    stage="$(mktemp -d)"
+    temp_dirs+=("$stage")
+    chmod 700 "$stage"
+    issue_ca "$public_name" "$stage"
+    issue_leaf "$public_name" "$stage"
+    install_tls "$stage" ca
     self_signed=1
 fi
 give_to_service "$svc_user:$svc_user" "$tls_dir/server.key"
@@ -250,18 +370,9 @@ run systemctl daemon-reload
 run systemctl enable withhuman-server
 # restart, not just --now: on an upgrade the old process would keep running the old binary
 run systemctl restart withhuman-server
-public_port="$(env_value WITHHUMAN_PUBLIC_ADDR)"; public_port="${public_port##*:}"; public_port="${public_port:-8080}"
+public_port="$(collector_port)"
 pg_port="$(env_value WITHHUMAN_PG_PORT)"; pg_port="${pg_port:-15432}"
-if [ "$dry_run" = 1 ]; then
-    echo "[dry-run] wait up to 60s for https://127.0.0.1:$public_port/healthz"
-else
-    ok=0
-    for _ in $(seq 1 60); do
-        if curl -fsk "https://127.0.0.1:$public_port/healthz" >/dev/null 2>&1; then ok=1; break; fi
-        sleep 1
-    done
-    [ "$ok" = 1 ] || die "the server did not become healthy in 60s: journalctl -u withhuman-server"
-fi
+wait_healthy
 
 # 6. what the security officer needs
 name="${public_name:-<server name>}"

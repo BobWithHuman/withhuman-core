@@ -39,7 +39,9 @@ done
 [ "$(mode "$root/var/lib/withhuman")" = "700" ] || fail "data dir not 0700"
 [ "$(mode "$root/etc/withhuman/tls")" = "750" ] || fail "tls dir not 0750"
 [ -f "$root/etc/withhuman/tls/ca.pem" ] || fail "ca.pem missing for self-signed cert"
-[ ! -e "$root/etc/withhuman/tls/ca.key" ] || fail "ca.key must not be left in tls dir"
+[ -f "$root/etc/withhuman/tls/ca.key" ] || fail "ca.key not kept in the tls dir for --renew-cert"
+[ "$(mode "$root/etc/withhuman/tls/ca.key")" = "600" ] || fail "ca.key not 0600"
+grep -qF "chown root:root $root/etc/withhuman/tls/ca.key" "$root/out1" || fail "ca.key not handed to root:root"
 [ ! -e "$root/etc/withhuman/tls/ca.srl" ] || fail "ca.srl must not be left in tls dir"
 [ -f "$root/etc/systemd/system/withhuman-server.service" ] || fail "unit not installed"
 grep -qx "PrivateTmp=yes" "$root/etc/systemd/system/withhuman-server.service" || fail "unit missing PrivateTmp=yes"
@@ -53,6 +55,27 @@ grep -q "CA:FALSE" <<<"$server_txt" || fail "server.crt lacks CA:FALSE"
 grep -q "TLS Web Server Authentication" <<<"$server_txt" || fail "server.crt lacks TLS Web Server Authentication"
 ca_txt="$(openssl x509 -in "$root/etc/withhuman/tls/ca.pem" -noout -text)"
 grep -q "CA:TRUE" <<<"$ca_txt" || fail "ca.pem lacks CA:TRUE"
+# the CA signs for this server's name alone
+grep -q "X509v3 Name Constraints: critical" <<<"$ca_txt" || fail "ca.pem lacks critical name constraints"
+grep -A3 "Permitted:" <<<"$ca_txt" | grep "DNS:test.local" >/dev/null || fail "ca.pem does not permit DNS:test.local"
+grep -A3 "Excluded:" <<<"$ca_txt" | grep "IP:0.0.0.0/0.0.0.0" >/dev/null || fail "ca.pem does not exclude IPv4 addresses"
+openssl x509 -checkend $((3000 * 86400)) -noout -in "$root/etc/withhuman/tls/ca.pem" >/dev/null \
+    || fail "the CA does not outlive several server certificates"
+# a certificate the kept CA key signs for any other name does not verify
+forge() { # forge DIR SAN: a leaf for SAN signed by the CA in DIR
+    openssl req -new -newkey rsa:2048 -nodes -keyout "$1/forged.key" -out "$1/forged.csr" -subj "/CN=forged" >/dev/null 2>&1
+    printf 'basicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectAltName=%s\n' "$2" >"$1/forged.ext"
+    openssl x509 -req -days 30 -in "$1/forged.csr" -CA "$1/ca.pem" -CAkey "$1/ca.key" -set_serial 7 \
+        -extfile "$1/forged.ext" -out "$1/forged.crt" >/dev/null 2>&1
+    rm -f "$1/forged.key" "$1/forged.csr" "$1/forged.ext"
+}
+for forged_san in "DNS:bank.example.com" "DNS:test.local.evil.example" "IP:1.2.3.4"; do
+    forge "$root/etc/withhuman/tls" "$forged_san"
+    if openssl verify -CAfile "$root/etc/withhuman/tls/ca.pem" "$root/etc/withhuman/tls/forged.crt" >/dev/null 2>&1; then
+        fail "the CA could sign for $forged_san"
+    fi
+    rm -f "$root/etc/withhuman/tls/forged.crt"
+done
 
 # summary lists what the security officer needs
 grep -qF "postgres://withhuman_viewer@test.local:15432/withhuman?sslmode=verify-full&sslrootcert=<ca.pem>" "$root/out1" \
@@ -80,8 +103,76 @@ ip_txt="$(openssl x509 -in "$root2/etc/withhuman/tls/server.crt" -noout -text)"
 grep -q "IP Address:10.1.2.3" <<<"$ip_txt" || fail "no IP SAN"
 grep -q "CA:FALSE" <<<"$ip_txt" || fail "ip server.crt lacks CA:FALSE"
 grep -q "TLS Web Server Authentication" <<<"$ip_txt" || fail "ip server.crt lacks TLS Web Server Authentication"
-[ ! -e "$root2/etc/withhuman/tls/ca.key" ] || fail "ca.key left in tls dir for IP cert"
+[ -f "$root2/etc/withhuman/tls/ca.key" ] || fail "ca.key not kept for IP cert"
+ip_ca_txt="$(openssl x509 -in "$root2/etc/withhuman/tls/ca.pem" -noout -text)"
+grep -q "X509v3 Name Constraints: critical" <<<"$ip_ca_txt" || fail "IP ca.pem lacks critical name constraints"
+grep -A3 "Permitted:" <<<"$ip_ca_txt" | grep "IP:10.1.2.3/255.255.255.255" >/dev/null || fail "IP ca.pem does not permit IP:10.1.2.3"
+for forged_san in "IP:10.1.2.4" "DNS:bank.example.com"; do
+    forge "$root2/etc/withhuman/tls" "$forged_san"
+    if openssl verify -CAfile "$root2/etc/withhuman/tls/ca.pem" "$root2/etc/withhuman/tls/forged.crt" >/dev/null 2>&1; then
+        fail "the IP CA could sign for $forged_san"
+    fi
+done
 rm -rf "$root2"
+
+# an IPv6 public name
+root2="$(mktemp -d)"
+INSTALL_ROOT="$root2" bash "$install_sh" --dry-run --public-name fd00::5 --jev-key kk </dev/null >"$root2/out" 2>&1 \
+    || { cat "$root2/out"; fail "ipv6 dry-run failed"; }
+openssl verify -CAfile "$root2/etc/withhuman/tls/ca.pem" "$root2/etc/withhuman/tls/server.crt" >/dev/null \
+    || fail "ipv6 server.crt failed to verify against ca.pem"
+openssl x509 -in "$root2/etc/withhuman/tls/ca.pem" -noout -text | grep -A3 "Permitted:" | grep "IP:FD00:0:0:0:0:0:0:5/" >/dev/null \
+    || fail "ipv6 ca.pem does not permit IP:fd00::5"
+rm -rf "$root2"
+
+# a public name that would break the certificate extensions is refused
+root2="$(mktemp -d)"
+if INSTALL_ROOT="$root2" bash "$install_sh" --dry-run --public-name "a.example,DNS:b.example" --jev-key kk </dev/null >"$root2/out" 2>&1; then
+    fail "a public name with a comma was accepted"
+fi
+grep -q -- "--public-name" "$root2/out" || fail "error for a bad public name unclear"
+rm -rf "$root2"
+
+# --renew-cert: a new server certificate from the kept CA; the CA, server.env and PCs unchanged
+tls="$root/etc/withhuman/tls"
+ca_sum="$(cksum <"$tls/ca.pem")"; cakey_sum="$(cksum <"$tls/ca.key")"
+serial1="$(openssl x509 -in "$tls/server.crt" -noout -serial)"
+env_sum="$(cksum <"$env_file")"
+bash "$install_sh" --dry-run --renew-cert </dev/null >"$root/renew" 2>&1 || { cat "$root/renew"; fail "--renew-cert failed"; }
+[ "$(cksum <"$tls/ca.pem")" = "$ca_sum" ] || fail "--renew-cert changed ca.pem"
+[ "$(cksum <"$tls/ca.key")" = "$cakey_sum" ] || fail "--renew-cert changed ca.key"
+[ "$(cksum <"$env_file")" = "$env_sum" ] || fail "--renew-cert changed server.env"
+[ "$(openssl x509 -in "$tls/server.crt" -noout -serial)" != "$serial1" ] || fail "--renew-cert did not issue a new certificate"
+openssl verify -CAfile "$tls/ca.pem" "$tls/server.crt" >/dev/null || fail "renewed server.crt does not verify"
+openssl x509 -in "$tls/server.crt" -noout -ext subjectAltName | grep "DNS:test.local" >/dev/null || fail "renewed certificate lost its name"
+openssl x509 -checkend $((800 * 86400)) -noout -in "$tls/server.crt" >/dev/null || fail "renewed certificate is not for 825 days"
+[ "$(mode "$tls/server.key")" = "600" ] || fail "renewed server.key not 0600"
+grep -q "systemctl restart withhuman-server" "$root/renew" || fail "--renew-cert does not restart the server"
+grep -q "PCs need no change" "$root/renew" || fail "--renew-cert does not say PCs need no change"
+if bash "$install_sh" --dry-run --renew-cert --public-name other.example </dev/null >"$root/renew" 2>&1; then
+    fail "--renew-cert accepted a different name"
+fi
+grep -q -- "--new-ca" "$root/renew" || fail "--renew-cert for another name does not point to --new-ca"
+# a CA close to expiry, or no CA key, needs a new CA on every PC
+exp="$(mktemp -d)"
+cp -p "$tls/ca.pem" "$tls/ca.key" "$exp/"
+openssl req -x509 -newkey rsa:2048 -nodes -days 10 -keyout "$tls/ca.key" -out "$tls/ca.pem" -subj "/CN=old CA" >/dev/null 2>&1
+if bash "$install_sh" --dry-run --renew-cert </dev/null >"$root/renew" 2>&1; then fail "--renew-cert used a CA that expires within 30 days"; fi
+grep -q "new CA must be distributed" "$root/renew" || fail "no new-CA message for an expiring CA"
+grep -q -- "--new-ca" "$root/renew" || fail "expiring CA message does not name --new-ca"
+cp -p "$exp/ca.pem" "$exp/ca.key" "$tls/"
+rm -rf "$exp"
+rm -f "$tls/ca.key"
+if bash "$install_sh" --dry-run --renew-cert </dev/null >"$root/renew" 2>&1; then fail "--renew-cert worked without ca.key"; fi
+grep -q "new CA must be distributed" "$root/renew" || fail "no new-CA message without ca.key"
+bash "$install_sh" --dry-run --renew-cert --new-ca </dev/null >"$root/renew" 2>&1 || { cat "$root/renew"; fail "--renew-cert --new-ca failed"; }
+[ "$(cksum <"$tls/ca.pem")" != "$ca_sum" ] || fail "--new-ca kept the old CA"
+[ -f "$tls/ca.key" ] && [ "$(mode "$tls/ca.key")" = "600" ] || fail "--new-ca did not keep the new ca.key 0600"
+openssl verify -CAfile "$tls/ca.pem" "$tls/server.crt" >/dev/null || fail "server.crt does not verify against the new CA"
+grep -q "NEW CA" "$root/renew" || fail "--new-ca does not say the CA must be installed again"
+if bash "$install_sh" --dry-run --renew-cert --cert "$tls/server.crt" --key "$tls/server.key" </dev/null >"$root/renew" 2>&1; then
+    fail "--renew-cert accepted --cert"
+fi
 
 # a certificate of the company's own PKI: the viewer URL verifies against the system's CAs
 rootc="$(mktemp -d)"
