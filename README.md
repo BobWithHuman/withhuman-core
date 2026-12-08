@@ -64,8 +64,19 @@ Paste your TypeSafe API key under **Jev API**. The model is `jev-1.14.0`.
 
 ### Local Jev
 
-Run a Jev-compatible server on your own machine, so no call leaves it. We use
-[Ollaya](https://github.com/ollaya-dev/ollaya) with `winnow:e4b`.
+Run a Jev-compatible server on your own machine, so no call leaves it, with
+[Ollaya](https://github.com/ollaya-dev/ollaya).
+
+Pick a model that scores at least **70** on typed-decisions (the **Typed** column of
+[Ollaya's benchmark](https://bench.ollaya.dev/)). Below that a model cannot tell whether a call
+breaks a condition you set, and it denies ordinary calls: `laya` (35.8) did in our tests.
+
+<p align="center">
+  <img src="docs/assets/local-jev-models.svg" width="760" alt="Typed-decisions accuracy by model, with 70 marked: d3:mini 73.7, TypeSafe Jev 1.13 72.7 (published, not on the bench), winnow:e4b 72.4, kev:9b 72.2, d3:flash 71.2, decision2:lux 70.7, clef:flash 70.3 and winnow:12b 70.2 clear it; decider:4b 67.8, gliclass-v4:9b 65.0, jevk5:4b 62.9, decider:2b 60.8, nli:deberta-v3-large 53.6, laya:en 35.8 and laya:multilingual 34.9 do not.">
+</p>
+
+We tested with `winnow:e4b` (72.4, against 72.7 published for TypeSafe Jev 1.13). The steps below
+use it.
 
 1. Install Ollaya.
 
@@ -73,31 +84,27 @@ Run a Jev-compatible server on your own machine, so no call leaves it. We use
    curl -fsSL https://ollaya.dev/install.sh | sh
    ```
 
-2. Pull the model (8 GB).
+2. Pull the model (`winnow:e4b`: 8 GB).
 
    ```sh
    ollaya pull winnow:e4b
    ```
 
-3. Start the server and keep the model loaded. Loading it takes 4–25 s, longer than the engine
-   waits for an answer (10 s).
+3. Start the server and keep the model loaded. Loading `winnow:e4b` takes 4–25 s, longer than the
+   engine waits for an answer (10 s).
 
    ```sh
    OLLAYA_KEEP_ALIVE=-1 ollaya serve
    ```
 
-4. In **Settings → Local Jev**, enter `http://127.0.0.1:11435` and pick `winnow:e4b`.
+4. In **Settings → Local Jev**, enter `http://127.0.0.1:11435` and pick the model.
 
-| | `winnow:e4b`, measured on an Apple M5 with 24 GB |
+| | `winnow:e4b`, our test on an Apple M5 with 24 GB |
 |---|---|
 | Memory while loaded | 6–8 GB |
 | Disk | 8 GB |
 | One question | 0.5 s |
 | One call (five questions) | 1.3–1.7 s |
-
-Use a model of a few billion parameters. Small classifiers such as `laya` (322M–421M parameters,
-512–1,024 tokens of context) cannot tell whether a call breaks a condition you set, and they deny
-ordinary calls.
 
 An address other than this machine must use `https`.
 
