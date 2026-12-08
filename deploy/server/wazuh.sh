@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Installs a Wazuh manager (no indexer, dashboard or Filebeat) and creates the read-only
 # API account the engine uses. Called by install.sh --with-wazuh, or run on its own:
-#   sudo ./wazuh.sh [--package wazuh-manager_4.14.x-1_amd64.deb] [--dry-run]
+#   sudo ./wazuh.sh [--package wazuh-manager_4.14.x-1_amd64.deb] [--enroll-password] [--dry-run]
 # --package installs that local file instead of using packages.wazuh.com (closed networks);
 # jq, curl and the package's dependencies must then be installed already.
+# --enroll-password makes agents present the password in /var/ossec/etc/authd.pass to enroll.
+# Without it a manager that already requires one keeps doing so; a new one takes any agent.
 # stdout carries only the WITHHUMAN_WAZUH_* settings (install.sh copies them into
 # server.env); everything meant for a person goes to stderr.
 # Env: WAZUH_ADMIN_USER / WAZUH_ADMIN_PASSWORD  admin API login if it is no longer wazuh/wazuh
@@ -21,12 +23,14 @@ admin_password="${WAZUH_ADMIN_PASSWORD:-wazuh}"
 role_name='readonly'
 keyring=/usr/share/keyrings/wazuh.gpg
 
-usage='usage: wazuh.sh [--package PATH.deb] [--dry-run]'
+usage='usage: wazuh.sh [--package PATH.deb] [--enroll-password] [--dry-run]'
 dry_run=0
 package=""
+enroll_password_wanted=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --dry-run) dry_run=1 ;;
+        --enroll-password) enroll_password_wanted=1 ;;
         --package) [ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }; package="$2"; shift ;;
         *) echo "$usage" >&2; exit 2 ;;
     esac
@@ -70,8 +74,12 @@ if [ "$dry_run" = 1 ]; then
     fi
     run apt-mark hold wazuh-manager
     run "trim /var/ossec/etc/ossec.conf (backup ossec.conf.withhuman.bak): disable rootcheck, syscheck, sca, vulnerability-detection, indexer, cis-cat, osquery, docker-listener"
-    run "require an agent enrollment password: <use_password>yes</use_password> in the <auth> block of /var/ossec/etc/ossec.conf"
-    run "create /var/ossec/etc/authd.pass (32 random letters and digits, root:wazuh 0640) unless it exists; an existing one is kept"
+    if [ "$enroll_password_wanted" = 1 ]; then
+        run "require an agent enrollment password: <use_password>yes</use_password> in the <auth> block of /var/ossec/etc/ossec.conf"
+        run "create /var/ossec/etc/authd.pass (32 random letters and digits, root:wazuh 0640) unless it exists; an existing one is kept"
+    else
+        run "agent enrollment: no password on a new manager (--enroll-password requires one); <use_password> is left as it is"
+    fi
     run "pin the API to host [127.0.0.1] in /var/ossec/api/configuration/api.yaml (backup api.yaml.withhuman.bak)"
     run "write /var/ossec/etc/shared/default/agent.conf (syscollector hardware/os/packages/processes every 1h; syscheck, rootcheck, sca off)"
     run systemctl enable wazuh-manager
@@ -242,7 +250,7 @@ AGENT
 }
 
 trim_manager_conf
-require_enrollment_password
+[ "$enroll_password_wanted" = 0 ] || require_enrollment_password
 pin_api_to_loopback
 write_agent_conf
 log "Log collection set locally in each agent's own ossec.conf is not changed by this."
@@ -353,13 +361,23 @@ manager_name="${WAZUH_MANAGER_NAME:-$(hostname -f 2>/dev/null || hostname)}"
 log "$tls_why"
 log "NOTE: the Wazuh API is bound to 127.0.0.1:55000 only; keep TCP 55000 closed in the firewall and do not widen api.yaml."
 log "NOTE: the manager still has the default admin API login ($admin_user), usable from this machine only. Have the security team change it; this script does not."
-enroll_password="$(head -n1 "$authd_pass" | tr -d '\r\n')"
 log "Open TCP 1514 (agent events) and 1515 (agent enrollment) in the firewall, and nothing else of Wazuh."
-log "Agents enroll only with the password in $authd_pass: $enroll_password"
-log "On each user PC, install the Wazuh 4.14 agent with WAZUH_MANAGER and WAZUH_REGISTRATION_PASSWORD set, e.g. (Debian/Ubuntu):"
-log "  WAZUH_MANAGER='$manager_name' WAZUH_REGISTRATION_PASSWORD='$enroll_password' apt-get install -y wazuh-agent=4.14.*"
-log "or on Windows (PowerShell, as admin):"
-log "  msiexec.exe /i wazuh-agent-4.14.x.msi /q WAZUH_MANAGER='$manager_name' WAZUH_REGISTRATION_PASSWORD='$enroll_password'"
+# Whatever the flag, say what the manager now does: a re-run without it leaves a password on.
+if grep -q '<use_password>yes</use_password>' <<<"$(sed -n '/<auth>/,/<\/auth>/p' "$ossec_conf")"; then
+    [ -r "$authd_pass" ] || die "the manager requires an enrollment password but $authd_pass is missing; re-run with --enroll-password"
+    enroll_password="$(head -n1 "$authd_pass" | tr -d '\r\n')"
+    log "Agents enroll only with the password in $authd_pass: $enroll_password"
+    log "On each user PC, install the Wazuh 4.14 agent with WAZUH_MANAGER and WAZUH_REGISTRATION_PASSWORD set, e.g. (Debian/Ubuntu):"
+    log "  WAZUH_MANAGER='$manager_name' WAZUH_REGISTRATION_PASSWORD='$enroll_password' apt-get install -y wazuh-agent=4.14.*"
+    log "or on Windows (PowerShell, as admin):"
+    log "  msiexec.exe /i wazuh-agent-4.14.x.msi /q WAZUH_MANAGER='$manager_name' WAZUH_REGISTRATION_PASSWORD='$enroll_password'"
+else
+    log "Agents enroll without a password: any PC that reaches TCP 1515 can enroll (--enroll-password requires one)."
+    log "On each user PC, install the Wazuh 4.14 agent with WAZUH_MANAGER set, e.g. (Debian/Ubuntu):"
+    log "  WAZUH_MANAGER='$manager_name' apt-get install -y wazuh-agent=4.14.*"
+    log "or on Windows (PowerShell, as admin):"
+    log "  msiexec.exe /i wazuh-agent-4.14.x.msi /q WAZUH_MANAGER='$manager_name'"
+fi
 echo "WITHHUMAN_WAZUH_URL=$api_url"
 echo "WITHHUMAN_WAZUH_USER=$api_user"
 echo "WITHHUMAN_WAZUH_PASSWORD=$password"

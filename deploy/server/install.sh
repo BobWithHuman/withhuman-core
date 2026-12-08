@@ -3,8 +3,8 @@
 #   sudo ./install.sh [--with-wazuh] [--wazuh-package DEB] [--public-name NAME] [--cert PEM --key PEM]
 #                     [--jev-url URL] [--jev-model MODEL] [--jev-key KEY] [--admin-from LIST] [--dry-run]
 #   sudo ./install.sh --renew-cert [--new-ca] [--dry-run]
-# --wazuh-package installs the Wazuh manager from that local .deb (closed networks); it
-# implies --with-wazuh. --admin-from limits the admin API to those addresses or networks
+# --wazuh-package installs the Wazuh manager from that local .deb (closed networks) and
+# --wazuh-enroll-password makes agents enroll with a password; both imply --with-wazuh. --admin-from limits the admin API to those addresses or networks
 # (comma-separated; without it the admin token works from anywhere). --renew-cert issues a
 # new server certificate from the CA this script made, kept in /etc/withhuman/tls (PCs change
 # nothing);
@@ -19,6 +19,7 @@ svc_user=withhuman
 
 with_wazuh=0
 wazuh_package=""
+wazuh_enroll=0
 dry_run=0
 public_name=""
 cert_src=""
@@ -42,6 +43,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --with-wazuh) with_wazuh=1 ;;
         --wazuh-package) [ $# -ge 2 ] || die "--wazuh-package needs a value"; wazuh_package="$2"; with_wazuh=1; shift ;;
+        --wazuh-enroll-password) wazuh_enroll=1; with_wazuh=1 ;;
         --dry-run) dry_run=1 ;;
         --public-name) [ $# -ge 2 ] || die "--public-name needs a value"; public_name="$2"; shift ;;
         --cert) [ $# -ge 2 ] || die "--cert needs a value"; cert_src="$2"; shift ;;
@@ -345,12 +347,15 @@ run chown "root:$svc_user" "$env_file"
 
 # 4. Wazuh
 if [ "$with_wazuh" = 1 ]; then
-    if [ -n "$(env_value WITHHUMAN_WAZUH_URL)" ]; then
+    # --wazuh-enroll-password on an installed manager runs wazuh.sh again to switch it on; its
+    # new WITHHUMAN_WAZUH_* lines replace the old ones below.
+    if [ -n "$(env_value WITHHUMAN_WAZUH_URL)" ] && [ "$wazuh_enroll" = 0 ]; then
         echo "keeping the existing Wazuh settings in $env_file (run wazuh.sh directly to reconfigure)"
     else
         [ -f "$here/wazuh.sh" ] || die "--with-wazuh needs wazuh.sh next to install.sh, and it is missing"
         wazuh_args=()
         [ -z "$wazuh_package" ] || wazuh_args=(--package "$wazuh_package")
+        [ "$wazuh_enroll" = 0 ] || wazuh_args+=(--enroll-password)
         if [ "$dry_run" = 1 ]; then
             echo "[dry-run] bash $here/wazuh.sh ${wazuh_args[*]}  (its WITHHUMAN_WAZUH_* lines go into $env_file); it would run:"
             bash "$here/wazuh.sh" "${wazuh_args[@]}" --dry-run >/dev/null || die "wazuh.sh --dry-run failed"
@@ -401,14 +406,22 @@ fi
 if [ "$self_signed" = 1 ]; then
     echo "CA file:        /etc/withhuman/tls/ca.pem  (give this to clients)"
 fi
-# Agents enroll with this password (wazuh.sh creates it once and never rotates it).
+# Agents enroll with this password when the manager requires one (wazuh.sh creates it once
+# and never rotates it); a password switched on before stays on without the flag.
 authd_pass="$root/var/ossec/etc/authd.pass"
-if [ "$with_wazuh" = 1 ] || [ -f "$authd_pass" ]; then
+ossec_conf="$root/var/ossec/etc/ossec.conf"
+enroll_on="$wazuh_enroll"
+if [ -r "$ossec_conf" ] && grep -q '<use_password>yes</use_password>' <<<"$(sed -n '/<auth>/,/<\/auth>/p' "$ossec_conf")"; then
+    enroll_on=1
+fi
+if [ "$enroll_on" = 1 ]; then
     if [ -r "$authd_pass" ]; then
         echo "Wazuh enrollment password: $(head -n1 "$authd_pass" | tr -d '\r\n')  (WAZUH_REGISTRATION_PASSWORD on each agent; kept in /var/ossec/etc/authd.pass)"
     else
         echo "Wazuh enrollment password: in /var/ossec/etc/authd.pass (not found or not readable)"
     fi
+elif [ "$with_wazuh" = 1 ] || [ -r "$ossec_conf" ]; then
+    echo "Wazuh enrollment: no password, agents need only WAZUH_MANAGER (to require one: --wazuh-enroll-password)"
 fi
 ports="$public_port, $pg_port"
 [ "$with_wazuh" = 1 ] && ports="$ports, 1514, 1515"
