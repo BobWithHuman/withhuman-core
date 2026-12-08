@@ -95,12 +95,14 @@ async fn the_server_starts_and_refuses_a_hook_without_a_key() {
         .send()
         .await
         .unwrap();
-    let status = hook.status();
-    let body = hook.text().await.unwrap();
-    eprintln!("hook without a key: {status} {body}");
-    assert!(
-        status == 401 || body.contains("\"deny\""),
-        "a hook without a key must be refused: {status} {body}"
+    assert_eq!(hook.status(), 200, "a refused PreToolUse is a 200 deny");
+    let body: serde_json::Value = hook.json().await.unwrap();
+    let output = &body["hookSpecificOutput"];
+    assert_eq!(output["permissionDecision"], "deny", "{body}");
+    assert_eq!(
+        output["permissionDecisionReason"],
+        withhuman_collector::keys::KEY_MISSING,
+        "{body}"
     );
 
     let admin = client

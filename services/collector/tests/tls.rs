@@ -57,6 +57,10 @@ async fn serves_over_tls_when_given_a_certificate() {
         .await;
     assert!(plain.is_err(), "plain http must not be served: {plain:?}");
 
+    // A plaintext client does not take the server down.
+    let again = client.get(&url).send().await.expect("TLS still answers");
+    assert_eq!(again.status(), 200);
+
     // The server stops when told to, finishing cleanly.
     let _ = stop.send(());
     tokio::time::timeout(Duration::from_secs(10), server)
