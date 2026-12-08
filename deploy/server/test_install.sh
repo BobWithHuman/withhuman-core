@@ -95,4 +95,20 @@ grep "wazuh.sh failed" "$root5/out" >/dev/null || fail "no message for failing w
 grep "boom" "$root5/out" >/dev/null || fail "wazuh.sh stderr not shown"
 rm -rf "$root5"
 
+# wazuh.sh --dry-run: pinned version, held package, settings on stdout only, nothing touched
+wz="$(mktemp -d)"
+bash "$here/wazuh.sh" --dry-run </dev/null >"$wz/out" 2>"$wz/err" || { cat "$wz/err"; fail "wazuh.sh --dry-run failed"; }
+grep -F "wazuh-manager=4.14.*" "$wz/err" >/dev/null || fail "wazuh dry run lacks the pinned version"
+grep -F "apt-mark hold wazuh-manager" "$wz/err" >/dev/null || fail "wazuh dry run lacks apt-mark hold"
+grep -q "^WITHHUMAN_WAZUH_URL=https://127.0.0.1:55000$" "$wz/out" || fail "wazuh dry run: URL line missing"
+grep -q "^WITHHUMAN_WAZUH_USER=withhuman$" "$wz/out" || fail "wazuh dry run: user line missing"
+grep -Eq "^WITHHUMAN_WAZUH_PASSWORD=.+" "$wz/out" || fail "wazuh dry run: password line missing"
+[ "$(grep -Ec "^WITHHUMAN_WAZUH_(CA_FILE|TLS_SKIP_VERIFY)=" "$wz/out")" = 1 ] || fail "wazuh dry run must print exactly one TLS setting"
+[ "$(grep -vc "^WITHHUMAN_WAZUH_" "$wz/out")" = 0 ] || fail "wazuh.sh printed non-setting lines on stdout"
+# install.sh --with-wazuh --dry-run shows the same commands
+bash "$install_sh" --dry-run --with-wazuh --public-name test.local --jev-key k </dev/null >"$wz/inst" 2>&1 || { cat "$wz/inst"; fail "install --with-wazuh --dry-run failed"; }
+grep -F "wazuh-manager=4.14.*" "$wz/inst" >/dev/null || fail "install dry run lacks wazuh-manager=4.14.*"
+grep -F "apt-mark hold" "$wz/inst" >/dev/null || fail "install dry run lacks apt-mark hold"
+rm -rf "$wz"
+
 echo "PASS: install.sh dry-run"
