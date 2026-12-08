@@ -153,18 +153,22 @@ run chown "root:$svc_user" "$env_file"
 
 # 4. Wazuh
 if [ "$with_wazuh" = 1 ]; then
-    [ -f "$here/wazuh.sh" ] || die "--with-wazuh needs wazuh.sh next to install.sh, and it is missing"
-    if [ "$dry_run" = 1 ]; then
-        echo "[dry-run] bash $here/wazuh.sh   (its WITHHUMAN_WAZUH_* lines go into $env_file); it would run:"
-        bash "$here/wazuh.sh" --dry-run >/dev/null || die "wazuh.sh --dry-run failed"
+    if [ -n "$(env_value WITHHUMAN_WAZUH_URL)" ]; then
+        echo "keeping the existing Wazuh settings in $env_file (run wazuh.sh directly to reconfigure)"
     else
-        wazuh_out="$(bash "$here/wazuh.sh")" || die "wazuh.sh failed (its output is above)"
-        wazuh_lines="$(printf '%s\n' "$wazuh_out" | grep '^WITHHUMAN_WAZUH_' || true)"
-        [ -n "$wazuh_lines" ] || die "wazuh.sh returned no settings"
-        while IFS= read -r line; do
-            sed -i "/^${line%%=*}=/d" "$env_file"
-            echo "$line" >>"$env_file"
-        done <<<"$wazuh_lines"
+        [ -f "$here/wazuh.sh" ] || die "--with-wazuh needs wazuh.sh next to install.sh, and it is missing"
+        if [ "$dry_run" = 1 ]; then
+            echo "[dry-run] bash $here/wazuh.sh   (its WITHHUMAN_WAZUH_* lines go into $env_file); it would run:"
+            bash "$here/wazuh.sh" --dry-run >/dev/null || die "wazuh.sh --dry-run failed"
+        else
+            wazuh_out="$(bash "$here/wazuh.sh")" || die "wazuh.sh failed (its output is above)"
+            wazuh_lines="$(printf '%s\n' "$wazuh_out" | grep '^WITHHUMAN_WAZUH_' || true)"
+            [ -n "$wazuh_lines" ] || die "wazuh.sh returned no settings"
+            while IFS= read -r line; do
+                sed -i "/^${line%%=*}=/d" "$env_file"
+                echo "$line" >>"$env_file"
+            done <<<"$wazuh_lines"
+        fi
     fi
 fi
 

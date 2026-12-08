@@ -34,6 +34,7 @@ done
 [ "$(mode "$root/etc/withhuman/tls")" = "750" ] || fail "tls dir not 0750"
 [ -f "$root/etc/withhuman/tls/ca.pem" ] || fail "ca.pem missing for self-signed cert"
 [ -f "$root/etc/systemd/system/withhuman-server.service" ] || fail "unit not installed"
+grep -qx "PrivateTmp=yes" "$root/etc/systemd/system/withhuman-server.service" || fail "unit missing PrivateTmp=yes"
 
 # the generated cert carries the public name as a SAN
 openssl x509 -in "$root/etc/withhuman/tls/server.crt" -noout -text | grep "DNS:test.local" >/dev/null \
@@ -111,5 +112,32 @@ bash "$install_sh" --dry-run --with-wazuh --public-name test.local --jev-key k <
 grep -F "wazuh-manager=4.14.*" "$wz/inst" >/dev/null || fail "install dry run lacks wazuh-manager=4.14.*"
 grep -F "apt-mark hold" "$wz/inst" >/dev/null || fail "install dry run lacks apt-mark hold"
 rm -rf "$wz"
+
+# --with-wazuh re-run idempotency: when server.env already has WITHHUMAN_WAZUH_URL,
+# install.sh must skip wazuh.sh and keep the existing WITHHUMAN_WAZUH_PASSWORD untouched.
+root6="$(mktemp -d)"
+mkdir -p "$root6/pkg" "$root6/fakebin"
+cp "$here/install.sh" "$here/withhuman-server.service" "$here/server.env.example" "$root6/pkg/"
+: >"$root6/pkg/withhuman-server"
+for c in systemctl useradd chown curl; do printf '#!/bin/sh\nexit 0\n' >"$root6/fakebin/$c"; chmod +x "$root6/fakebin/$c"; done
+cat >"$root6/pkg/wazuh.sh" <<'EOF'
+#!/bin/sh
+echo "WITHHUMAN_WAZUH_URL=https://127.0.0.1:55000"
+echo "WITHHUMAN_WAZUH_USER=withhuman"
+echo "WITHHUMAN_WAZUH_PASSWORD=keep-this-password"
+echo "WITHHUMAN_WAZUH_TLS_SKIP_VERIFY=1"
+EOF
+PATH="$root6/fakebin:$PATH" INSTALL_ROOT="$root6/root" bash "$root6/pkg/install.sh" --with-wazuh --public-name test.local --jev-key k \
+    </dev/null >"$root6/out1" 2>&1 || { cat "$root6/out1"; fail "initial --with-wazuh install failed"; }
+grep -qx "WITHHUMAN_WAZUH_PASSWORD=keep-this-password" "$root6/root/etc/withhuman/server.env" \
+    || fail "initial WITHHUMAN_WAZUH_PASSWORD not written"
+printf '#!/bin/sh\necho should-not-run >&2\nexit 9\n' >"$root6/pkg/wazuh.sh"
+PATH="$root6/fakebin:$PATH" INSTALL_ROOT="$root6/root" bash "$root6/pkg/install.sh" --with-wazuh --public-name test.local \
+    </dev/null >"$root6/out2" 2>&1 || { cat "$root6/out2"; fail "re-run --with-wazuh failed instead of skipping wazuh.sh"; }
+grep -q "keeping the existing Wazuh settings" "$root6/out2" || { cat "$root6/out2"; fail "skip message missing on --with-wazuh re-run"; }
+! grep -q "should-not-run" "$root6/out2" || fail "wazuh.sh ran on --with-wazuh re-run"
+grep -qx "WITHHUMAN_WAZUH_PASSWORD=keep-this-password" "$root6/root/etc/withhuman/server.env" \
+    || fail "WITHHUMAN_WAZUH_PASSWORD changed on --with-wazuh re-run"
+rm -rf "$root6"
 
 echo "PASS: install.sh dry-run"

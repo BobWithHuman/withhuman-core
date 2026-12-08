@@ -39,7 +39,7 @@ tls_line='WITHHUMAN_WAZUH_TLS_SKIP_VERIFY=1'
 tls_why='the Wazuh API certificate is self-signed for localhost, not 127.0.0.1, so the engine skips verification (loopback only)'
 
 if [ "$dry_run" = 1 ]; then
-    run "curl -fsSL https://packages.wazuh.com/key/GPG-KEY-WAZUH | gpg --dearmor > $keyring"
+    run "curl -fsSL --max-time 30 https://packages.wazuh.com/key/GPG-KEY-WAZUH | gpg --dearmor > $keyring"
     run "echo 'deb [signed-by=$keyring] https://packages.wazuh.com/4.x/apt/ stable main' > /etc/apt/sources.list.d/wazuh.list"
     run apt-get update
     run apt-get install -y "wazuh-manager=$wazuh_version"
@@ -49,7 +49,7 @@ if [ "$dry_run" = 1 ]; then
     run "write /var/ossec/etc/shared/default/agent.conf (syscollector hardware/os/packages/processes every 1h; syscheck, rootcheck, sca off)"
     run systemctl enable wazuh-manager
     run systemctl restart wazuh-manager
-    run "wait for $api_url, then create/reset user $api_user with role $role_name through the API"
+    run "wait for $api_url, verify port 55000 is bound to loopback only, then create/reset user $api_user with role $role_name through the API"
     log "$tls_why"
     echo "WITHHUMAN_WAZUH_URL=$api_url"
     echo "WITHHUMAN_WAZUH_USER=$api_user"
@@ -69,7 +69,7 @@ else
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq >&2
     apt-get install -y -qq curl gpg jq ca-certificates >&2
-    curl -fsSL https://packages.wazuh.com/key/GPG-KEY-WAZUH | gpg --dearmor >"$keyring"
+    curl -fsSL --max-time 30 https://packages.wazuh.com/key/GPG-KEY-WAZUH | gpg --dearmor >"$keyring"
     chmod 644 "$keyring"
     echo "deb [signed-by=$keyring] https://packages.wazuh.com/4.x/apt/ stable main" >/etc/apt/sources.list.d/wazuh.list
     apt-get update -qq >&2
@@ -181,14 +181,53 @@ elif [ "$conf_changed" = 1 ]; then
 else
     /var/ossec/bin/wazuh-control start >&2 || true
 fi
+verify_api_loopback_only() {
+    local api_port=55000
+    local bad=""
+    if command -v ss >/dev/null 2>&1; then
+        local ss_out _state _rq _sq local_addr _peer host port
+        ss_out="$(ss -H -tln)" || die "ss failed while verifying Wazuh API listener"
+        while read -r _state _rq _sq local_addr _peer; do
+            [ -n "$local_addr" ] || continue
+            port="${local_addr##*:}"
+            [ "$port" = "$api_port" ] || continue
+            host="${local_addr%:*}"
+            case "$host" in
+                127.0.0.1|127.0.0.1%*|'[::1]'|'::1'|'[::1%'*|'[::ffff:127.0.0.1]'|'::ffff:127.0.0.1') ;;
+                *) bad="${bad:+$bad, }$local_addr" ;;
+            esac
+        done <<<"$ss_out"
+    elif [ -r /proc/net/tcp ] || [ -r /proc/net/tcp6 ]; then
+        local hex_port proc_file _sl local_addr _rem state _rest host port
+        hex_port="$(printf '%04X' "$api_port")"
+        for proc_file in /proc/net/tcp /proc/net/tcp6; do
+            [ -r "$proc_file" ] || continue
+            while read -r _sl local_addr _rem state _rest; do
+                [ "${state^^}" = "0A" ] || continue
+                port="${local_addr##*:}"
+                [ "${port^^}" = "$hex_port" ] || continue
+                host="${local_addr%:*}"
+                case "${host^^}" in
+                    0100007F|7F000001|00000000000000000000000001000000|00000000000000000000000000000001|0000000000000000FFFF00000100007F|00000000000000000000FFFF7F000001) ;;
+                    *) bad="${bad:+$bad, }$proc_file:$local_addr" ;;
+                esac
+            done <"$proc_file"
+        done
+    else
+        die "cannot verify Wazuh API listener: neither ss nor /proc/net/tcp is available"
+    fi
+    [ -z "$bad" ] || die "Wazuh API port $api_port is listening on a non-loopback address ($bad); check $api_conf"
+}
+
 log "waiting for the Wazuh API at $api_url ..."
 ready=0
 for _ in $(seq 1 90); do
-    code="$(curl -sk -o /dev/null -w '%{http_code}' "$api_url/" || true)"
+    code="$(curl -sSk --max-time 5 -o /dev/null -w '%{http_code}' "$api_url/" || true)"
     if [ "$code" != 000 ]; then ready=1; break; fi
     sleep 2
 done
 [ "$ready" = 1 ] || die "the Wazuh API did not answer within 3 minutes"
+verify_api_loopback_only
 
 # Secrets never go into argv (any local user can read /proc/*/cmdline): the bearer token
 # goes in through a curl config stream, the JSON body through stdin, and the password
@@ -196,17 +235,17 @@ done
 api() { # api METHOD PATH [JSON]; prints the body, fails on HTTP >= 400
     local method="$1" path="$2" body="${3-}"
     if [ -n "$body" ]; then
-        printf '%s' "$body" | curl -sk --fail-with-body -X "$method" \
+        printf '%s' "$body" | curl -sSk --max-time 30 --fail-with-body -X "$method" \
             --config <(printf 'header = "Authorization: Bearer %s"\n' "$token") \
             -H 'Content-Type: application/json' -d @- "$api_url$path"
     else
-        curl -sk --fail-with-body -X "$method" \
+        curl -sSk --max-time 30 --fail-with-body -X "$method" \
             --config <(printf 'header = "Authorization: Bearer %s"\n' "$token") "$api_url$path"
     fi
 }
 
 # 4. admin token -> account
-token="$(curl -sk --fail-with-body -X POST --config <(printf 'user = "%s:%s"\n' "$admin_user" "$admin_password") \
+token="$(curl -sSk --max-time 30 --fail-with-body -X POST --config <(printf 'user = "%s:%s"\n' "$admin_user" "$admin_password") \
     "$api_url/security/user/authenticate?raw=true")" \
     || die "could not log in to the Wazuh API as '$admin_user'; if its password was changed, run with WAZUH_ADMIN_USER and WAZUH_ADMIN_PASSWORD set"
 

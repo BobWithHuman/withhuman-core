@@ -12,6 +12,7 @@ RestartSec=5
 LimitNOFILE=65536
 NoNewPrivileges=yes
 ProtectSystem=strict
+PrivateTmp=yes
 ReadWritePaths=/var/lib/withhuman
 
 [Install]

@@ -56,7 +56,9 @@ On macOS you can also install it with Homebrew: `brew install --cask bobwithhuma
 ### Install on a company server
 
 Download `withhuman-server-linux-x86_64.tar.gz` (and its `.sha256`) from the
-[latest release](https://github.com/BobWithHuman/withhuman-core/releases/latest), then on the server:
+[latest release](https://github.com/BobWithHuman/withhuman-core/releases/latest) (tag builds attach
+the archive to a draft release; `/releases/latest` serves it once the release is published), then on
+the server:
 
 ```bash
 sha256sum -c withhuman-server-linux-x86_64.tar.gz.sha256
@@ -66,6 +68,15 @@ sudo ./install.sh --with-wazuh --public-name engine.example.com
 
 The installer prints the values the security owner needs (server address, admin token, viewer
 database password). Hand them over as printed.
+
+- **TLS certificates:** Without `--cert` and `--key`, the installer generates a self-signed
+  certificate and writes `/etc/withhuman/tls/ca.pem`. Every client PC (the app and agent hooks)
+  must trust that CA. Passing a trusted certificate with `--cert` and `--key` avoids extra client
+  CA setup; where hooks do not yet offer a custom CA flag, use a trusted certificate or install
+  `ca.pem` into the OS trust store.
+- **Upgrades:** Unpack the new release archive and re-run `sudo ./install.sh`. It replaces the
+  binary and restarts `withhuman-server` while keeping the existing `server.env`, certificates, and
+  Wazuh configuration.
 
 ## Judging
 
