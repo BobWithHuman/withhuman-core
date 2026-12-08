@@ -89,9 +89,9 @@ pilot users with one script.
    `install.sh` enables and starts `withhuman-server` (and `wazuh-manager` with `--with-wazuh`),
    waits for `https://127.0.0.1:8080/healthz`, and prints the Collector URL, PostgreSQL viewer URL,
    viewer password, admin token, and firewall ports (`8080`, `15432`, and `1514`/`1515` for new
-   Wazuh agents; keep `55000`, `8081`, `8082`, and `9000` closed). Wazuh agents enroll only with
-   the password in `/var/ossec/etc/authd.pass` (printed in the summary; set
-   `WAZUH_REGISTRATION_PASSWORD` with `WAZUH_MANAGER` when installing each agent). On a closed
+   Wazuh agents; keep `55000`, `8081`, `8082`, and `9000` closed). Optional
+   `--wazuh-enroll-password`: use it when untrusted machines can reach port 1515; agents then
+   enroll only with the password printed in the summary (`WAZUH_REGISTRATION_PASSWORD`). On a closed
    network, pass the manager package instead of `--with-wazuh`:
    `--wazuh-package wazuh-manager_4.14.x-1_amd64.deb` (`jq`, `curl` and the package's
    dependencies must already be installed). To use an existing company
@@ -154,10 +154,10 @@ pilot users with one script.
    ```
 
    Employees read only their own sessions via `GET /v1/me/sessions` with `Authorization: Bearer <whk_key>`.
-   The admin API (`/v1/admin/...`) answers only the addresses in `WITHHUMAN_ADMIN_ALLOW_FROM`
-   (this server by default; add the officer's PC with `install.sh --admin-from 10.0.0.5`, or use an
-   SSH tunnel), and every admin request is logged to the journal:
-   `journalctl -u withhuman-server | grep withhuman::audit`.
+   The admin API (`/v1/admin/...`) takes the admin token from anywhere. Optional
+   `install.sh --admin-from 10.0.0.5,192.168.10.0/24`: use it when the Collector port is reachable
+   beyond the security officers' PCs; other addresses then get 404. Every admin request is logged
+   to the journal: `journalctl -u withhuman-server | grep withhuman::audit`.
 
 5. **Switch or test Jev at runtime (no restart).** Security officers can inspect, probe, switch
    (TypeSafe <-> local/GPU Jev, model, timeout, custom `ca_cert_pem`), or reset Jev at runtime;
@@ -180,8 +180,7 @@ pilot users with one script.
 
 6. **Upgrades.** Unpack the new release archive and re-run `sudo ./install.sh`. It replaces the
    binary and restarts `withhuman-server` while keeping the existing `server.env`, certificates,
-   `jev.json`, and Wazuh configuration. A `server.env` without `WITHHUMAN_ADMIN_ALLOW_FROM`
-   allows the admin API from this server only; add `--admin-from` on the upgrade run if needed.
+   `jev.json`, and Wazuh configuration.
 
 <details>
 <summary>Copy-paste prompt to delegate server installation to a coding agent</summary>
