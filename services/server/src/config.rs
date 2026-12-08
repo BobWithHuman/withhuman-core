@@ -17,6 +17,7 @@ const DEFAULT_PG_PORT: u16 = 15432;
 /// Where the inner services listen: loopback only, whatever the environment says.
 const DECISION_ADDR: &str = "127.0.0.1:8082";
 const GENERATOR_ADDR: &str = "127.0.0.1:8081";
+const EXT_AUTHZ_ADDR: &str = "127.0.0.1:9000";
 
 /// A certificate and its private key, as PEM files.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,7 +141,8 @@ fn tls_files(
 
 /// Puts the server's own addresses, URLs and token into the three services' settings, over
 /// whatever the environment gave them: the inner services only listen on loopback and take
-/// nothing but the internal token, and the Collector has no shared state.
+/// nothing but the internal token, the Collector's extAuthz port (plaintext, for a gateway this
+/// server does not run) is pinned to loopback too, and the Collector has no shared state.
 pub fn apply(
     config: &ServerConfig,
     decision: &mut DecisionConfig,
@@ -152,6 +154,7 @@ pub fn apply(
     generator.bind_address = GENERATOR_ADDR.parse().expect("loopback address is valid");
     generator.decision_url = format!("http://{DECISION_ADDR}");
     collector.bind_address = config.public_addr;
+    collector.ext_authz_address = EXT_AUTHZ_ADDR.parse().expect("loopback address is valid");
     collector.generator_url = format!("http://{GENERATOR_ADDR}");
     collector.redis_url = None;
     collector.require_key = config.require_key;
@@ -200,6 +203,7 @@ mod tests {
         generator.decision_url = "http://decision.example:8082".into();
         let mut collector = CollectorConfig {
             bind_address: open("0.0.0.0:8083"),
+            ext_authz_address: open("0.0.0.0:9000"),
             generator_url: "http://generator.example:8081".into(),
             redis_url: Some("redis://cache.example".into()),
             ..CollectorConfig::default()
@@ -251,6 +255,7 @@ mod tests {
         assert_eq!(g.decision_url, "http://127.0.0.1:8082");
         assert_eq!(c.generator_url, "http://127.0.0.1:8081");
         assert_eq!(c.bind_address.to_string(), "127.0.0.1:8080");
+        assert!(c.ext_authz_address.ip().is_loopback());
         assert!(c.redis_url.is_none() && c.require_key);
         for token in [&d.internal_token, &g.internal_token, &c.internal_token] {
             assert_eq!(token.as_deref(), Some("inner"));
