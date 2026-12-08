@@ -89,14 +89,22 @@ pilot users with one script.
    `install.sh` enables and starts `withhuman-server` (and `wazuh-manager` with `--with-wazuh`),
    waits for `https://127.0.0.1:8080/healthz`, and prints the Collector URL, PostgreSQL viewer URL,
    viewer password, admin token, and firewall ports (`8080`, `15432`, and `1514`/`1515` for new
-   Wazuh agents; keep `55000`, `8081`, `8082`, and `9000` closed). To use an existing company
+   Wazuh agents; keep `55000`, `8081`, `8082`, and `9000` closed). Wazuh agents enroll only with
+   the password in `/var/ossec/etc/authd.pass` (printed in the summary; set
+   `WAZUH_REGISTRATION_PASSWORD` with `WAZUH_MANAGER` when installing each agent). On a closed
+   network, pass the manager package instead of `--with-wazuh`:
+   `--wazuh-package wazuh-manager_4.14.x-1_amd64.deb` (`jq`, `curl` and the package's
+   dependencies must already be installed). To use an existing company
    Wazuh manager instead, omit `--with-wazuh` and add `WITHHUMAN_WAZUH_URL`,
    `WITHHUMAN_WAZUH_USER`, `WITHHUMAN_WAZUH_PASSWORD`, and `WITHHUMAN_WAZUH_CA_FILE` to
    `/etc/withhuman/server.env`, then restart `withhuman-server`.
 
 3. **Certificates.** Passing a public or corporate PKI certificate with `--cert PEM --key PEM`
    avoids client CA setup. Without them, `install.sh` generates a 2-tier self-signed CA
-   (`/etc/withhuman/tls/ca.pem`, `ca.key` deleted immediately) and leaf certificate; distribute
+   (`/etc/withhuman/tls/ca.pem`; `ca.key` kept root-only, and the CA's name constraints let it
+   sign for this server's name alone) and leaf certificate. `sudo ./install.sh --renew-cert`
+   re-issues the leaf (825 days) from that CA with no PC changes; when `ca.key` is missing or the
+   CA expires within 30 days, `--renew-cert --new-ca` makes a new CA to distribute again. Distribute
    `ca.pem` once into client OS trust stores (for Claude Code HTTP hooks on self-signed CAs, also
    set `NODE_EXTRA_CA_CERTS=<path-to-ca.pem>`):
 
@@ -135,8 +143,21 @@ pilot users with one script.
    #     curl -fsSL https://raw.githubusercontent.com/BobWithHuman/withhuman-core/main/deploy/client/setup-project.sh | bash
    ```
 
-   Security officers read all sessions directly from PostgreSQL (`withhuman_viewer`, TLS required);
-   employees read only their own sessions via `GET /v1/me/sessions` with `Authorization: Bearer <whk_key>`.
+   Security officers read all sessions directly from PostgreSQL (`withhuman_viewer`, TLS required)
+   with a certificate-checking address, never `sslmode=require`:
+
+   ```text
+   # self-signed CA (copy /etc/withhuman/tls/ca.pem to the officer's PC, or install it and use sslrootcert=system)
+   postgres://withhuman_viewer@<server>:15432/withhuman?sslmode=verify-full&sslrootcert=/path/to/ca.pem
+   # --cert/--key from a CA the PC already trusts
+   postgres://withhuman_viewer@<server>:15432/withhuman?sslmode=verify-full&sslrootcert=system
+   ```
+
+   Employees read only their own sessions via `GET /v1/me/sessions` with `Authorization: Bearer <whk_key>`.
+   The admin API (`/v1/admin/...`) answers only the addresses in `WITHHUMAN_ADMIN_ALLOW_FROM`
+   (this server by default; add the officer's PC with `install.sh --admin-from 10.0.0.5`, or use an
+   SSH tunnel), and every admin request is logged to the journal:
+   `journalctl -u withhuman-server | grep withhuman::audit`.
 
 5. **Switch or test Jev at runtime (no restart).** Security officers can inspect, probe, switch
    (TypeSafe <-> local/GPU Jev, model, timeout, custom `ca_cert_pem`), or reset Jev at runtime;
@@ -159,7 +180,8 @@ pilot users with one script.
 
 6. **Upgrades.** Unpack the new release archive and re-run `sudo ./install.sh`. It replaces the
    binary and restarts `withhuman-server` while keeping the existing `server.env`, certificates,
-   `jev.json`, and Wazuh configuration.
+   `jev.json`, and Wazuh configuration. A `server.env` without `WITHHUMAN_ADMIN_ALLOW_FROM`
+   allows the admin API from this server only; add `--admin-from` on the upgrade run if needed.
 
 <details>
 <summary>Copy-paste prompt to delegate server installation to a coding agent</summary>
