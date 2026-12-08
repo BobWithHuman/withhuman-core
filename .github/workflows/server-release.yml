@@ -1,0 +1,68 @@
+name: Server Release
+
+# Builds the company-server engine (withhuman-server) as one Linux x86_64 tarball.
+# A v* tag attaches it to the release; a manual run only keeps it as a workflow artifact.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build withhuman-server
+    # The oldest runner image on offer, so the binary needs the lowest glibc and runs on older servers.
+    runs-on: ubuntu-22.04
+    permissions:
+      # Needed to upload to the release on a tag push.
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build the server binary
+        run: cargo build -p withhuman-server --release --features bundled
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          name=withhuman-server-linux-x86_64
+          mkdir "$name"
+          cp target/release/withhuman-server "$name/"
+          # The installer and its unit, env example and helpers sit next to the binary.
+          cp deploy/server/install.sh deploy/server/wazuh.sh \
+             deploy/server/withhuman-server.service deploy/server/server.env.example "$name/"
+          chmod +x "$name/withhuman-server" "$name/install.sh" "$name/wazuh.sh"
+          # Pack the folder's files at the archive root so `tar xzf` leaves them in the current directory.
+          tar -C "$name" -czf "$name.tar.gz" .
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          cat "$name.tar.gz.sha256"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: withhuman-server-linux-x86_64
+          path: |
+            withhuman-server-linux-x86_64.tar.gz
+            withhuman-server-linux-x86_64.tar.gz.sha256
+          if-no-files-found: error
+
+      - name: Attach to the release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # The viewer repository's release job puts the personal apps on the same tag, so create the
+          # release only if it is not there yet, and overwrite our own files on a re-run.
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --draft --title "$GITHUB_REF_NAME" --notes ""
+          fi
+          gh release upload "$GITHUB_REF_NAME" \
+            withhuman-server-linux-x86_64.tar.gz \
+            withhuman-server-linux-x86_64.tar.gz.sha256 --clobber

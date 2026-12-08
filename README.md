@@ -53,6 +53,20 @@ Download the app for your OS from the [latest release](https://github.com/BobWit
 
 On macOS you can also install it with Homebrew: `brew install --cask bobwithhuman/tap/withhuman`.
 
+### Install on a company server
+
+Download `withhuman-server-linux-x86_64.tar.gz` (and its `.sha256`) from the
+[latest release](https://github.com/BobWithHuman/withhuman-core/releases/latest), then on the server:
+
+```bash
+sha256sum -c withhuman-server-linux-x86_64.tar.gz.sha256
+tar xzf withhuman-server-linux-x86_64.tar.gz
+sudo ./install.sh --with-wazuh --public-name engine.example.com
+```
+
+The installer prints the values the security owner needs (server address, admin token, viewer
+database password). Hand them over as printed.
+
 ## Judging
 
 The engine asks a decision model, Jev, what caused each call and whether it goes against what you
