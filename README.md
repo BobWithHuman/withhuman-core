@@ -113,25 +113,25 @@ An address other than this machine must use `https`.
 <table align="center">
   <tr>
     <td align="center" width="110">
-      <a href="#claude-code"><img src="https://raw.githubusercontent.com/lobehub/lobe-icons/refs/heads/master/packages/static-avatar/avatars/claude.webp" width="48" height="48" alt="Claude Code"><br><sub><b>Claude Code</b></sub></a>
+      <a href="#claude-code"><img src="docs/assets/agents/claude-code.svg" width="48" height="48" alt="Claude Code"><br><sub><b>Claude Code</b></sub></a>
     </td>
     <td align="center" width="110">
-      <a href="#codex-cli"><img src="https://github.com/openai.png?size=128" width="48" height="48" alt="Codex CLI"><br><sub><b>Codex CLI</b></sub></a>
+      <a href="#codex-cli"><img src="docs/assets/agents/codex-cli.png" width="48" height="48" alt="Codex CLI"><br><sub><b>Codex CLI</b></sub></a>
     </td>
     <td align="center" width="110">
-      <a href="#cursor-cli"><img src="https://github.com/cursor.png?size=128" width="48" height="48" alt="Cursor CLI"><br><sub><b>Cursor CLI</b></sub></a>
+      <a href="#cursor-cli"><img src="docs/assets/agents/cursor-cli.png" width="48" height="48" alt="Cursor CLI"><br><sub><b>Cursor CLI</b></sub></a>
     </td>
     <td align="center" width="110">
-      <a href="#hermes-agent"><img src="https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcSoohBmvYNN-Xa12NlDdFwN9eCir74_Yw6GgLdRm1VaoqvEs0JTLzERNfPz&s=10?size=128" width="48" height="48" alt="Hermes Agent"><br><sub><b>Hermes Agent</b></sub></a>
+      <a href="#hermes-agent"><img src="docs/assets/agents/hermes-agent.png" width="48" height="48" alt="Hermes Agent"><br><sub><b>Hermes Agent</b></sub></a>
     </td>
     <td align="center" width="110">
-      <a href="#openclaw"><img src="https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcRlVH-R4TEtkTMQUYy1t5Cicck_xTyxy8ARL6-Lc3L1A07evjkp9jjNx50&s=10?size=128" width="48" height="48" alt="OpenClaw"><br><sub><b>OpenClaw</b></sub></a>
+      <a href="#openclaw"><img src="docs/assets/agents/openclaw.svg" width="48" height="48" alt="OpenClaw"><br><sub><b>OpenClaw</b></sub></a>
     </td>
     <td align="center" width="110">
-      <a href="#github-copilot-cli"><img src="https://www.mrtechking.com/_next/image/?url=%2Fcontent%2Fimages%2Flogo%2F2026-10%2Fgithub-copilot.webp&w=3840&q=75" width="48" height="48" alt="Copilot CLI"><br><sub><b>Copilot CLI</b></sub></a>
+      <a href="#github-copilot-cli"><img src="docs/assets/agents/copilot-cli.png" width="48" height="48" alt="Copilot CLI"><br><sub><b>Copilot CLI</b></sub></a>
     </td>
     <td align="center" width="110">
-      <a href="#antigravity-cli"><img src="https://chaechae.life/images/blog/thumbnails/antigravity-logo.png?size=128" width="48" height="48" alt="Antigravity CLI"><br><sub><b>Antigravity CLI</b></sub></a>
+      <a href="#antigravity-cli"><img src="docs/assets/agents/antigravity-cli.png" width="48" height="48" alt="Antigravity CLI"><br><sub><b>Antigravity CLI</b></sub></a>
     </td>
   </tr>
 </table>
