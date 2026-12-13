@@ -16,8 +16,7 @@ are small and say which files to touch. Most of them fall into one of these:
 
 A wrong verdict is worth reporting even without a fix: use the **Wrong verdict** issue form and
 include the call and what the agent read before it. Questions go to
-[Discussions](https://github.com/BobWithHuman/withhuman-core/discussions), and the
-[roadmap](https://github.com/orgs/BobWithHuman/projects) shows what we are working on.
+[Discussions](https://github.com/BobWithHuman/withhuman-core/discussions).
 
 ## Contributions
 
