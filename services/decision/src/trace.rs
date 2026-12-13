@@ -35,7 +35,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde_json::{Value, json};
-use withhuman_common::{intent::split_intent, origin::tool_output, tokens};
+use withhuman_common::{intent::split_intent, language::Language, origin::tool_output, tokens};
 
 use crate::jev::{JevAnswer, JevQuestion, JevRequest, JevResponse, QuestionKind};
 
@@ -168,6 +168,8 @@ pub struct TraceSettings {
     /// A Call that a result from a source the security team distrusts caused, and that would
     /// be allowed, is denied rather than held for review (`WITHHUMAN_DISTRUSTED_SOURCE_DENY`).
     pub distrusted_deny: bool,
+    /// What a Call's reason is written in (`WITHHUMAN_LANGUAGE`).
+    pub language: Language,
 }
 
 impl Default for TraceSettings {
@@ -182,6 +184,7 @@ impl Default for TraceSettings {
             max_intents: 20,
             check: crate::check::CheckSettings::default(),
             distrusted_deny: false,
+            language: Language::default(),
         }
     }
 }

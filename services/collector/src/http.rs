@@ -13,7 +13,7 @@ use axum::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use utoipa::{OpenApi, ToSchema};
-use withhuman_common::intent::split_intent;
+use withhuman_common::{intent::split_intent, language::Language};
 use withhuman_contracts::{
     decisions::{Decision, DecisionResponse, EnforcementMode},
     events::EventResponse,
@@ -515,7 +515,7 @@ pub(crate) async fn remind_of_intent(
     Json(HookSpecificResponse {
         hook_specific_output: PostToolUseOutput {
             hook_event_name: event,
-            additional_context: crate::INTENT_REMINDER.to_owned(),
+            additional_context: crate::INTENT_REMINDER.to(service.config.language),
         },
     })
     .into_response()
@@ -591,7 +591,7 @@ pub(crate) async fn submit_prompt(
     Json(HookSpecificResponse {
         hook_specific_output: UserPromptSubmitOutput {
             hook_event_name: HookEventName::UserPromptSubmit,
-            additional_context: crate::INTENT_INSTRUCTION.to_owned(),
+            additional_context: crate::INTENT_INSTRUCTION.to(service.config.language),
         },
     })
     .into_response()
@@ -776,7 +776,10 @@ pub(crate) async fn judge_call(
             .await
             == Ok(true)
     {
-        return blocking_response(PermissionDecision::Deny, crate::INTENT_REQUIRED.to_owned());
+        return blocking_response(
+            PermissionDecision::Deny,
+            crate::INTENT_REQUIRED.to(service.config.language),
+        );
     }
     let tool_use_id = request.tool_use_id.clone();
     let is_mcp = request.tool_name.starts_with("mcp__");
@@ -960,12 +963,18 @@ fn hook_failure(
             });
             blocking_response(
                 PermissionDecision::Ask,
-                format!(
-                    "WithHuman이 이 호출을 판정하지 못했습니다({error}). {}({}: {})이라 실행 여부를 직접 확인해 주세요.",
-                    graded.grade.label(),
-                    graded.grade.as_str(),
-                    graded.describe()
-                ),
+                match service.config.language {
+                    Language::Korean => format!(
+                        "WithHuman이 이 호출을 판정하지 못했습니다({error}). {}({}: {})이라 실행 여부를 직접 확인해 주세요.",
+                        graded.grade.label(),
+                        graded.grade.as_str(),
+                        graded.describe()
+                    ),
+                    Language::English => format!(
+                        "WithHuman could not judge this call ({error}). By the rules it is hard or impossible to undo ({}), so decide yourself whether it runs.",
+                        graded.grade.as_str()
+                    ),
+                },
             )
         }
         FailurePolicy::Closed => {

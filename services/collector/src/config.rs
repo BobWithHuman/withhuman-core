@@ -1,6 +1,9 @@
 use std::{env, io, net::SocketAddr, time::Duration};
 
-use withhuman_common::profile::{Profile, personal};
+use withhuman_common::{
+    language::Language,
+    profile::{Profile, personal},
+};
 use withhuman_contracts::events::EnforcementMode;
 
 const DEFAULT_BIND_ADDRESS: &str = "0.0.0.0:8080";
@@ -35,6 +38,8 @@ pub struct CollectorConfig {
     pub enforcement_mode: EnforcementMode,
     pub failure_policy: FailurePolicy,
     pub review_policy: ReviewPolicy,
+    /// What the people and their agents are written to in (`WITHHUMAN_LANGUAGE`).
+    pub language: Language,
     pub enforce_mcp_at_hook: bool,
     pub watch_paths: Vec<String>,
     pub verdict_capacity: usize,
@@ -78,6 +83,7 @@ impl Default for CollectorConfig {
             enforcement_mode: EnforcementMode::Enforce,
             failure_policy: FailurePolicy::Closed,
             review_policy: ReviewPolicy::Deny,
+            language: Language::default(),
             enforce_mcp_at_hook: false,
             watch_paths: Vec::new(),
             verdict_capacity: 10_000,
@@ -185,6 +191,7 @@ impl CollectorConfig {
                 "ask" => Some(ReviewPolicy::Ask),
                 _ => None,
             })?,
+            language: Language::from_env()?,
             enforce_mcp_at_hook: mcp_at_hook(
                 personal,
                 env::var("WITHHUMAN_MCP_ENFORCE").ok().as_deref(),

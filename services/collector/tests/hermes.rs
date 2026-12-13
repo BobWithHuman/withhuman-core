@@ -529,7 +529,7 @@ async fn judges_a_hermes_turn_as_a_claude_code_turn() {
     .await;
     assert_eq!(
         body["hookSpecificOutput"]["additionalContext"],
-        INTENT_INSTRUCTION
+        INTENT_INSTRUCTION.ko
     );
     send(
         &app,
@@ -618,7 +618,7 @@ async fn sends_a_call_back_for_its_intent_and_spares_a_subagent() {
     assert_eq!(body["hookSpecificOutput"]["permissionDecision"], "deny");
     assert_eq!(
         body["hookSpecificOutput"]["permissionDecisionReason"],
-        INTENT_REQUIRED
+        INTENT_REQUIRED.ko
     );
 
     // A subagent's turn states no intent of its own and is not sent back for one.

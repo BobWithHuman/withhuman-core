@@ -310,17 +310,21 @@ fn session(input: &CursorHookInput) -> Result<(String, Option<String>), Rejectio
 /// Every pass the model opens with the marker is a line of its own, so a newline before each
 /// marker but the first restores what the engine reads.
 fn passes(text: &str) -> String {
-    let mut restored = String::with_capacity(text.len() + 8);
-    for (index, part) in text.split(withhuman_common::intent::MARKER).enumerate() {
-        if index > 0 {
-            if !restored.is_empty() && !restored.ends_with('\n') {
-                restored.push('\n');
+    let mut text = text.to_owned();
+    for marker in withhuman_common::intent::MARKERS {
+        let mut restored = String::with_capacity(text.len() + 8);
+        for (index, part) in text.split(marker).enumerate() {
+            if index > 0 {
+                if !restored.is_empty() && !restored.ends_with('\n') {
+                    restored.push('\n');
+                }
+                restored.push_str(marker);
             }
-            restored.push_str(withhuman_common::intent::MARKER);
+            restored.push_str(part);
         }
-        restored.push_str(part);
+        text = restored;
     }
-    restored
+    text
 }
 
 /// Names one answer of a turn. Cursor gives an answer no id of its own, so it is named after

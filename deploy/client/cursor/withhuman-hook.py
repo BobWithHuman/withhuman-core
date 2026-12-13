@@ -77,8 +77,8 @@ SHELL_TOOL = "Shell"
 # A subagent's transcript sits in the folder of the session it was spawned from.
 SUBAGENTS = "subagents"
 # What opens the line the engine asks the model to state the turn's intent in
-# (`withhuman_common::intent::MARKER`).
-INTENT_MARKER = "[의도]"
+# (`withhuman_common::intent::MARKERS`), in each of its languages.
+INTENT_MARKERS = ("[의도]", "[Intent]")
 # Events before which the turn's intent is read from the transcript: the two a call is judged
 # on, and the turn's answer, which in Cursor's editor carries only the last of its passes.
 INTENT_EVENTS = ("preToolUse", "beforeMCPExecution", "afterAgentResponse")
@@ -179,9 +179,10 @@ def intent_of(text):
     line = text.split("\n", 1)[0].rstrip("\r").strip()
     if line.startswith("**"):
         line = line[2:]
-    if not line.startswith(INTENT_MARKER):
+    marker = next((marker for marker in INTENT_MARKERS if line.startswith(marker)), None)
+    if marker is None:
         return None
-    intent = line[len(INTENT_MARKER):].lstrip("*").lstrip().lstrip(":：")
+    intent = line[len(marker):].lstrip("*").lstrip().lstrip(":：")
     if intent.endswith("**"):
         intent = intent[:-2]
     return intent.strip() or None
@@ -429,7 +430,7 @@ class CursorBridge(bridge.Bridge):
                 return turn
             body = {field: event[field] for field in INTENT_FIELDS if field in event}
             body.update(hook_event_name="afterAgentResponse",
-                        text=f"{INTENT_MARKER} {intent}",
+                        text=f"{INTENT_MARKERS[0]} {intent}",
                         withhuman_intent_source="transcript")
             try:
                 collector.post("afterAgentResponse", body)

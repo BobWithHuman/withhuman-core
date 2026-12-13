@@ -31,3 +31,15 @@ fn ignores_text_without_a_leading_intent() {
     assert_eq!(split_intent("[의도]\n본문"), None);
     assert_eq!(split_intent(""), None);
 }
+
+#[test]
+fn reads_the_line_in_english_too() {
+    assert_eq!(
+        split_intent("**[Intent]**: Fix the login bug (confidence: high)\nOn it.\n"),
+        Some(IntentLine {
+            intent: "Fix the login bug (confidence: high)",
+            rest: "On it.\n",
+        })
+    );
+    assert_eq!(split_intent("Intent: fix the login bug"), None);
+}

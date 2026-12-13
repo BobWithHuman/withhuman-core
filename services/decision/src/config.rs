@@ -1,6 +1,9 @@
 use std::{env, io, net::SocketAddr, time::Duration};
 
-use withhuman_common::profile::{Profile, personal};
+use withhuman_common::{
+    language::Language,
+    profile::{Profile, personal},
+};
 use withhuman_contracts::decisions::Decision;
 
 use crate::{
@@ -134,6 +137,7 @@ impl DecisionConfig {
             max_intents: parse_range("WITHHUMAN_TRACE_MAX_INTENTS", defaults.max_intents, 1, 200)?,
             check: check_settings()?,
             distrusted_deny: flag("WITHHUMAN_DISTRUSTED_SOURCE_DENY")?,
+            language: Language::from_env()?,
         };
         let mock_decision = match env::var("MOCK_DECISION")
             .unwrap_or_else(|_| "ALLOW".into())

@@ -432,7 +432,7 @@ async fn adds_the_intent_instruction_to_prompts() {
         body,
         json!({"hookSpecificOutput":{
             "hookEventName":"UserPromptSubmit",
-            "additionalContext":withhuman_collector::INTENT_INSTRUCTION
+            "additionalContext":withhuman_collector::INTENT_INSTRUCTION.ko
         }})
     );
 
@@ -563,7 +563,7 @@ async fn asks_a_turn_for_its_intent_before_its_first_call() {
     assert_eq!(decision(&asked), "deny");
     assert_eq!(
         asked["hookSpecificOutput"]["permissionDecisionReason"],
-        withhuman_collector::INTENT_REQUIRED
+        withhuman_collector::INTENT_REQUIRED.ko
     );
     // Asked once: an agent that still states no intent is judged as usual.
     let (_, judged) = send(pre_tool_request("Read", "t2")).await;
@@ -604,6 +604,49 @@ async fn asks_a_turn_for_its_intent_before_its_first_call() {
     assert_eq!(calls, ["t2", "t3", "t4"]);
 }
 
+/// An engine set to English asks for the intent in English, and reads the line it asked for.
+#[tokio::test]
+async fn an_english_engine_asks_for_the_intent_in_english() {
+    let config = CollectorConfig {
+        intent_wait: Duration::from_millis(50),
+        language: withhuman_common::language::Language::English,
+        ..CollectorConfig::default()
+    };
+    let app = test_app(config, Arc::new(RecordingGenerator::allow()));
+    let send = |request| {
+        let app = app.clone();
+        async move { response_json(app.oneshot(request).await.unwrap()).await.1 }
+    };
+    let prompt = || {
+        json_request(
+            "/v1/hooks/UserPromptSubmit",
+            json!({"session_id":"s1","prompt":"fix the login bug"}),
+        )
+    };
+    assert_eq!(
+        send(prompt()).await["hookSpecificOutput"]["additionalContext"],
+        withhuman_collector::INTENT_INSTRUCTION.en
+    );
+    let asked = send(pre_tool_request("Read", "t1")).await;
+    assert_eq!(
+        asked["hookSpecificOutput"]["permissionDecisionReason"],
+        withhuman_collector::INTENT_REQUIRED.en
+    );
+
+    send(prompt()).await;
+    let shown = send(json_request(
+        "/v1/hooks/MessageDisplay",
+        json!({"session_id":"s1","message_id":"m1","index":0,
+               "delta":"[Intent] Wants the login bug fixed\nOn it.","final":true}),
+    ))
+    .await;
+    let shown = shown["hookSpecificOutput"]["displayContent"]
+        .as_str()
+        .unwrap();
+    assert!(!shown.contains("Intent"), "{shown}");
+    assert_eq!(send(pre_tool_request("Read", "t2")).await, Value::Null);
+}
+
 /// The agent's own plan and status tools are not asked for the turn's intent and do not use up
 /// the ask: Copilot calls `report_intent` (a `TodoWrite`) first among its tool calls, before its
 /// `[의도]` line, and the turn's first real Call is the one turned back (#299).
@@ -640,12 +683,12 @@ async fn a_plan_or_status_call_neither_waits_for_the_intent_nor_uses_up_the_ask(
     .await;
     assert_eq!(
         mcp["hookSpecificOutput"]["permissionDecisionReason"],
-        withhuman_collector::INTENT_REQUIRED
+        withhuman_collector::INTENT_REQUIRED.ko
     );
     let (_, asked) = send(pre_tool_request("Read", "t2")).await;
     assert_eq!(
         asked["hookSpecificOutput"]["permissionDecisionReason"],
-        withhuman_collector::INTENT_REQUIRED
+        withhuman_collector::INTENT_REQUIRED.ko
     );
     let events = generator.events.lock().unwrap();
     let calls: Vec<&str> = events
@@ -722,7 +765,7 @@ async fn reminds_a_turn_without_an_intent_through_a_tool_result() {
         )
     };
     let reminder = json!({"hookSpecificOutput":{
-        "hookEventName":"PostToolUse","additionalContext":withhuman_collector::INTENT_REMINDER
+        "hookEventName":"PostToolUse","additionalContext":withhuman_collector::INTENT_REMINDER.ko
     }});
 
     send(json_request(

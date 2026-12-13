@@ -1063,7 +1063,7 @@ async fn keeps_the_codex_hook_with_every_event() {
     .await;
     assert_eq!(
         body["hookSpecificOutput"]["additionalContext"],
-        INTENT_INSTRUCTION
+        INTENT_INSTRUCTION.ko
     );
 
     // The bridge sends the turn's message, with its intent line, before the call.
@@ -1144,7 +1144,7 @@ async fn reports_a_failed_call_and_reminds_through_codexs_post_hook() {
     assert_eq!(body["hookSpecificOutput"]["hookEventName"], "PostToolUse");
     assert_eq!(
         body["hookSpecificOutput"]["additionalContext"],
-        INTENT_REMINDER
+        INTENT_REMINDER.ko
     );
     let events = generator.events.lock().unwrap();
     let NormalizedEvent::PostToolUseFailure(failure) = &events[1] else {

@@ -272,6 +272,14 @@ class CursorHookTest(unittest.TestCase):
         self.assertEqual(intent["session_id"], "conv-1")
         self.assertEqual(intent["withhuman_intent_source"], "transcript")
 
+    def test_reads_an_intent_stated_in_english(self):
+        path = self.transcript(self.said("user", "q"),
+                               self.said("assistant", "[Intent] Wants a one-line summary"))
+        Collector.answers["preToolUse"] = decision("allow")
+        self.hook("preToolUse", {"tool_name": "Read", "tool_use_id": "c1",
+                                 "tool_input": {}, "transcript_path": path})
+        self.assertIn("Wants a one-line summary", self.sent("afterAgentResponse")[0]["text"])
+
     def test_sends_a_turns_intent_once(self):
         path = self.transcript(self.said("user", "q"), self.said("assistant", "[의도] 알고 싶음"))
         Collector.answers["preToolUse"] = decision("allow")

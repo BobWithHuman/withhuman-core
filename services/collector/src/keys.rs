@@ -12,7 +12,7 @@ use std::{
 };
 
 use axum::http::HeaderMap;
-use withhuman_common::chunking::sha256;
+use withhuman_common::{chunking::sha256, language::Text};
 use withhuman_contracts::inventory::{KeyStatus, VerifyKeyRequest, VerifyKeyResponse};
 
 use crate::{GeneratorError, GeneratorTransport};
@@ -25,13 +25,28 @@ const SECRET_HEX: usize = 64;
 const CACHE_ENTRIES: usize = 10_000;
 
 /// Why a PreToolUse was turned back because of its key. Shown to the user and the agent.
-pub const KEY_REVOKED: &str = "보안팀이 이 사용자의 에이전트 사용을 멈췄습니다. \
-도구 호출이 모두 막혀 있으니 작업을 멈추고, 필요하면 보안팀에 문의하세요.";
-pub const KEY_MISSING: &str = "WithHuman 키가 없어 이 도구 호출을 막았습니다. \
-보안팀에서 키를 받아 설치 스크립트를 --key 와 함께 다시 실행하세요.";
-pub const KEY_INVALID: &str = "WithHuman 키가 올바르지 않아 이 도구 호출을 막았습니다. \
-보안팀에서 받은 키로 설치 스크립트를 다시 실행하세요.";
-pub const KEY_UNCHECKED: &str = "WithHuman 키를 확인하지 못해 이 도구 호출을 막았습니다.";
+pub const KEY_REVOKED: Text = Text {
+    ko: "보안팀이 이 사용자의 에이전트 사용을 멈췄습니다. \
+도구 호출이 모두 막혀 있으니 작업을 멈추고, 필요하면 보안팀에 문의하세요.",
+    en: "Your security team has stopped this user's agents. \
+Every tool call is blocked: stop working, and contact your security team if you need to.",
+};
+pub const KEY_MISSING: Text = Text {
+    ko: "WithHuman 키가 없어 이 도구 호출을 막았습니다. \
+보안팀에서 키를 받아 설치 스크립트를 --key 와 함께 다시 실행하세요.",
+    en: "This tool call was blocked because there is no WithHuman key. \
+Get a key from your security team and run the setup script again with --key.",
+};
+pub const KEY_INVALID: Text = Text {
+    ko: "WithHuman 키가 올바르지 않아 이 도구 호출을 막았습니다. \
+보안팀에서 받은 키로 설치 스크립트를 다시 실행하세요.",
+    en: "This tool call was blocked because the WithHuman key is not valid. \
+Run the setup script again with the key from your security team.",
+};
+pub const KEY_UNCHECKED: Text = Text {
+    ko: "WithHuman 키를 확인하지 못해 이 도구 호출을 막았습니다.",
+    en: "This tool call was blocked because the WithHuman key could not be checked.",
+};
 
 /// A key as the Hook presented it.
 #[derive(Debug, Clone, PartialEq, Eq)]

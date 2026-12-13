@@ -18,14 +18,20 @@ use std::{
     time::{Duration, Instant},
 };
 
+use withhuman_common::language::Text;
+
 use crate::GeneratorTransport;
 
 /// Cached answers kept at most; the cache starts over beyond this.
 const CACHE_ENTRIES: usize = 10_000;
 
 /// Why a PreToolUse was turned back because of its device. Shown to the user and the agent.
-pub const DEVICE_STOPPED: &str = "보안팀이 이 기기의 에이전트 사용을 멈췄습니다. \
-도구 호출이 모두 막혀 있으니 작업을 멈추고, 필요하면 보안팀에 문의하세요.";
+pub const DEVICE_STOPPED: Text = Text {
+    ko: "보안팀이 이 기기의 에이전트 사용을 멈췄습니다. \
+도구 호출이 모두 막혀 있으니 작업을 멈추고, 필요하면 보안팀에 문의하세요.",
+    en: "Your security team has stopped agents on this device. \
+Every tool call is blocked: stop working, and contact your security team if you need to.",
+};
 
 #[derive(Clone)]
 pub struct DeviceStops {

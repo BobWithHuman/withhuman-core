@@ -62,6 +62,7 @@ pub async fn authenticate(
     let call = path.ends_with("/PreToolUse");
     let codex = path.starts_with("/v1/hooks/codex/");
     let require = service.config.require_key;
+    let language = service.config.language;
     let (reason, error) = match service.keys.check(request.headers(), now()).await {
         KeyCheck::Active { user, .. } => {
             return pass_running(&service, request, next, Some(&user), call).await;
@@ -81,6 +82,7 @@ pub async fn authenticate(
         }
         _ => return pass_running(&service, request, next, None, call).await,
     };
+    let reason = reason.get(language);
     if call {
         let response = blocking_response(PermissionDecision::Deny, reason.to_owned());
         // A key the Generator could not check is a call nobody judged, not a refused key.
@@ -127,7 +129,10 @@ async fn pass_running(
         .generator
         .record_stop_denial(&client_id, StopDenial { denied_at: now() })
         .await;
-    blocking_response(PermissionDecision::Deny, DEVICE_STOPPED.to_owned())
+    blocking_response(
+        PermissionDecision::Deny,
+        DEVICE_STOPPED.to(service.config.language),
+    )
 }
 
 /// The kill switch: the call is denied and the denial recorded with the key, so the audit shows
@@ -151,7 +156,10 @@ async fn refuse_revoked(service: &CollectorService, request: Request, key_id: &s
             },
         )
         .await;
-    blocking_response(PermissionDecision::Deny, keys::KEY_REVOKED.to_owned())
+    blocking_response(
+        PermissionDecision::Deny,
+        keys::KEY_REVOKED.to(service.config.language),
+    )
 }
 
 #[utoipa::path(

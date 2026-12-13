@@ -374,7 +374,7 @@ async fn a_revoked_key_stops_every_call_and_records_when() {
     ];
     let (status, body) = post(&app, "/v1/hooks/PreToolUse", call("s9"), &headers).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(denial(&body), ("deny", keys::KEY_REVOKED));
+    assert_eq!(denial(&body), ("deny", keys::KEY_REVOKED.ko));
     let (status, body) = post(
         &app,
         "/v1/hooks/codex/PreToolUse",
@@ -385,7 +385,7 @@ async fn a_revoked_key_stops_every_call_and_records_when() {
     .await;
     assert_eq!(
         (status, denial(&body)),
-        (StatusCode::OK, ("deny", keys::KEY_REVOKED))
+        (StatusCode::OK, ("deny", keys::KEY_REVOKED.ko))
     );
     // What the user still does is recorded under their name.
     let (status, _) = post(
@@ -444,7 +444,7 @@ async fn hooks_without_a_key_pass_unless_one_is_required() {
     let (status, body) = post(&required, "/v1/hooks/PreToolUse", call("s"), &[]).await;
     assert_eq!(
         (status, denial(&body)),
-        (StatusCode::OK, ("deny", keys::KEY_MISSING))
+        (StatusCode::OK, ("deny", keys::KEY_MISSING.ko))
     );
     let (status, body) = post(
         &required,
@@ -455,7 +455,7 @@ async fn hooks_without_a_key_pass_unless_one_is_required() {
     .await;
     assert_eq!(
         (status, denial(&body)),
-        (StatusCode::OK, ("deny", keys::KEY_INVALID))
+        (StatusCode::OK, ("deny", keys::KEY_INVALID.ko))
     );
     let (status, body) = post(
         &required,
@@ -474,7 +474,7 @@ async fn hooks_without_a_key_pass_unless_one_is_required() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_eq!(body["message"], keys::KEY_MISSING);
+    assert_eq!(body["message"], keys::KEY_MISSING.ko);
     let key = bearer(ACTIVE);
     assert_eq!(
         post(
@@ -504,7 +504,7 @@ async fn a_key_that_cannot_be_checked_follows_the_failure_policy() {
     let (status, body) = post(&closed, "/v1/hooks/PreToolUse", call("s"), &headers).await;
     assert_eq!(
         (status, denial(&body)),
-        (StatusCode::OK, ("deny", keys::KEY_UNCHECKED))
+        (StatusCode::OK, ("deny", keys::KEY_UNCHECKED.ko))
     );
     let open = app(generator.clone(), |config| {
         config.require_key = true;
@@ -611,7 +611,7 @@ async fn administrators_issue_list_and_revoke_keys_with_the_admin_token() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(revoked["revoked_by"], "sec@example.com");
     let (_, body) = post(&app, "/v1/hooks/PreToolUse", call("s"), &user).await;
-    assert_eq!(denial(&body), ("deny", keys::KEY_REVOKED));
+    assert_eq!(denial(&body), ("deny", keys::KEY_REVOKED.ko));
 
     let (status, revoked) = post(
         &app,
@@ -882,7 +882,7 @@ async fn a_stopped_device_is_refused_every_call_until_it_is_released() {
     for headers in [&device[..], &keyless[..]] {
         let (status, body) = post(&app, "/v1/hooks/PreToolUse", call("s1"), headers).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(denial(&body), ("deny", devices::DEVICE_STOPPED));
+        assert_eq!(denial(&body), ("deny", devices::DEVICE_STOPPED.ko));
         // The team's reason stays with the team.
         assert!(!body.to_string().contains("lost laptop"));
     }
@@ -896,7 +896,7 @@ async fn a_stopped_device_is_refused_every_call_until_it_is_released() {
     .await;
     assert_eq!(
         (status, denial(&body)),
-        (StatusCode::OK, ("deny", devices::DEVICE_STOPPED))
+        (StatusCode::OK, ("deny", devices::DEVICE_STOPPED.ko))
     );
     assert_eq!(calls(&generator), 2, "no call reached the Generator");
     {
@@ -952,7 +952,7 @@ async fn a_revoked_key_on_a_stopped_device_is_refused_for_its_key() {
         ("x-withhuman-client", "team/1234"),
     ];
     let (_, body) = post(&app, "/v1/hooks/PreToolUse", call("s1"), &headers).await;
-    assert_eq!(denial(&body), ("deny", keys::KEY_REVOKED));
+    assert_eq!(denial(&body), ("deny", keys::KEY_REVOKED.ko));
     assert_eq!(generator.denials.lock().unwrap().len(), 1);
     assert!(generator.stop_denials.lock().unwrap().is_empty());
 }
@@ -990,13 +990,13 @@ async fn a_stop_made_elsewhere_applies_when_the_kept_answer_runs_out() {
     assert_ne!(denial(&body).0, "deny");
     generator.stopped.lock().unwrap().insert("team/1234".into());
     let (_, body) = post(&fresh, "/v1/hooks/PreToolUse", call("s1"), &device).await;
-    assert_eq!(denial(&body), ("deny", devices::DEVICE_STOPPED));
+    assert_eq!(denial(&body), ("deny", devices::DEVICE_STOPPED.ko));
 
     // While the Generator cannot answer, a device it said was stopped stays stopped, and one
     // it never answered for goes on to be decided like any other call.
     generator.state_down.store(true, Ordering::SeqCst);
     let (_, body) = post(&fresh, "/v1/hooks/PreToolUse", call("s1"), &device).await;
-    assert_eq!(denial(&body), ("deny", devices::DEVICE_STOPPED));
+    assert_eq!(denial(&body), ("deny", devices::DEVICE_STOPPED.ko));
     let before = calls(&generator);
     let unknown = [("x-withhuman-client", "team/9999")];
     let (_, body) = post(&fresh, "/v1/hooks/PreToolUse", call("s3"), &unknown).await;
@@ -1163,7 +1163,7 @@ async fn asks_the_generator_for_a_devices_state_by_its_whole_client_id() {
     let device = [("x-withhuman-client", "team/1234")];
     let (status, body) = post(&app, "/v1/hooks/PreToolUse", call("s1"), &device).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(denial(&body), ("deny", devices::DEVICE_STOPPED));
+    assert_eq!(denial(&body), ("deny", devices::DEVICE_STOPPED.ko));
     let admin = bearer(ADMIN);
     let (status, body) = post(
         &app,
