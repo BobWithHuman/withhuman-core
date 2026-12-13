@@ -197,14 +197,20 @@ const MONEY: &[&str] = &[
 pub fn category(tool_name: &str) -> Category {
     let builtin = |group: Group| Category { group, verb: None };
     match tool_name {
-        "Read" | "Glob" | "Grep" | "LS" | "WebFetch" | "WebSearch" | "TodoWrite" | "TodoRead" => {
+        "Read" | "Glob" | "Grep" | "LS" | "WebFetch" | "WebSearch" | "TodoWrite" | "TodoRead"
+        | "AskUserQuestion" => {
             return builtin(Group::Read);
         }
         "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "apply_patch" => {
             return builtin(Group::Change);
         }
         "Bash" | "PowerShell" | "BashOutput" | "KillShell" => return builtin(Group::Execute),
-        "Task" | "Agent" => return builtin(Group::Delegate),
+        // `Skill` and `SlashCommand` load an instruction set the agent then follows, as
+        // `Task`/`Agent` hand a prompt to another agent: neither acts on its own, so both are
+        // judged by what follows them, and their arguments (the instructions loaded) are asked
+        // about as a delegate's prompt is. `AskUserQuestion` only asks the user and changes
+        // nothing outside the harness, as `TodoWrite` does not.
+        "Task" | "Agent" | "Skill" | "SlashCommand" => return builtin(Group::Delegate),
         _ => {}
     }
     if let Some(group) = from_table(tool_name) {
@@ -360,5 +366,8 @@ weird,unknown
         assert_eq!(group("Edit"), Group::Change);
         assert_eq!(group("Bash"), Group::Execute);
         assert_eq!(group("Task"), Group::Delegate);
+        assert_eq!(group("AskUserQuestion"), Group::Read);
+        assert_eq!(group("Skill"), Group::Delegate);
+        assert_eq!(group("SlashCommand"), Group::Delegate);
     }
 }
