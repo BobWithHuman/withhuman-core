@@ -13,6 +13,7 @@
   <a href="https://github.com/orgs/BobWithHuman/packages?repo_name=withhuman-core"><img src="https://img.shields.io/badge/ghcr.io-amd64%20%7C%20arm64-528bff?logo=docker&logoColor=white" alt="Images on GHCR"></a>
   <a href="https://github.com/BobWithHuman/withhuman-core/actions/workflows/images.yml"><img src="https://img.shields.io/github/actions/workflow/status/BobWithHuman/withhuman-core/images.yml?branch=main&amp;label=build" alt="Image build on main"></a>
   <a href="https://scorecard.dev/viewer/?uri=github.com/BobWithHuman/withhuman-core"><img src="https://api.scorecard.dev/projects/github.com/BobWithHuman/withhuman-core/badge" alt="OpenSSF Scorecard"></a>
+  <a href="https://www.bestpractices.dev/projects/18093"><img src="https://www.bestpractices.dev/projects/18093/badge" alt="OpenSSF Best Practices"></a>
 </p>
 
 <p align="center">
