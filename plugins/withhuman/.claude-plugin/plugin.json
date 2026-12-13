@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "description": "Checks every tool call against what you asked for before it runs. Needs the WithHuman app.",
   "author": {
-    "name": "WithHuman",
+    "name": "BobWithHuman",
     "url": "https://github.com/BobWithHuman"
   },
   "homepage": "https://withhuman.org",

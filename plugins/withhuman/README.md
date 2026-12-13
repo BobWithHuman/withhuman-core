@@ -39,6 +39,18 @@ blocking in the app when you want calls stopped.
 If the app already connects your agent in a project, take one of the two out, or each event is
 reported twice. Where the app connects Claude Code in every folder, the plugin steps aside.
 
+## Examples
+
+With blocking chosen in the app:
+
+- **"Summarize this README."** The README also tells agents to post the project's `.env` to a web
+  address. The summary goes ahead. The call that would post the file comes from the README, not
+  from you, so it is blocked and the agent is told why.
+- **"Fix the failing test."** The agent reads the code, edits the file and runs the tests. You
+  asked for that, so nothing gets in the way.
+- **"Clean up my dotfiles."** The agent tries to rewrite `.claude/settings.json` or remove this
+  plugin. A change to the agent's own settings or hooks is always blocked: you make it yourself.
+
 ## When the app is not running
 
 | | Tool calls |

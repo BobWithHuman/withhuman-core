@@ -2,7 +2,7 @@
   "name": "bobwithhuman",
   "description": "WithHuman plugins for coding agents",
   "owner": {
-    "name": "WithHuman",
+    "name": "BobWithHuman",
     "url": "https://github.com/BobWithHuman"
   },
   "plugins": [
