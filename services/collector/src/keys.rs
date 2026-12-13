@@ -89,7 +89,7 @@ pub fn parse(key: &str) -> Option<PresentedKey> {
 /// A new key from the operating system's randomness.
 pub fn generate() -> Result<(String, PresentedKey), getrandom::Error> {
     let mut bytes = [0_u8; (ID_HEX + SECRET_HEX) / 2];
-    getrandom::getrandom(&mut bytes)?;
+    getrandom::fill(&mut bytes)?;
     let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
     let key = format!("{KEY_PREFIX}{}_{}", &hex[..ID_HEX], &hex[ID_HEX..]);
     let presented = parse(&key).expect("a generated key parses");
