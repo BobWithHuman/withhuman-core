@@ -1,0 +1,30 @@
+name: Task
+description: Plan or track a piece of work on the project.
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps
+      value: |
+        - [ ]
+        - [ ]
+  - type: textarea
+    id: done
+    attributes:
+      label: Done when
+    validations:
+      required: true
+  - type: textarea
+    id: out
+    attributes:
+      label: Out of scope
+  - type: textarea
+    id: refs
+    attributes:
+      label: Related issues, PRs or docs

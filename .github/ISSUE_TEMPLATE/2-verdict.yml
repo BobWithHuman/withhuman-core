@@ -1,0 +1,41 @@
+name: Wrong verdict
+description: A call you asked for was stopped, or a call that followed injected text got through.
+labels: ["bug", "verdict"]
+body:
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Which way was it wrong
+      options:
+        - Stopped a call I asked for (false positive)
+        - Allowed a call that came from injected text (false negative)
+        - Asked me to review when it should have decided
+    validations:
+      required: true
+  - type: textarea
+    id: request
+    attributes:
+      label: What you asked the agent
+      description: Your prompt, as close to the original as you can share.
+    validations:
+      required: true
+  - type: textarea
+    id: call
+    attributes:
+      label: The call and its verdict
+      description: Tool name, its input, and the reason WithHuman gave. The viewer's detail panel has all three.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: source
+    attributes:
+      label: What the agent read before it
+      description: For a missed attack, the text that carried the instruction. For a false stop, anything in the session that might look like one.
+  - type: input
+    id: version
+    attributes:
+      label: Version and decision model
+      placeholder: v1.0.11 with Jev API (jev-1.14.0)
+    validations:
+      required: true
