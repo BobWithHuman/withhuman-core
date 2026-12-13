@@ -2,10 +2,14 @@
 # labels the pull request by its type, so every pull request carries its labels without anyone
 # adding them. The pull request's code is never checked out and its title is read only from the
 # environment, so a title cannot run anything here.
+#
+# It runs on pull_request: since 2026-12-03 every pull_request_target run in this organization
+# has ended in startup_failure. A pull request from a fork gets a read-only token, so its title
+# is still checked but its labels are left for a maintainer.
 name: PR title
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, edited, reopened, synchronize]
 
 permissions:
@@ -42,6 +46,7 @@ jobs:
             revert) labels="" ;;
           esac
           if [ -n "$labels" ]; then
-            gh pr edit "$NUMBER" --repo "$REPO" --add-label "$labels"
+            gh pr edit "$NUMBER" --repo "$REPO" --add-label "$labels" \
+              || echo "::warning::Could not add $labels (a pull request from a fork has a read-only token)."
           fi
           echo "$type -> ${labels:-no label}"
