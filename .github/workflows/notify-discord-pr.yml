@@ -9,7 +9,8 @@ permissions: {}
 jobs:
   notify:
     name: Send pull request notification
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    # Dependabot's pull requests get no repository secrets, so there is no webhook to post to.
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
     steps:
       - name: Send notification to Discord
