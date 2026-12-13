@@ -440,12 +440,20 @@ impl ServerCertVerifier for FileTrust {
     }
 }
 
+/// The *ring* provider, which the workspace's rustls is built with. rustls 0.23.48 deprecates it
+/// for having no post-quantum key exchange; a Wazuh manager speaks classical TLS, so it stays
+/// until the workspace moves to aws-lc-rs.
+#[allow(deprecated)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 fn file_trust(path: &Path) -> Result<rustls::ClientConfig, WazuhError> {
     let pem = std::fs::read(path)
         .map_err(|error| WazuhError::Config(format!("cannot read {}: {error}", path.display())))?;
     let trust = FileTrust::from_pem(&pem)
         .map_err(|error| WazuhError::Config(format!("{}: {error}", path.display())))?;
-    rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    rustls::ClientConfig::builder_with_provider(Arc::new(ring_provider()))
         .with_safe_default_protocol_versions()
         .map(|builder| {
             builder
@@ -466,12 +474,10 @@ impl FileTrust {
         if usable == 0 {
             return Err("no certificate found".into());
         }
-        let authorities = WebPkiServerVerifier::builder_with_provider(
-            Arc::new(roots),
-            Arc::new(rustls::crypto::ring::default_provider()),
-        )
-        .build()
-        .map_err(|error| error.to_string())?;
+        let authorities =
+            WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::new(ring_provider()))
+                .build()
+                .map_err(|error| error.to_string())?;
         Ok(Self {
             certificates,
             authorities,
