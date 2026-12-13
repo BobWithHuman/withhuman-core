@@ -35,7 +35,9 @@ fn constructs_deny_response_with_permission_denied_and_http_403() {
         .expect("deny response should contain an HTTP response")
     {
         HttpResponse::DeniedResponse(denied) => denied,
-        HttpResponse::OkResponse(_) => panic!("deny response must not contain an OK response"),
+        HttpResponse::OkResponse(_) | HttpResponse::ErrorResponse(_) => {
+            panic!("deny response must be a denied response")
+        }
     };
 
     assert_eq!(status.code, 7);
