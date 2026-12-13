@@ -1,31 +1,17 @@
-## 변경 사항
+<!--
+Title: `type(scope): what changed`, for example `fix(decision): classify Skill as a delegate`.
+type is one of feat, fix, docs, chore, ci, test, build, perf, refactor, revert; the scope is optional.
+The title becomes the commit message when this is merged, and a check enforces the format.
+-->
 
-이번 PR에서 변경한 내용을 작성합니다.
+## What changed
 
-## 주요 변경 내용
+## How you checked it
 
--
--
--
+- [ ] `cargo fmt --all -- --check`
+- [ ] `cargo clippy --all-targets --all-features -- -D warnings`
+- [ ] `cargo nextest run`
 
-## 확인 사항
+## Related issue
 
-- [ ]
-- [ ]
-- [ ]
-- [ ]
-
-## 제외 범위
-
-이번 PR에서 다루지 않는 내용을 작성합니다.
-
--
--
-
-## 관련 Issue
-
-Closes #
-
-## 기타 사항
-
-리뷰 시 참고해야 할 내용이 있다면 작성합니다.
+Fixes #

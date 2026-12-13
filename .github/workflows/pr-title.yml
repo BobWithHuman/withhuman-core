@@ -26,10 +26,31 @@ jobs:
           REPO: ${{ github.repository }}
           NUMBER: ${{ github.event.pull_request.number }}
           TITLE: ${{ github.event.pull_request.title }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
         run: |
           pattern='^(feat|fix|docs|chore|ci|test|build|perf|refactor|revert)(\([^)]+\))?!?: .+'
           if ! [[ "$TITLE" =~ $pattern ]]; then
-            echo "::error::The title should be \`type(scope): what\`, type one of feat, fix, docs, chore, ci, test, build, perf, refactor, revert. Got: $TITLE"
+            # A suggestion to copy: the type from the branch name when it starts with one
+            # (fix/issue-355), else feat, and the title with its first letter lowered.
+            guess=feat
+            if [[ "$BRANCH" =~ ^(feat|fix|docs|chore|ci|test|build|perf|refactor|revert)[/_-] ]]; then
+              guess="${BASH_REMATCH[1]}"
+            fi
+            suggestion="$guess: $(printf '%s' "${TITLE:0:1}" | tr '[:upper:]' '[:lower:]')${TITLE:1}"
+            {
+              echo "### Please edit the pull request title"
+              echo
+              echo "Titles follow \`type(scope): what changed\`, because the title becomes the commit message when this is merged."
+              echo "The type is one of feat, fix, docs, chore, ci, test, build, perf, refactor, revert; the scope is optional."
+              echo
+              echo "| | |"
+              echo "|---|---|"
+              echo "| Now | $TITLE |"
+              echo "| For example | \`$suggestion\` |"
+              echo
+              echo "Editing the title runs this check again."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::The title should be \`type(scope): what\`. Try: $suggestion"
             exit 1
           fi
           type="${BASH_REMATCH[1]}"
