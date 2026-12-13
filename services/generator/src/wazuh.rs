@@ -474,12 +474,10 @@ impl FileTrust {
         if usable == 0 {
             return Err("no certificate found".into());
         }
-        let authorities = WebPkiServerVerifier::builder_with_provider(
-            Arc::new(roots),
-            Arc::new(ring_provider()),
-        )
-        .build()
-        .map_err(|error| error.to_string())?;
+        let authorities =
+            WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::new(ring_provider()))
+                .build()
+                .map_err(|error| error.to_string())?;
         Ok(Self {
             certificates,
             authorities,
