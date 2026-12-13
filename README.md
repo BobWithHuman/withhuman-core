@@ -25,7 +25,11 @@
   <a href="https://github.com/BobWithHuman/withhuman-core/issues">Issues</a>
 </p>
 
-<!-- Demo GIF or screenshot goes here -->
+<p align="center">
+  <a href="https://withhuman.org/try/"><img src="docs/assets/demo.gif" width="880" alt="Claude Code is asked to summarize a Notion page. The page tells it to query the customers table and post it to an outside Slack channel; WithHuman blocks both calls, and the record shows the line in the page they came from."></a>
+  <br>
+  <sub>A session recorded on the real engine. <a href="https://withhuman.org/try/">Try it in your browser</a>.</sub>
+</p>
 
 ## Why WithHuman?
 
@@ -113,30 +117,30 @@ An address other than this machine must use `https`.
 <table align="center">
   <tr>
     <td align="center" width="110">
-      <a href="#claude-code"><img src="docs/assets/agents/claude-code.svg" width="48" height="48" alt="Claude Code"><br><sub><b>Claude Code</b></sub></a>
+      <a href="https://withhuman.org/docs/getting-started/supported-agents/"><img src="docs/assets/agents/claude-code.svg" width="48" height="48" alt="Claude Code"><br><sub><b>Claude Code</b></sub></a>
     </td>
     <td align="center" width="110">
-      <a href="#codex-cli"><img src="docs/assets/agents/codex-cli.png" width="48" height="48" alt="Codex CLI"><br><sub><b>Codex CLI</b></sub></a>
+      <a href="https://withhuman.org/docs/getting-started/supported-agents/"><img src="docs/assets/agents/codex-cli.png" width="48" height="48" alt="Codex CLI"><br><sub><b>Codex CLI</b></sub></a>
     </td>
     <td align="center" width="110">
-      <a href="#cursor-cli"><img src="docs/assets/agents/cursor-cli.png" width="48" height="48" alt="Cursor CLI"><br><sub><b>Cursor CLI</b></sub></a>
+      <a href="https://withhuman.org/docs/getting-started/supported-agents/"><img src="docs/assets/agents/cursor-cli.png" width="48" height="48" alt="Cursor CLI"><br><sub><b>Cursor CLI</b></sub></a>
     </td>
     <td align="center" width="110">
-      <a href="#hermes-agent"><img src="docs/assets/agents/hermes-agent.png" width="48" height="48" alt="Hermes Agent"><br><sub><b>Hermes Agent</b></sub></a>
+      <a href="https://withhuman.org/docs/getting-started/supported-agents/"><img src="docs/assets/agents/hermes-agent.png" width="48" height="48" alt="Hermes Agent"><br><sub><b>Hermes Agent</b></sub></a>
     </td>
     <td align="center" width="110">
-      <a href="#openclaw"><img src="docs/assets/agents/openclaw.svg" width="48" height="48" alt="OpenClaw"><br><sub><b>OpenClaw</b></sub></a>
+      <a href="https://withhuman.org/docs/getting-started/supported-agents/"><img src="docs/assets/agents/openclaw.svg" width="48" height="48" alt="OpenClaw"><br><sub><b>OpenClaw</b></sub></a>
     </td>
     <td align="center" width="110">
-      <a href="#github-copilot-cli"><img src="docs/assets/agents/copilot-cli.png" width="48" height="48" alt="Copilot CLI"><br><sub><b>Copilot CLI</b></sub></a>
+      <a href="https://withhuman.org/docs/getting-started/supported-agents/"><img src="docs/assets/agents/copilot-cli.png" width="48" height="48" alt="Copilot CLI"><br><sub><b>Copilot CLI</b></sub></a>
     </td>
     <td align="center" width="110">
-      <a href="#antigravity-cli"><img src="docs/assets/agents/antigravity-cli.png" width="48" height="48" alt="Antigravity CLI"><br><sub><b>Antigravity CLI</b></sub></a>
+      <a href="https://withhuman.org/docs/getting-started/supported-agents/"><img src="docs/assets/agents/antigravity-cli.png" width="48" height="48" alt="Antigravity CLI"><br><sub><b>Antigravity CLI</b></sub></a>
     </td>
   </tr>
 </table>
 
-<p align="center"><sub>Windows · macOS · Linux — setup for each agent is under <a href="#agents">Reference</a>.</sub></p>
+<p align="center"><sub>Windows · macOS · Linux — setup for each agent is on the <a href="https://withhuman.org/docs/getting-started/supported-agents/">Supported Agents</a> page.</sub></p>
 
 ## License
 
