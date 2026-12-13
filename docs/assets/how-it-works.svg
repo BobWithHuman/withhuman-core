@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="380" viewBox="0 0 880 380" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">
+<defs>
+  <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#257de0"/></marker>
+  <marker id="g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/></marker>
+</defs>
+<rect width="880" height="380" rx="8" fill="#ffffff"/>
+
+<!-- Agent -->
+<rect x="20" y="60" width="170" height="200" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+<text x="105" y="88" font-size="14" font-weight="600" fill="#191919" text-anchor="middle">Your agent</text>
+<text x="105" y="108" font-size="11.5" fill="#666666" text-anchor="middle">Claude Code, Codex, Cursor,</text>
+<text x="105" y="123" font-size="11.5" fill="#666666" text-anchor="middle">Hermes, OpenClaw, Copilot,</text>
+<text x="105" y="138" font-size="11.5" fill="#666666" text-anchor="middle">Antigravity</text>
+<rect x="36" y="160" width="138" height="38" rx="6" fill="#ffffff" stroke="#d0d7de"/>
+<text x="105" y="177" font-size="11.5" font-weight="600" fill="#191919" text-anchor="middle">Hook</text>
+<text x="105" y="191" font-size="10.5" fill="#666666" text-anchor="middle">before every tool call</text>
+
+<!-- Engine frame -->
+<rect x="236" y="30" width="624" height="260" rx="12" fill="#ffffff" stroke="#257de0" stroke-dasharray="5 4"/>
+<text x="256" y="54" font-size="13" font-weight="600" fill="#257de0">WithHuman engine</text>
+<text x="400" y="54" font-size="11.5" fill="#666666">on your machine or your server</text>
+
+<!-- Collector -->
+<rect x="256" y="76" width="180" height="150" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+<text x="272" y="102" font-size="14" font-weight="600" fill="#191919">Collector</text>
+<text x="272" y="126" font-size="11.5" fill="#444444">Takes the call and what you</text>
+<text x="272" y="142" font-size="11.5" fill="#444444">asked in this session.</text>
+<text x="272" y="166" font-size="11.5" fill="#444444">Holds the call until the</text>
+<text x="272" y="182" font-size="11.5" fill="#444444">verdict comes back; no</text>
+<text x="272" y="198" font-size="11.5" fill="#444444">answer means deny.</text>
+
+<!-- Generator -->
+<rect x="458" y="76" width="180" height="150" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+<text x="474" y="102" font-size="14" font-weight="600" fill="#191919">Generator</text>
+<text x="474" y="126" font-size="11.5" fill="#444444">Writes the session graph:</text>
+<text x="474" y="142" font-size="11.5" fill="#444444">prompts, calls, and each</text>
+<text x="474" y="158" font-size="11.5" fill="#444444">tool result split into</text>
+<text x="474" y="174" font-size="11.5" fill="#444444">paragraphs and tokens.</text>
+<text x="474" y="198" font-size="11.5" fill="#444444">Masks secrets first.</text>
+
+<!-- Decision -->
+<rect x="660" y="76" width="180" height="150" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+<text x="676" y="102" font-size="14" font-weight="600" fill="#191919">Decision</text>
+<text x="676" y="126" font-size="11.5" fill="#444444">Traces the call to its cause:</text>
+<text x="676" y="142" font-size="11.5" fill="#444444">your request, or a paragraph</text>
+<text x="676" y="158" font-size="11.5" fill="#444444">the agent read.</text>
+<text x="676" y="182" font-size="11.5" fill="#444444">Asks Jev whether it goes</text>
+<text x="676" y="198" font-size="11.5" fill="#444444">against what you asked.</text>
+
+<!-- Arrows inside -->
+<line x1="436" y1="151" x2="456" y2="151" stroke="#257de0" stroke-width="2" marker-end="url(#a)"/>
+<line x1="638" y1="151" x2="658" y2="151" stroke="#257de0" stroke-width="2" marker-end="url(#a)"/>
+
+<!-- Agent to engine -->
+<line x1="174" y1="179" x2="254" y2="179" stroke="#257de0" stroke-width="2" marker-end="url(#a)"/>
+<text x="212" y="171" font-size="10.5" fill="#257de0" text-anchor="middle">the call</text>
+
+<!-- Verdict back -->
+<path d="M750,226 V262 H105 V200" fill="none" stroke="#257de0" stroke-width="2" marker-end="url(#a)"/>
+<rect x="378" y="250" width="232" height="24" rx="12" fill="#ffffff" stroke="#d0d7de"/>
+<text x="394" y="266" font-size="11.5" font-weight="600" fill="#1a7f37">allow</text>
+<text x="434" y="266" font-size="11.5" fill="#8c959f">·</text>
+<text x="446" y="266" font-size="11.5" font-weight="600" fill="#9a6700">ask you</text>
+<text x="500" y="266" font-size="11.5" fill="#8c959f">·</text>
+<text x="512" y="266" font-size="11.5" font-weight="600" fill="#cf222e">deny, with why</text>
+
+<!-- Viewer -->
+<rect x="458" y="312" width="382" height="50" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+<text x="474" y="333" font-size="13" font-weight="600" fill="#191919">Viewer</text>
+<text x="474" y="351" font-size="11.5" fill="#444444">Every session as a graph: each call, its cause and its verdict.</text>
+<line x1="548" y1="292" x2="548" y2="310" stroke="#8c959f" stroke-width="1.5" marker-end="url(#g)"/>
+</svg>
