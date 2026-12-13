@@ -1,0 +1,54 @@
+# Keeps dependencies current. Updates come once a month, one pull request per ecosystem with
+# every update in it, so they do not crowd out the team's own pull requests. Security fixes
+# are not held to this schedule: Dependabot opens those as soon as an advisory names a
+# dependency we use.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      cargo:
+        patterns: ["*"]
+    commit-message:
+      prefix: build
+    labels: [chore]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
+    labels: [CI]
+
+  # The images' base layers, pinned by digest. The Rust toolchain stays on the version the
+  # Dockerfile names (CI builds with it too); only its digest moves.
+  - package-ecosystem: docker
+    directory: /deploy/docker
+    schedule:
+      interval: monthly
+    groups:
+      docker:
+        patterns: ["*"]
+    ignore:
+      - dependency-name: rust
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+    commit-message:
+      prefix: build
+    labels: [chore]
+
+  - package-ecosystem: npm
+    directory: /deploy/client/openclaw
+    schedule:
+      interval: monthly
+    groups:
+      openclaw:
+        patterns: ["*"]
+    commit-message:
+      prefix: build
+    labels: [chore]
