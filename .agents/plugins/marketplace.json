@@ -1,0 +1,20 @@
+{
+  "name": "bobwithhuman",
+  "interface": {
+    "displayName": "WithHuman"
+  },
+  "plugins": [
+    {
+      "name": "withhuman",
+      "source": {
+        "source": "local",
+        "path": "./plugins/withhuman"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Security"
+    }
+  ]
+}

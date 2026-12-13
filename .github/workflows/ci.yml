@@ -44,7 +44,7 @@ jobs:
           # What the Rust workspace builds from (its members and the fixtures its tests read).
           area rust '^(Cargo\.(toml|lock)$|crates/|services/|tests/fixtures/)'
           area deny '(^|/)Cargo\.(toml|lock)$|^deny\.toml$'
-          area client '^deploy/client/'
+          area client '^(deploy/client/|plugins/|\.claude-plugin/|\.agents/plugins/|LICENSE$)'
           area deploy '^(deploy/(k8s|docker|agentgateway)/|compose(\.override)?\.yaml$|\.env\.example$|infra/modules/platform/chart/)'
           area infra '^infra/'
 
@@ -155,7 +155,7 @@ jobs:
         # shell, so nothing is piped.
         run: |
           set -e
-          for suite in $(find deploy/client -name 'test_*.py' -exec dirname {} \; | sort -u); do
+          for suite in $(find deploy/client plugins -name 'test_*.py' -exec dirname {} \; | sort -u); do
             echo "== $suite"
             (cd "$suite" && python -m unittest discover -p 'test_*.py')
           done

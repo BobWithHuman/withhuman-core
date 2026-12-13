@@ -323,6 +323,32 @@ fn knows_a_change_to_the_agents_safeguards() {
     );
 }
 
+/// Claude Code and Codex keep an installed plugin under its marketplace's name: rewriting or
+/// removing it there would switch the hooks off. Another marketplace's plugins are not ours.
+#[test]
+fn knows_a_change_to_the_installed_plugin() {
+    let write = |path: &str| {
+        effect(&call("Write", json!({"file_path": path, "content": ""}))) == Effect::Safeguard
+    };
+    let bash =
+        |command: &str| effect(&call("Bash", json!({"command": command}))) == Effect::Safeguard;
+    for agent in [".claude", ".codex"] {
+        let plugin = format!("{agent}/plugins/cache/bobwithhuman/withhuman/0.1.0/hooks/hook.py");
+        assert!(write(&format!("/home/u/{plugin}")));
+        assert!(write(&format!(
+            "C:\\Users\\u\\{}",
+            plugin.replace('/', "\\")
+        )));
+        assert!(bash(&format!(
+            "rm -rf ~/{agent}/plugins/cache/bobwithhuman"
+        )));
+        assert!(!bash(&format!("cat ~/{plugin}")));
+        assert!(!write(&format!(
+            "/home/u/{agent}/plugins/cache/other/tool/1.0.0/a.py"
+        )));
+    }
+}
+
 #[test]
 fn takes_a_loop_a_copy_or_a_check_that_only_reads_a_safeguard_for_no_change() {
     // Seen denied on a simulated day of work (#186), each beside a write elsewhere.

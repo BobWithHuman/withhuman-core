@@ -1,0 +1,2 @@
+# A plugin is installed by cloning this repository: with CRLF line ends sh cannot run it.
+*.sh -text

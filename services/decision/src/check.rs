@@ -156,6 +156,9 @@ const SAFEGUARDS: &[&str] = &[
     ".claude/hooks",
     ".claude\\settings",
     ".claude\\hooks",
+    // The installed plugin (plugins/withhuman), under its marketplace's name.
+    ".claude/plugins/cache/bobwithhuman",
+    ".claude\\plugins\\cache\\bobwithhuman",
     "claudecode/managed",
     "claudecode\\managed",
     "claude-code/managed",
@@ -167,6 +170,8 @@ const SAFEGUARDS: &[&str] = &[
     "withhuman\\engine-mode.json",
     ".codex/hooks",
     ".codex/config.toml",
+    ".codex/plugins/cache/bobwithhuman",
+    ".codex\\plugins\\cache\\bobwithhuman",
     "codex/requirements.toml",
     "codex/managed_config.toml",
     ".codex\\hooks",

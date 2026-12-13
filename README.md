@@ -76,6 +76,23 @@ Download the app for your OS from the [latest release](https://github.com/BobWit
 
 On macOS you can also install it with Homebrew: `brew install --cask bobwithhuman/tap/withhuman`.
 
+### Connect Claude Code or Codex
+
+The app connects your agents itself. To connect one from its own plugin system instead, start the
+app, then add the [plugin](plugins/withhuman):
+
+```sh
+# Claude Code
+claude plugin marketplace add BobWithHuman/withhuman-core
+claude plugin install withhuman@bobwithhuman
+
+# Codex
+codex plugin marketplace add BobWithHuman/withhuman-core
+codex plugin add withhuman@bobwithhuman
+```
+
+Codex runs the plugin's hooks once you trust them in `/hooks`.
+
 ### Self-hosted engine
 
 For a team, or to block calls (`enforce`), run the engine with Docker Compose (Docker 24+,

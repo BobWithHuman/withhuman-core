@@ -1,0 +1,15 @@
+{
+  "name": "bobwithhuman",
+  "description": "WithHuman plugins for coding agents",
+  "owner": {
+    "name": "WithHuman",
+    "url": "https://github.com/BobWithHuman"
+  },
+  "plugins": [
+    {
+      "name": "withhuman",
+      "source": "./plugins/withhuman",
+      "description": "Checks every tool call against what you asked for before it runs. Needs the WithHuman app."
+    }
+  ]
+}

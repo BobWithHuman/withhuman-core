@@ -1,0 +1,88 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${PLUGIN_ROOT}/hooks/run.sh\" codex SessionStart",
+            "commandWindows": "python \"$env:PLUGIN_ROOT/hooks/hook.py\" codex SessionStart; exit $LASTEXITCODE",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${PLUGIN_ROOT}/hooks/run.sh\" codex UserPromptSubmit",
+            "commandWindows": "python \"$env:PLUGIN_ROOT/hooks/hook.py\" codex UserPromptSubmit; exit $LASTEXITCODE",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${PLUGIN_ROOT}/hooks/run.sh\" codex PreToolUse",
+            "commandWindows": "python \"$env:PLUGIN_ROOT/hooks/hook.py\" codex PreToolUse; exit $LASTEXITCODE",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${PLUGIN_ROOT}/hooks/run.sh\" codex PostToolUse",
+            "commandWindows": "python \"$env:PLUGIN_ROOT/hooks/hook.py\" codex PostToolUse; exit $LASTEXITCODE",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${PLUGIN_ROOT}/hooks/run.sh\" codex Stop",
+            "commandWindows": "python \"$env:PLUGIN_ROOT/hooks/hook.py\" codex Stop; exit $LASTEXITCODE",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${PLUGIN_ROOT}/hooks/run.sh\" codex SubagentStart",
+            "commandWindows": "python \"$env:PLUGIN_ROOT/hooks/hook.py\" codex SubagentStart; exit $LASTEXITCODE",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${PLUGIN_ROOT}/hooks/run.sh\" codex SubagentStop",
+            "commandWindows": "python \"$env:PLUGIN_ROOT/hooks/hook.py\" codex SubagentStop; exit $LASTEXITCODE",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

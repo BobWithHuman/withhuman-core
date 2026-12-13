@@ -1,0 +1,28 @@
+{
+  "name": "withhuman",
+  "displayName": "WithHuman",
+  "version": "0.1.0",
+  "description": "Checks every tool call against what you asked for before it runs. Needs the WithHuman app.",
+  "author": {
+    "name": "WithHuman",
+    "url": "https://github.com/BobWithHuman"
+  },
+  "homepage": "https://withhuman.org",
+  "repository": "https://github.com/BobWithHuman/withhuman-core",
+  "license": "MIT",
+  "keywords": [
+    "security",
+    "prompt-injection",
+    "hooks",
+    "guardrails"
+  ],
+  "icon": "./.claude-plugin/icon.png",
+  "network": {
+    "hosts": [
+      "127.0.0.1"
+    ]
+  },
+  "documentationUrl": "https://withhuman.org/docs/",
+  "supportUrl": "https://github.com/BobWithHuman/withhuman-core/issues",
+  "privacyPolicyUrl": "https://withhuman.org/privacy/"
+}
