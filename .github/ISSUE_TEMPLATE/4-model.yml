@@ -1,0 +1,31 @@
+name: Decision model
+description: Connect a model to the engine as its judge, or report how one did.
+labels: ["decision model", "enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The engine talks to any server that answers `POST /v1/systemone`.
+        [Adding a decision model](https://github.com/BobWithHuman/withhuman-core/blob/main/docs/contributing/decision-model.md) has the format and how to test it.
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      placeholder: org/model-name, size, license
+    validations:
+      required: true
+  - type: dropdown
+    id: serving
+    attributes:
+      label: How it is served
+      options:
+        - Hosted API
+        - Runs locally (Ollaya or similar)
+        - Both
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: What you measured
+      description: Typed-decisions score, answers per second, latency per call, memory. Leave empty if you have not run it yet.

@@ -1,0 +1,33 @@
+name: New agent
+description: Ask for, or offer to build, support for a coding agent WithHuman does not cover yet.
+labels: ["agent", "enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        An adapter has three parts: the hook payloads, a Collector adapter and a client bridge.
+        [Adding an agent](https://github.com/BobWithHuman/withhuman-core/blob/main/docs/contributing/new-agent.md) walks through them.
+  - type: input
+    id: agent
+    attributes:
+      label: Agent
+      placeholder: Gemini CLI 0.30
+    validations:
+      required: true
+  - type: textarea
+    id: hooks
+    attributes:
+      label: Its hooks
+      description: Link to the agent's hook or plugin docs. Which events run before a tool call, after it, and when a prompt is sent? Can a hook block the call?
+    validations:
+      required: true
+  - type: dropdown
+    id: help
+    attributes:
+      label: Will you work on it?
+      options:
+        - I can capture the hook payloads
+        - I want to build the whole adapter
+        - I am asking for it
+    validations:
+      required: true

@@ -1,0 +1,51 @@
+name: Bug report
+description: Something in the engine, the hooks or the app does not work.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what you saw instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. docker compose up --detach --wait
+        2. Attach Claude Code with setup-project.sh
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: App version, image tag (IMAGE_TAG) or commit.
+      placeholder: v1.0.11, edge, 1cf949f
+    validations:
+      required: true
+  - type: dropdown
+    id: setup
+    attributes:
+      label: How you run it
+      options:
+        - Desktop app
+        - Docker Compose
+        - Kubernetes (Helm)
+        - From source
+    validations:
+      required: true
+  - type: input
+    id: agent
+    attributes:
+      label: Agent and OS
+      placeholder: Claude Code 2.1 on macOS 15
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Engine or hook output around the failure. Check it for secrets before you paste.
+      render: text

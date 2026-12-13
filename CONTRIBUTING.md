@@ -2,6 +2,23 @@
 
 We welcome bug reports, documentation improvements, and code contributions.
 
+## Where to start
+
+Issues labelled [`good first issue`](https://github.com/BobWithHuman/withhuman-core/issues?q=is%3Aopen+label%3A%22good+first+issue%22)
+are small and say which files to touch. Most of them fall into one of these:
+
+| You want to | Read | Label |
+|---|---|---|
+| Support a coding agent we don't cover | [Adding an agent](docs/contributing/new-agent.md) | `agent` |
+| Run the engine with your own decision model | [Adding a decision model](docs/contributing/decision-model.md) | `decision model` |
+| Mask a kind of secret the engine misses | [Adding a secret pattern](docs/contributing/secret-masking.md) | `masking` |
+| Fix how a tool is classified | [Classifying tools](docs/contributing/tool-categories.md) | `tool categories` |
+
+A wrong verdict is worth reporting even without a fix: use the **Wrong verdict** issue form and
+include the call and what the agent read before it. Questions go to
+[Discussions](https://github.com/BobWithHuman/withhuman-core/discussions), and the
+[roadmap](https://github.com/orgs/BobWithHuman/projects) shows what we are working on.
+
 ## Contributions
 
 Submit changes through a GitHub pull request. If you plan to work on an

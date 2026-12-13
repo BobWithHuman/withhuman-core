@@ -1,1 +1,11 @@
 blank_issues_enabled: false
+contact_links:
+  - name: Ask a question
+    url: https://github.com/BobWithHuman/withhuman-core/discussions/categories/q-a
+    about: Setup trouble, how something works, or whether an idea fits. Ask in Discussions.
+  - name: Report a vulnerability
+    url: https://github.com/BobWithHuman/withhuman-core/security/advisories/new
+    about: Please report security problems privately, not in a public issue.
+  - name: Documentation
+    url: https://withhuman.org/docs/
+    about: Installation, configuration and the engine's reference.
