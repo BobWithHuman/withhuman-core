@@ -1,0 +1,79 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "id": "withhuman-guard",
+  "name": "WithHuman",
+  "version": "0.1.0",
+  "description": "Refuses to start a coding agent that would run without WithHuman's hooks, and shows whether the WithHuman engine can judge calls.",
+  "repository": "https://github.com/BobWithHuman/withhuman-core",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "hooks": [
+      {
+        "event": "agent.launch.before",
+        "onError": "deny"
+      }
+    ],
+    "commands": [
+      {
+        "id": "status",
+        "title": "WithHuman: Show status"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "status",
+        "text": "WithHuman",
+        "icon": "info",
+        "tooltip": "WithHuman: checking the engine",
+        "command": "status"
+      }
+    ],
+    "settings": [
+      {
+        "key": "policy",
+        "title": "Agents without WithHuman",
+        "description": "What happens when an agent would start without WithHuman's hooks: refuse the launch, start it with a notice, or do nothing.",
+        "type": "string",
+        "default": "enforce",
+        "enum": ["enforce", "warn", "off"],
+        "enumLabels": ["Refuse to start", "Start and warn", "Off"]
+      },
+      {
+        "key": "unsupported",
+        "title": "Agents WithHuman cannot protect",
+        "description": "Agents WithHuman has no hooks for (anything but Claude Code, Codex, Cursor, Copilot, Antigravity and Hermes). Refusing applies only when the policy above refuses.",
+        "type": "string",
+        "default": "allow",
+        "enum": ["allow", "deny"],
+        "enumLabels": ["Start them", "Refuse them"]
+      },
+      {
+        "key": "identity",
+        "title": "Send this device's identity",
+        "description": "Give Claude Code's hooks the client ID and key in ~/.config/withhuman when Orca has not got them from a shell profile.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "server",
+        "title": "Engine address",
+        "description": "Leave empty to use the address in the installed hooks.",
+        "type": "string",
+        "placeholder": "http://127.0.0.1:47380",
+        "maxLength": 512
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "settings:own" },
+    { "kind": "notifications:show" }
+  ]
+}
